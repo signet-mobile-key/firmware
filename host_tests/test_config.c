@@ -1,0 +1,225 @@
+/* Host tests for configuration validation, JSON updates and public output. */
+#include <stdio.h>
+#include <string.h>
+
+#include "mira_config.h"
+#include "test_util.h"
+
+static void set_valid(mira_config_t *c)
+{
+    mira_config_defaults(c);
+    strcpy(c->wifi_ssid, "HomeNet");
+    strcpy(c->wifi_password, "secretpass");
+    strcpy(c->hostname, "mira-one");
+}
+
+static void test_defaults_and_basic_validation(void)
+{
+    mira_config_t c;
+    char err[96];
+    mira_config_defaults(&c);
+    CHECK(c.schema_version == MIRA_CFG_SCHEMA_VERSION);
+    CHECK(strcmp(c.hostname, "mira-one") == 0);
+    CHECK(!c.vpn_enabled);
+    CHECK(c.web_https && c.web_tailnet_only && !c.same_user_only);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_INVALID); /* blank SSID */
+
+    set_valid(&c);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+
+    /* Wi-Fi password may be empty (open AP), otherwise 8..63 bytes. */
+    c.wifi_password[0] = '\0';
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    strcpy(c.wifi_password, "1234567");
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_INVALID);
+    strcpy(c.wifi_password, "12345678");
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    memset(c.wifi_password, 'x', 64);
+    c.wifi_password[64] = '\0';
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_RANGE);
+
+    set_valid(&c);
+    strcpy(c.wifi_ssid, "");
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_INVALID);
+    memset(c.wifi_ssid, 'a', 33);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_RANGE);
+}
+
+static void test_hostname_rules(void)
+{
+    mira_config_t c;
+    char err[96];
+    set_valid(&c);
+    const char *good[] = {"mira-one", "mira1", "a", "a-b-c", "MiraOne"};
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        strcpy(c.hostname, good[i]);
+        CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    }
+    const char *bad[] = {"", "-mira", "mira-", "mira one", "mira_one", "mira\n",
+                         "mira.one", "mira@one"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        set_valid(&c);
+        strcpy(c.hostname, bad[i]);
+        CHECK(mira_config_validate(&c, err, sizeof err) != MIRA_CFG_OK);
+    }
+    set_valid(&c);
+    memset(c.hostname, 'a', 33);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_RANGE);
+    memset(c.hostname, 'a', 32);
+    c.hostname[32] = '\0';
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+}
+
+static void test_url_and_vpn_rules(void)
+{
+    mira_config_t c;
+    char err[96];
+    set_valid(&c);
+    const char *good[] = {"", "http://host:8080", "https://host/path",
+                          "https://[2001:db8::1]:8443/abc", "http://192.0.2.1"};
+    for (size_t i = 0; i < sizeof good / sizeof good[0]; i++) {
+        strcpy(c.vpn_control_url, good[i]);
+        CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    }
+    const char *bad[] = {"ftp://host", "javascript:alert(1)", "http://",
+                         "https:// host", " https://host", "https://host ",
+                         "http://ho st", "http://host\n"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        set_valid(&c);
+        strcpy(c.vpn_control_url, bad[i]);
+        CHECK(mira_config_validate(&c, err, sizeof err) != MIRA_CFG_OK);
+    }
+    set_valid(&c);
+    memset(c.vpn_control_url, 'a', 129);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_RANGE);
+
+    set_valid(&c);
+    c.vpn_enabled = true;
+    /* Empty auth key selects interactive browser login. */
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    strcpy(c.vpn_auth_key, "hskey-auth-abc123");
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    strcpy(c.vpn_control_public_key, "mkey:not printable\n");
+    CHECK(mira_config_validate(&c, err, sizeof err) != MIRA_CFG_OK);
+    strcpy(c.vpn_control_public_key, "mkey:0123456789abcdef");
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_OK);
+    memset(c.vpn_auth_key, 'k', 129);
+    CHECK(mira_config_validate(&c, err, sizeof err) == MIRA_CFG_ERR_RANGE);
+}
+
+static void test_malformed_and_invalid_json_leave_config_unchanged(void)
+{
+    mira_config_t c, before;
+    char err[96];
+    set_valid(&c);
+    strcpy(c.vpn_auth_key, "hskey-auth-original");
+    strcpy(c.vpn_control_url, "https://headscale.example");
+    before = c;
+    const char *bad_json[] = {
+        "{", "{\"wifi_ssid\":}", "{\"wifi_ssid\": 12}",
+        "{\"vpn_enabled\": \"yes\"}", "[]", "null", "{\"wifi_ssid\":\"x\"} trailing",
+        "{\"hostname\":\"bad name\"}", "{\"vpn_control_url\":\"ftp://x\"}",
+        "{\"unknown_field\":123}",
+        "{\"wifi_password\":null}",
+        "{\"wifi_ssid\":null}",
+        "{\"vpn_enabled\":null}",
+        "{\"web_https\":null}",
+        "{\"web_tailnet_only\":\"yes\"}",
+        "{\"same_user_only\":1}",
+    };
+    for (size_t i = 0; i < sizeof bad_json / sizeof bad_json[0]; i++) {
+        if (strcmp(bad_json[i], "{\"unknown_field\":123}") == 0) {
+            CHECK(mira_config_apply_json(&c, bad_json[i], strlen(bad_json[i]), err, sizeof err) == MIRA_CFG_OK);
+            c = before; /* unknown fields are ignored */
+            continue;
+        }
+        CHECK(mira_config_apply_json(&c, bad_json[i], strlen(bad_json[i]), err, sizeof err) != MIRA_CFG_OK);
+        CHECK(memcmp(&c, &before, sizeof c) == 0);
+    }
+    char over[300];
+    snprintf(over, sizeof over, "{\"vpn_control_url\":\"https://%0200d\"}", 0);
+    CHECK(mira_config_apply_json(&c, over, strlen(over), err, sizeof err) != MIRA_CFG_OK);
+    CHECK(memcmp(&c, &before, sizeof c) == 0);
+    const char *bad_host = "{\"hostname\":\"bad host\",\"wifi_ssid\":\"Other\"}";
+    CHECK(mira_config_apply_json(&c, bad_host, strlen(bad_host), err, sizeof err) != MIRA_CFG_OK);
+    CHECK(memcmp(&c, &before, sizeof c) == 0);
+}
+
+static void test_update_preserves_omitted_and_blank_secrets(void)
+{
+    mira_config_t c;
+    char err[96];
+    set_valid(&c);
+    strcpy(c.vpn_auth_key, "hskey-auth-original");
+    const char *j1 = "{\"hostname\":\"mira-two\",\"wifi_password\":\"\"}";
+    CHECK(mira_config_apply_json(&c, j1, strlen(j1), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(strcmp(c.hostname, "mira-two") == 0);
+    CHECK(strcmp(c.wifi_password, "secretpass") == 0);
+    const char *j2 = "{\"wifi_ssid\":\"NewNet\",\"vpn_auth_key\":\"\"}";
+    CHECK(mira_config_apply_json(&c, j2, strlen(j2), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(strcmp(c.wifi_ssid, "NewNet") == 0);
+    CHECK(strcmp(c.vpn_auth_key, "hskey-auth-original") == 0);
+    const char *j3 = "{\"wifi_password\":\"newsecret\",\"vpn_auth_key\":\"hskey-auth-new\"}";
+    CHECK(mira_config_apply_json(&c, j3, strlen(j3), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(strcmp(c.wifi_password, "newsecret") == 0);
+    CHECK(strcmp(c.vpn_auth_key, "hskey-auth-new") == 0);
+    const char *j4 = "{\"vpn_enabled\":true,\"web_https\":false,\"web_tailnet_only\":false,\"same_user_only\":true}";
+    CHECK(mira_config_apply_json(&c, j4, strlen(j4), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(c.vpn_enabled);
+    CHECK(!c.web_https && !c.web_tailnet_only && c.same_user_only);
+    /* Explicit null clears the saved key and selects interactive login. */
+    const char *jnull = "{\"vpn_auth_key\":null}";
+    CHECK(mira_config_apply_json(&c, jnull, strlen(jnull), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(c.vpn_enabled);
+    CHECK(c.vpn_auth_key[0] == '\0');
+    char esc[160];
+    const char *j5 = "{\"wifi_ssid\":\"a\\\"b\\\\c\"}";
+    CHECK(mira_config_apply_json(&c, j5, strlen(j5), err, sizeof err) == MIRA_CFG_OK);
+    CHECK(strcmp(c.wifi_ssid, "a\"b\\c") == 0);
+    snprintf(esc, sizeof esc, "{\"wifi_ssid\":\"%s\"}", c.wifi_ssid);
+}
+
+static void test_public_json_never_contains_secrets(void)
+{
+    mira_config_t c;
+    char out[512];
+    set_valid(&c);
+    strcpy(c.wifi_password, "TOPSECRETWIFI");
+    strcpy(c.vpn_auth_key, "TOPSECRETKEY");
+    strcpy(c.vpn_control_url, "https://headscale.example");
+    strcpy(c.vpn_control_public_key, "mkey:abcd");
+    strcpy(c.vpn_hostname, "mira-one-vpn");
+    size_t n = mira_config_public_json(&c, out, sizeof out);
+    CHECK(n > 0 && n < sizeof out);
+    CHECK(strstr(out, "HomeNet") != NULL);
+    CHECK(strstr(out, "mira-one") != NULL);
+    CHECK(strstr(out, "https://headscale.example") != NULL);
+    CHECK(strstr(out, "mkey:abcd") != NULL);
+    CHECK(strstr(out, "has_wifi_password") != NULL);
+    CHECK(strstr(out, "has_wifi_password\":true") != NULL);
+    CHECK(strstr(out, "has_vpn_auth_key\":true") != NULL);
+    CHECK(strstr(out, "\"web_https\":true") != NULL);
+    CHECK(strstr(out, "\"web_tailnet_only\":true") != NULL);
+    CHECK(strstr(out, "\"same_user_only\":false") != NULL);
+    CHECK(strstr(out, "TOPSECRETWIFI") == NULL);
+    CHECK(strstr(out, "TOPSECRETKEY") == NULL);
+    CHECK(strlen(out) == n);
+    char tiny[5];
+    size_t need = mira_config_public_json(&c, tiny, sizeof tiny);
+    CHECK(need == n);
+    CHECK(tiny[4] == '\0');
+    CHECK(strlen(tiny) == 4);
+    CHECK(mira_config_public_json(&c, NULL, 0) == n);
+}
+
+int main(void)
+{
+    test_defaults_and_basic_validation();
+    test_hostname_rules();
+    test_url_and_vpn_rules();
+    test_malformed_and_invalid_json_leave_config_unchanged();
+    test_update_preserves_omitted_and_blank_secrets();
+    test_public_json_never_contains_secrets();
+    printf("test_config: all tests passed\n");
+    return 0;
+}
