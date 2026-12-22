@@ -36,7 +36,7 @@ dependencies:
       - if: idf_version >=6.0
       version: ^1.7.19
     source:
-      path: /workspace/esp32_case/firmware/components/microlink_v6
+      path: components/microlink_v6
       type: local
     version: 2.3.0
 direct_dependencies:

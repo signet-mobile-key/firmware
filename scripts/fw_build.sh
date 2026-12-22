@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Build the ESP32-S3 firmware with the pinned ESP-IDF environment and emit the
-# merged browser-flash image + manifest consumed by the static site.
+# merged browser-flash image + manifest into dist/ (ignored). The site repo
+# consumes these as build artifacts; they are not committed.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,16 +19,16 @@ fi
 idf.py -C "$ROOT" build
 
 VERSION="$(tr -d '[:space:]' < "$ROOT/version.txt")"
-SITE_FW="$ROOT/../site/firmware"
-mkdir -p "$SITE_FW"
+DIST="$ROOT/dist"
+mkdir -p "$DIST"
 
 MERGED="$ROOT/build/mira_one_merged.bin"
 idf.py -C "$ROOT" merge-bin -o "$MERGED"
 
 BIN_NAME="mira_one-${VERSION}.bin"
-cp "$MERGED" "$SITE_FW/$BIN_NAME"
+cp "$MERGED" "$DIST/$BIN_NAME"
 
-python3 - "$SITE_FW" "$VERSION" "$BIN_NAME" <<'PY'
+python3 - "$DIST" "$VERSION" "$BIN_NAME" <<'PY'
 import json
 import pathlib
 import sys
@@ -48,4 +49,5 @@ manifest = {
 (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 PY
 
-echo "Merged image: $SITE_FW/$BIN_NAME ($(wc -c < "$SITE_FW/$BIN_NAME") bytes)"
+echo "Merged image: $DIST/$BIN_NAME ($(wc -c < "$DIST/$BIN_NAME") bytes)"
+echo "Site manifest: $DIST/manifest.json"

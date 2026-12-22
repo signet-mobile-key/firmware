@@ -11,3 +11,6 @@ __pycache__/
 # OS metadata
 .DS_Store
 **/.DS_Store
+
+# Generated release artifacts for the site repo
+/dist/
