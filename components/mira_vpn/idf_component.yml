@@ -1,0 +1,4 @@
+dependencies:
+  idf: ">=5.3"
+  microlink_v6:
+    path: "../microlink_v6"
