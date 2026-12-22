@@ -1,0 +1,304 @@
+# MIRA ONE firmware
+
+ESP-IDF firmware for the MIRA ONE ESP32-S3 enclosure: a custom round GC9A01
+particle display, NVS configuration, WPA2 setup hotspot with captive HTTP
+portal, Wi-Fi station retry logic, an optional Tailscale/Headscale VPN and an
+ACME HTTPS config UI for the node's MagicDNS name.
+
+> **No hardware test has been performed.** Everything below is host-tested or
+> compile-verified only. Display pins, timing, RF behaviour, VPN connectivity,
+> ACME certificate issuance, HTTPS serving, same-user filtering, memory use on a
+> real no-PSRAM board and browser flashing remain pending.
+
+## Requirements and toolchain
+
+- ESP32-S3 SuperMini assumed configuration: 4 MB flash, ~400 KB SRAM, no PSRAM,
+  single factory app partition (`partitions.csv`).
+- ESP-IDF **v5.5.7** (pinned by `scripts/setup_esp_idf.sh` /
+  `scripts/idf_env.sh`), CMake + Ninja.
+- First-time toolchain install:
+
+```bash
+cd firmware
+bash scripts/setup_esp_idf.sh     # installs ESP-IDF v5.5.7 + tools
+```
+
+Managed components include `espressif/esp_lcd_gc9a01` 2.0.4. The VPN code uses
+the local vendored `components/microlink_v6`; no stock MicroLink registry
+dependency is pulled.
+
+## Host tests and build
+
+Run from the repository root (or `firmware/` with adjusted paths):
+
+```bash
+make fw-test                         # host C tests with ASan/UBSan
+bash firmware/scripts/fw_build.sh    # IDF build + merge-bin + site manifest
+make fw-all                          # host tests + firmware + site
+```
+
+Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
+-fsanitize=address,undefined`):
+
+- `test_ui_core.c` — fixed-point particles, glyph sampling, strip renderer.
+- `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
+- `test_config.c` — validation, JSON, secret redaction, atomic updates,
+  schema-2 HTTPS/access fields and defaults.
+- `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
+  3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
+- `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
+  family gating and same-user identity policy.
+- `check_v6_source.py` — source audit that the vendored fork keeps the
+  dual-stack/IPv6-only patches and both address families.
+
+`scripts/fw_build.sh` runs `idf.py -C firmware build`, then
+`idf.py -C firmware merge-bin`, copies the merged image to
+`site/firmware/mira_one-<version>.bin`, and writes
+`site/firmware/manifest.json` with `chipFamily: ESP32-S3` and a single part at
+offset `0`. `firmware/version.txt` is currently `0.1.0`.
+
+Build outputs: `build/mira_one.bin` (app), `build/mira_one_merged.bin`
+(bootloader + partition table + app), `build/mira_one.elf`. Flasher args use
+`dio`, 80 MHz, 4 MB flash; bootloader at `0x0`, partition table at `0x8000`,
+app at `0x10000`.
+
+Partition layout (`partitions.csv`): NVS `0x9000`/24 KB, PHY init
+`0xf000`/4 KB, factory app `0x10000`/`0x3f0000` (4 MB total).
+
+### Measured build sizes (compile-time only)
+
+Default build (VPN + demo + control TLS enabled):
+
+| Metric | Bytes |
+|---|---:|
+| Merged image (`mira_one-0.1.0.bin`) | 1,352,400 |
+| App binary (`mira_one.bin`) | 1,286,864 |
+| Flash code | 877,126 |
+| Flash data | 285,312 |
+| DIRAM used (51.05 % of 341,760) | 174,467 (167,293 free) |
+| IRAM used (100 % of 16,384) | 16,384 |
+| `libmicrolink_v6.a` total (from `size-components`) | 107,765 |
+
+VPN-disabled variant (`CONFIG_MIRA_VPN_ENABLED=n`, rebuilt after the
+certificate/HTTPS changes): app binary 983,200 bytes; Flash code 692,710;
+Flash data 166,368; DIRAM 164,707 (48.19 %, 177,053 free). Re-run the command
+if you need exact bytes for a release. Runtime heap/stack consumption of
+MicroLink, ACME and HTTPS tasks without PSRAM has **not** been measured on
+hardware.
+
+## Source map
+
+| Component / path | Purpose |
+|---|---|
+| `components/mira_ui/` | Particle renderer, glyphs, states, ownership, GC9A01 esp_lcd port and public API |
+| `components/mira_config/` | Config validation, JSON, NVS storage (IDF-only `port/mira_config_nvs.c`), secret redaction |
+| `components/mira_net/` | Setup SoftAP/captive DNS/HTTP portal and normal-mode HTTPS portal, tailnet source guard, station Wi-Fi retry/recovery, BOOT watch, network logic |
+| `components/mira_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
+| `components/mira_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
+| `components/mira_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
+| `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
+| `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
+| `tools/gen_glyphs.py` | Generates 32×32 glyph masks C header |
+| `host_tests/` | Portable C host tests, stubs and IPv6 source audit |
+| `scripts/` | ESP-IDF bootstrap, env loader, host test runner, build+merge script |
+
+## Display and hardware pins
+
+Default display configuration in `components/mira_ui/port/display_pins.h`:
+SPI2 at 40 MHz, SCL `GPIO12`, MOSI/SDA `GPIO11`, DC `GPIO9`, CS `GPIO10`,
+RST `GPIO8`, VCC 3V3, GND. Rendering uses two 240×16 RGB565 DMA strips (15,360
+bytes total) and 512 particles in Q16.16 fixed point; no full framebuffer or
+PSRAM. **These pins are proposals and are unverified against a physical
+board** — confirm the SuperMini silkscreen/pinout before soldering.
+
+UI behaviour: built-in states BOOT, SETUP, WIFI_CONNECTING, WIFI_ERROR, READY,
+VPN_CONNECTING, VPN_ERROR, ONLINE and IDLE. Ownership priority is APP > NETWORK
+> DEMO. Transitions interrupt from the current particle positions/colours and
+never blank or reset the field. The built-in demo can be disabled with
+`CONFIG_MIRA_DEMO_ENABLED=n`.
+
+## Provisioning and recovery
+
+- Missing/invalid stored Wi-Fi config, 60 s of continuous Wi-Fi/VPN failure, or
+  BOOT held 3 s while firmware is already running enters setup mode.
+- Setup starts a WPA2 SoftAP named `MIRA-ONE-XXXX` (last two MAC bytes) and a
+  captive DNS + HTTP portal at `http://192.168.4.1`. The AP passphrase is
+  `CONFIG_MIRA_SETUP_AP_PASSPHRASE`, default `miraone-setup`.
+- Saving configuration with a pre-authentication key (or VPN disabled) reboots
+  into normal operation. In normal mode every save reboots; saving browser-login
+  mode sets the setup boot flag so the device reopens the local portal to show
+  the next login link. With VPN enabled and **no auth key** in setup mode, saving
+  starts an interactive browser-login probe: the setup AP and portal stay open, the
+  station connects alongside the AP (`WIFI_MODE_APSTA`), and the portal shows
+  the server's login link while polling `/api/status` every 2 s. After login
+  completes the device reboots into normal mode and closes the AP.
+- If nothing is saved (or browser login does not complete), setup times out
+  after `CONFIG_MIRA_SETUP_TIMEOUT_MS` (default 600,000 ms), closes the AP and
+  reboots to resume retries. If a saved browser-login configuration is still
+  waiting after a reboot, hold BOOT for 3 s while running to reopen setup and
+  fetch a fresh login link.
+- Normal station retries indefinitely with backoff 1, 2, 4, 8, 15, 30 s. A
+  60 s continuous failure requests setup via an NVS boot flag and reboot. The
+  setup-time login probe does not trigger that recovery loop; setup's own
+  10-minute timeout applies.
+- **Never hold BOOT at power-up/reset:** on ESP32-S3 it is the ROM download
+  strap. The BOOT watch task configures GPIO0 only after boot and only reacts
+  to a 3 s hold while running.
+
+Portal API responses never return stored Wi-Fi/VPN secrets and firmware logs
+avoid printing them. The interactive login URL is a temporary credential: it
+is fetched only by `mira_vpn` from MicroLink, returned by `/api/status` while
+the setup portal is active, not logged by MIRA ONE and not stored in the
+configuration blob. Configuration (including any pre-authentication key) is
+stored in NVS in **plaintext** (no flash encryption) to keep a universal image.
+Anyone with physical flash access can read Wi-Fi credentials, any saved VPN
+auth key and the HTTPS certificate private key. Use a dedicated, revocable auth
+key rather than a personal admin key, or use browser login to avoid storing a
+key; supporting per-device flash encryption is out of scope.
+
+## VPN: Tailscale and Headscale, IPv4/dual-stack/IPv6-only
+
+`mira_vpn` wires the vendored `microlink_v6` component as a local dependency.
+Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
+`vpn_control_public_key` (64 hex chars, optional, 32 bytes copied before init),
+`vpn_hostname` (falls back to device hostname).
+
+- **Authentication modes:** set `vpn_auth_key` to a pre-authentication key for
+  non-interactive registration, or leave it empty to use interactive browser
+  login. An empty key is valid with `vpn_enabled: true`; MicroLink registers
+  without `AuthKey`, enters `ML_STATE_NEEDS_LOGIN`, and returns an `AuthURL` via
+  `microlink_get_auth_url()`. `mira_vpn` exposes this as
+  `MIRA_VPN_NEEDS_LOGIN` and `mira_vpn_get_login_url()`; the UI keeps showing
+  VPN connecting while the portal displays the link.
+- **Headscale web authentication:** Headscale's default interactive
+  registration returns a URL to open on a device with internet access. The
+  device then waits for approval via `headscale auth register AUTH_ID USER`, or
+  completes OIDC if configured on Headscale. Tailscale's interactive login URL
+  follows the same AuthURL path. A pre-authentication key remains the
+  non-interactive alternative.
+- The setup portal has an **Authentication** selector: *Pre-authentication key*
+  or *Browser login (no auth key)*. Selecting browser login sends
+  `"vpn_auth_key": null` in the config update, which clears any saved key;
+  omitting the field or sending `""` still preserves an existing key. The
+  portal displays the AuthURL as a copyable link and polls status; it is not
+  intended to be opened from the setup AP itself when that AP has no internet
+  route.
+- Leave the control URL empty for Tailscale's default control plane, or set a
+  Headscale hostname (e.g. `https://headscale.example.com` — the adapter strips
+  the scheme/port and passes only the hostname to MicroLink). Optional control
+  Noise public key is passed for Headscale.
+- `CONFIG_ML_CTRL_TLS=y` and `CONFIG_ML_CTRL_TLS_VERIFY_CERT=y` are enabled in
+  `sdkconfig.defaults`: control uses port 443 with certificate verification.
+  A plain-HTTP Headscale deployment requires disabling `ML_CTRL_TLS` in
+  menuconfig and rebuilding (there is no per-URL port/TLS selector yet).
+- **Tunnel address families:** after the control map, the fork installs IPv4
+  and/or IPv6 WireGuard addresses as assigned and peer IPv4/IPv6 allowed IPs
+  for normal peers. `mira_vpn` connects only when at least one tunnel address
+  family is present and exposes `mira_vpn_get_ipv4()`/`mira_vpn_get_ipv6()`;
+  an IPv6-only session reports connected with an IPv6 address.
+- **IPv6-only networks:** control TCP/TLS, DERP TCP/TLS and STUN iterate all
+  `AF_UNSPEC` DNS results and try both IPv4/IPv6 candidates, so an A-first
+  answer or missing IPv4 route does not block an IPv6-only path. STUN probes
+  both families and advertises the IPv6 endpoint. Headscale IPv6-only test
+  servers can keep the IPv6 prefix and set `prefixes.v4: ""`; default
+  dual-stack Headscale keeps both prefixes. IPv4-only servers remain
+  supported.
+- **Known limitation — direct IPv6 peer paths:** peer-to-peer DISCO probes,
+  CallMeMaybe endpoint offers and direct WireGuard UDP output remain
+  IPv4-only in the vendored fork. IPv6-only tailnet traffic therefore uses
+  the DERP relay (TCP/TLS over IPv6), not direct IPv6 UDP. Direct IPv4 UDP
+  works as upstream. Implementing IPv6 direct DISCO/WG endpoints is a tracked
+  limitation documented in `components/microlink_v6/PATCHES.md`; no claim is
+  made that direct IPv6 peer paths work.
+
+## HTTPS certificate, MagicDNS FQDN and access controls
+
+Configuration schema 2 adds three fields (defaults in parentheses):
+
+- `web_https` (true) — request an ACME certificate for the node's Headscale /
+  Tailscale MagicDNS name and serve the normal config UI over HTTPS.
+- `web_tailnet_only` (true) — reject normal HTTPS requests whose source address
+  is not in the tailnet ranges `100.64.0.0/10` or `fd7a:115c:a1e0::/48`
+  (including IPv4-mapped IPv6 forms). The temporary setup SoftAP portal stays
+  local HTTP at `http://192.168.4.1` and is not blocked.
+- `same_user_only` (false) — drop inbound tailnet packets unless the peer has a
+  known numeric user ID equal to this node's control-plane user ID. Tagged
+  peers and peers with unknown identity are denied while this is enabled. The
+  tailnet ACL remains an additional restriction.
+
+`components/mira_cert/` performs ACME DNS-01 using ESP-IDF's mbedTLS,
+`esp_http_client` and cJSON. It defaults to Let's Encrypt
+(`https://acme-v02.api.letsencrypt.org/directory`, overridable with
+`CONFIG_MIRA_CERT_ACME_DIRECTORY`), uses ECDSA P-256 ES256 account/certificate
+keys, publishes `_acme-challenge.<fqdn>` TXT values through the control-plane
+`POST /machine/set-dns`, stores the PEM certificate chain, private key, account
+key and account URL in NVS namespace `mira_cert`, and renews about 30 days
+before expiry. Headscale must advertise `CertDomains` and support
+`/machine/set-dns` (for example Headscale 0.30+ with certificate/DNS challenge
+provider configuration and MagicDNS), or use Tailscale's `ts.net` certificate
+flow. The certificate and private key are stored unencrypted in flash and are
+intended to be reused by later application code as well.
+
+The normal config UI listens on HTTPS port 443 only while the VPN is connected
+and a certificate matching the advertised MagicDNS domain is valid/ready. It
+uses the obtained certificate with `esp_https_server`, stops when the VPN drops
+or setup is active, and restarts when the certificate generation changes. The
+node's full MagicDNS FQDN is shown in `/api/status`, the setup portal and the
+normal HTTPS page; it is not forced onto the round display. The setup portal
+also shows certificate phase/error and an HTTPS link once available.
+
+### Vendored fork
+
+`components/microlink_v6/` is based on `camm2325/microlink` v2.3.0 (see
+`VERSION`, `PATCHES.md`, `include/ml_v6_policy.h`, `src/ml_v6_policy.c`).
+Patch set highlights:
+
+- Removed the IPv4 `100.64.0.1` fallback; reject sessions with no usable
+  tunnel address; install IPv4 only when assigned.
+- Install IPv6 tunnel/netif addresses and peer `/128` allowed IPs for normal
+  peers whenever `LWIP_IPV6` is on, independent of router/exit-node mode
+  (NAT66 remains gated by `CONFIG_ML_ROUTER_IPV6`).
+- Enable IPv6 local peer filtering and expose IPv6 peer info plus
+  `microlink_get_vpn_ip6()`.
+- Iterate all IPv4/IPv6 DNS candidates for control, DERP and STUN; STUN sends
+  on both available families.
+- Parse control-plane user IDs (`User`/`Node.User`), node FQDN (`Node.Name`)
+  and `CertDomains`; refresh self-node data during long-poll changes and reset
+  state on release.
+- Implement blocking `/machine/set-dns` calls for ACME DNS-01 TXT records.
+- Enforce optional same-user filtering on inbound WireGuard packets using
+  strict numeric user-ID equality; ACL filtering still applies.
+- `CONFIG_LWIP_IPV6=y` and control TLS settings are set in `sdkconfig.defaults`.
+
+## Kconfig highlights (`components/mira_net/Kconfig`)
+
+- `CONFIG_MIRA_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`miraone-setup`).
+- `CONFIG_MIRA_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
+- `CONFIG_MIRA_VPN_ENABLED` — compile/advertise VPN support (default y).
+- `CONFIG_MIRA_DEMO_ENABLED` — built-in UI demo sequence (default y).
+
+## Kconfig highlights (`components/mira_cert/Kconfig`)
+
+- `CONFIG_MIRA_CERT_ACME_DIRECTORY` — ACME v2 directory URL (default Let's Encrypt).
+
+## Verification status and limits
+
+Done: ESP-IDF v5.5.7 default and VPN-disabled builds, merged image generation,
+host tests, source audit, site checks. Config schema-2 fields and migration,
+tailnet source checks, same-user policy and ACME/HTTPS compilation are covered
+by host tests/builds only.
+
+Done in the browser-login follow-up: config/Kconfig validation and JSON
+`null` clearing are host-tested, the portal JS/HTML status flow is implemented,
+and the default ESP-IDF build succeeds with the login adapter.
+
+Pending on physical hardware: display init/orientation/SPI pinout, SoftAP and
+captive portal UX, APSTA coexistence during the login probe, BOOT GPIO0 hold,
+Headscale/Tailscale browser-login URL display/approval/auto-reboot flow,
+retry/timeout timing, IPv4-only/dual-stack/IPv6-only Tailscale/Headscale
+control+DERP+STUN+tunnel, direct IPv4 UDP paths, ACME DNS-01 issuance through
+Headscale/Tailscale `/machine/set-dns`, HTTPS config UI serving/restart after
+renewal, MagicDNS FQDN display, tailnet-only source blocking, same-user packet
+filtering (including tagged/unknown peers), measurement and limits documented
+above, no-PSRAM heap/task/thermal behavior, battery runtime, and browser Web
+Serial flashing. The firmware makes no claim that these have been tested.
