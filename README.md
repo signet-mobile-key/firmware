@@ -71,17 +71,17 @@ Default build (VPN + demo + control TLS enabled):
 
 | Metric | Bytes |
 |---|---:|
-| Merged image (`mira_one-0.1.0.bin`) | 1,360,672 |
-| App binary (`mira_one.bin`) | 1,295,136 |
-| Flash code | 883,786 |
-| Flash data | 286,928 |
-| DIRAM used (51.05 % of 341,760) | 174,475 (167,285 free) |
+| Merged image (`mira_one-0.1.0.bin`) | 1,371,232 |
+| App binary (`mira_one.bin`) | 1,305,696 |
+| Flash code | 891,094 |
+| Flash data | 289,936 |
+| DIRAM used (51.23 % of 341,760) | 175,091 (166,669 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
 | `libmicrolink_v6.a` total (from `size-components`) | 108,675 |
 
-VPN-disabled variant (`CONFIG_MIRA_VPN_ENABLED=n`, rebuilt after the
-security-hardening changes): app binary 987,712 bytes; Flash code 696,002;
-Flash data 167,584; DIRAM 164,715 (48.2 %, 177,045 free). Re-run the command
+VPN-disabled variant (`CONFIG_MIRA_VPN_ENABLED=n`, rebuilt after the NVS
+encryption changes): app binary 998,112 bytes; Flash code 703,162;
+Flash data 170,592; DIRAM 165,331 (48.38 %, 176,429 free). Re-run the command
 if you need exact bytes for a release. Runtime heap/stack consumption of
 MicroLink, ACME and HTTPS tasks without PSRAM has **not** been measured on
 hardware.
@@ -150,11 +150,19 @@ avoid printing them. The interactive login URL is a temporary credential: it
 is fetched only by `mira_vpn` from MicroLink, returned by `/api/status` while
 the setup portal is active, not logged by MIRA ONE and not stored in the
 configuration blob. Configuration (including any pre-authentication key) is
-stored in NVS in **plaintext** (no flash encryption) to keep a universal image.
-Anyone with physical flash access can read Wi-Fi credentials, any saved VPN
-auth key and the HTTPS certificate private key. Use a dedicated, revocable auth
-key rather than a personal admin key, or use browser login to avoid storing a
-key; supporting per-device flash encryption is out of scope.
+stored in NVS with **NVS encryption** enabled so the universal image stays
+flashable over Web Serial. On the first boot with an erased NVS partition, the
+firmware generates a random per-device HMAC key and burns it into eFuse key
+block 0 (irreversible and read/write protected); NVS encryption keys are derived
+from it at runtime. A simple offline flash dump therefore does not expose the
+Wi-Fi password, saved VPN auth key or ACME certificate private key. However,
+flash encryption and Secure Boot are still disabled: an attacker who can run
+unsigned firmware on the chip or access the live console/RAM can still recover
+secrets. Encrypted NVS requires a fresh/erased NVS partition when migrating from
+the older plaintext build (`esptool.py erase_flash` or the web flasher's erase
+option). Use a dedicated, revocable auth key rather than a personal admin key,
+or use browser login to avoid storing a key; per-device flash encryption and
+Secure Boot remain out of scope.
 
 ## VPN: Tailscale and Headscale, IPv4/dual-stack/IPv6-only
 
@@ -236,8 +244,8 @@ key and account URL in NVS namespace `mira_cert`, and renews about 30 days
 before expiry. Headscale must advertise `CertDomains` and support
 `/machine/set-dns` (for example Headscale 0.30+ with certificate/DNS challenge
 provider configuration and MagicDNS), or use Tailscale's `ts.net` certificate
-flow. The certificate and private key are stored unencrypted in flash and are
-intended to be reused by later application code as well.
+flow. The certificate and private key are stored in the same HMAC-encrypted NVS
+partition and are intended to be reused by later application code as well.
 
 The normal config UI listens on HTTPS port 443 only while the VPN is connected
 and a certificate matching the advertised MagicDNS domain is valid/ready. It
