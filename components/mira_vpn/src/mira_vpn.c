@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
@@ -13,6 +14,8 @@
 static const char *TAG = "mira_vpn";
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+/* s_ml_mutex serialises access to the MicroLink handle against teardown. */
+static SemaphoreHandle_t s_ml_mutex;
 static TaskHandle_t s_task;
 static microlink_t *s_ml;
 static mira_config_t s_cfg;
@@ -216,19 +219,19 @@ static void vpn_task(void *arg)
         goto finish;
     }
 
-    portENTER_CRITICAL(&s_lock);
+    xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
     s_ml = ml;
-    portEXIT_CRITICAL(&s_lock);
+    xSemaphoreGive(s_ml_mutex);
 
     microlink_set_state_callback(ml, vpn_state_cb, NULL);
     esp_err_t err = microlink_start(ml);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "microlink_start failed: %s", esp_err_to_name(err));
         update_state(MIRA_VPN_ERROR, "VPN start failed");
-        microlink_destroy(ml);
-        portENTER_CRITICAL(&s_lock);
+        xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
         s_ml = NULL;
-        portEXIT_CRITICAL(&s_lock);
+        xSemaphoreGive(s_ml_mutex);
+        microlink_destroy(ml);
         goto finish;
     }
 
@@ -237,12 +240,15 @@ static void vpn_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(100));
     }
 
+    /* Detach the handle before stopping so public getters/set-dns cannot use
+     * it while microlink_stop()/microlink_destroy() tear it down. Any in-flight
+     * call holds s_ml_mutex until it returns. */
+    xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
+    s_ml = NULL;
+    xSemaphoreGive(s_ml_mutex);
     /* microlink_stop() joins all of its internal tasks. */
     microlink_stop(ml);
     microlink_destroy(ml);
-    portENTER_CRITICAL(&s_lock);
-    s_ml = NULL;
-    portEXIT_CRITICAL(&s_lock);
     update_state(MIRA_VPN_STOPPED, NULL);
 
 finish:
@@ -263,6 +269,10 @@ esp_err_t mira_vpn_start(const mira_config_t *cfg, mira_vpn_state_cb_t cb, void 
     bool busy = s_task != NULL;
     portEXIT_CRITICAL(&s_lock);
     if (busy) return ESP_ERR_INVALID_STATE;
+    if (!s_ml_mutex) {
+        s_ml_mutex = xSemaphoreCreateMutex();
+        if (!s_ml_mutex) return ESP_ERR_NO_MEM;
+    }
 
     s_has_ctrl_key = false;
     if (cfg->vpn_control_public_key[0]) {
@@ -362,13 +372,11 @@ bool mira_vpn_get_login_url(char *out, size_t cap)
 
 bool mira_vpn_get_fqdn(char *out, size_t cap)
 {
-    if (!out || cap == 0) return false;
-    microlink_t *ml;
-    portENTER_CRITICAL(&s_lock);
-    ml = s_ml;
-    portEXIT_CRITICAL(&s_lock);
-    if (!ml) return false;
-    if (!microlink_get_fqdn(ml, out, cap)) return false;
+    if (!out || cap == 0 || !s_ml_mutex) return false;
+    xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
+    bool ok = s_ml && microlink_get_fqdn(s_ml, out, cap);
+    xSemaphoreGive(s_ml_mutex);
+    if (!ok) return false;
     portENTER_CRITICAL(&s_lock);
     snprintf(s_fqdn, sizeof s_fqdn, "%s", out);
     portEXIT_CRITICAL(&s_lock);
@@ -377,13 +385,11 @@ bool mira_vpn_get_fqdn(char *out, size_t cap)
 
 bool mira_vpn_get_cert_domain(char *out, size_t cap)
 {
-    if (!out || cap == 0) return false;
-    microlink_t *ml;
-    portENTER_CRITICAL(&s_lock);
-    ml = s_ml;
-    portEXIT_CRITICAL(&s_lock);
-    if (!ml) return false;
-    if (!microlink_get_cert_domain(ml, out, cap)) return false;
+    if (!out || cap == 0 || !s_ml_mutex) return false;
+    xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
+    bool ok = s_ml && microlink_get_cert_domain(s_ml, out, cap);
+    xSemaphoreGive(s_ml_mutex);
+    if (!ok) return false;
     portENTER_CRITICAL(&s_lock);
     snprintf(s_cert_domain, sizeof s_cert_domain, "%s", out);
     portEXIT_CRITICAL(&s_lock);
@@ -394,10 +400,11 @@ esp_err_t mira_vpn_set_dns(const char *name, const char *type, const char *value
                            uint32_t timeout_ms)
 {
     if (!name || !type || !value) return ESP_ERR_INVALID_ARG;
-    microlink_t *ml;
-    portENTER_CRITICAL(&s_lock);
-    ml = s_ml;
-    portEXIT_CRITICAL(&s_lock);
-    if (!ml) return ESP_ERR_INVALID_STATE;
-    return microlink_set_dns(ml, name, type, value, timeout_ms);
+    if (!s_ml_mutex) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(s_ml_mutex, portMAX_DELAY);
+    esp_err_t err = (s_ml != NULL)
+                        ? microlink_set_dns(s_ml, name, type, value, timeout_ms)
+                        : ESP_ERR_INVALID_STATE;
+    xSemaphoreGive(s_ml_mutex);
+    return err;
 }
