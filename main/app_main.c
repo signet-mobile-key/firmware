@@ -1,0 +1,69 @@
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_system.h"
+#include "nvs_flash.h"
+#include "demo.h"
+#include "mira_config.h"
+#include "mira_net.h"
+#include "mira_ui.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "mira";
+
+void app_main(void)
+{
+    ESP_LOGI(TAG, "MIRA ONE 0.1.0");
+    ESP_LOGW(TAG, "display pins and GC9A01 orientation are unverified on hardware");
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        nvs_flash_erase();
+        err = nvs_flash_init();
+    }
+    if (err != ESP_OK) ESP_LOGE(TAG, "NVS init failed: %s", esp_err_to_name(err));
+
+    bool force_setup = mira_net_consume_setup_boot_flag();
+
+    mira_config_t cfg;
+    mira_config_defaults(&cfg);
+    bool have_cfg = (mira_config_nvs_load(&cfg) == ESP_OK);
+
+    if (mira_ui_init() == ESP_OK) {
+        mira_ui_set_state(MIRA_STATE_BOOT);
+        if (mira_ui_start() != ESP_OK)
+            ESP_LOGE(TAG, "display task failed to start");
+    }
+
+    mira_net_start_boot_watch();
+
+    if (!have_cfg || force_setup) {
+        ESP_LOGI(TAG, "starting setup portal%s", force_setup ? " (BOOT/recovery request)" : "");
+        err = mira_net_start_setup(&cfg, CONFIG_MIRA_SETUP_TIMEOUT_MS);
+        if (err != ESP_OK) ESP_LOGE(TAG, "setup mode failed: %s", esp_err_to_name(err));
+    } else {
+        err = mira_net_start_station(&cfg, 0);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "station startup failed: %s; entering setup", esp_err_to_name(err));
+            err = mira_net_start_setup(&cfg, CONFIG_MIRA_SETUP_TIMEOUT_MS);
+            if (err != ESP_OK) ESP_LOGE(TAG, "setup mode failed: %s", esp_err_to_name(err));
+        } else {
+#if CONFIG_MIRA_DEMO_ENABLED
+            mira_demo_start();
+#endif
+        }
+    }
+
+    for (;;) {
+        if (mira_boot_setup_requested()) {
+            mira_boot_clear_setup_request();
+            ESP_LOGW(TAG, "entering setup mode after reboot");
+            mira_net_stop_station();
+            mira_net_mark_setup_boot_flag();
+            vTaskDelay(pdMS_TO_TICKS(100));
+            esp_restart();
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+}
