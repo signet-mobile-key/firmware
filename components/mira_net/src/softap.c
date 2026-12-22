@@ -21,6 +21,15 @@ esp_err_t mira_softap_start(const mira_config_t *existing, const char **ssid_out
         if (ssid_out) *ssid_out = s_ssid;
         return ESP_OK;
     }
+    static const char setup_psk[] = CONFIG_MIRA_SETUP_AP_PASSPHRASE;
+    size_t psk_len = sizeof(setup_psk) - 1;
+    if (psk_len < 8 || psk_len > 63) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < psk_len; i++) {
+        unsigned char c = (unsigned char)setup_psk[i];
+        if (c < 0x20 || c >= 0x7f) return ESP_ERR_INVALID_ARG;
+    }
     esp_err_t err = ESP_OK;
     if (!s_netif_ready) {
         err = esp_netif_init();
@@ -45,10 +54,13 @@ esp_err_t mira_softap_start(const mira_config_t *existing, const char **ssid_out
     mira_net_format_setup_ssid(mac, s_ssid);
     strlcpy((char *)wc.ap.ssid, s_ssid, sizeof wc.ap.ssid);
     wc.ap.ssid_len = (uint8_t)strlen(s_ssid);
-    strlcpy((char *)wc.ap.password, CONFIG_MIRA_SETUP_AP_PASSPHRASE, sizeof wc.ap.password);
+    /* psk_len is validated as 8..63 printable ASCII above. */
+    memcpy(wc.ap.password, setup_psk, psk_len);
+    wc.ap.password[psk_len] = '\0';
     wc.ap.channel = 1;
     wc.ap.max_connection = 4;
     wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+    wc.ap.pmf_cfg.capable = true;
     wc.ap.pmf_cfg.required = false;
 
     err = esp_wifi_set_mode(WIFI_MODE_APSTA);

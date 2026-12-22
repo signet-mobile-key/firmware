@@ -1,5 +1,5 @@
 idf_component_register(
-    SRCS "core/mira_net_logic.c" "src/softap.c" "src/captive_dns.c"
+    SRCS "core/mira_net_logic.c" "core/mira_portal_logic.c" "src/softap.c" "src/captive_dns.c"
          "src/http_portal.c" "src/net_service.c" "src/wifi_sta.c"
     INCLUDE_DIRS "include" "core"
     REQUIRES mira_ui mira_config mira_web mira_vpn mira_cert

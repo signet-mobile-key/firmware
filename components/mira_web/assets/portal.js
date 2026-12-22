@@ -38,7 +38,15 @@
     if (!on) syncVpn();
   }
   async function jsonRequest(path, options) {
-    const res = await fetch(path, Object.assign({ cache: 'no-store' }, options || {}));
+    const opts = Object.assign({ cache: 'no-store' }, options || {});
+    if ((opts.method || 'GET').toUpperCase() === 'POST') {
+      const headers = Object.assign({}, opts.headers || {});
+      const hasType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+      if (!hasType) headers['Content-Type'] = 'application/json';
+      headers['X-MIRA-Request'] = '1';
+      opts.headers = headers;
+    }
+    const res = await fetch(path, opts);
     let data = {};
     try { data = await res.json(); } catch (e) { data = {}; }
     if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
@@ -65,9 +73,11 @@
   }
   function setLoginLink(url) {
     const link = $('login-link');
-    if (url) {
-      link.href = url;
-      link.textContent = url;
+    const safe = (typeof url === 'string' && /^https?:\/\//i.test(url) &&
+      !/[\u0000-\u001f\u007f]/.test(url)) ? url : '';
+    if (safe) {
+      link.href = safe;
+      link.textContent = safe;
       $('login-url-row').hidden = false;
       $('copy-login').disabled = false;
     } else {
@@ -101,7 +111,9 @@
     $('cert-status').textContent = line;
     const row = $('https-link-row');
     const link = $('https-link');
-    if (s.https && s.https_url && /^https:\/\//.test(s.https_url)) {
+    const httpsSafe = typeof s.https_url === 'string' && /^https:\/\//.test(s.https_url) &&
+      !/[\u0000-\u001f\u007f]/.test(s.https_url);
+    if (s.https && httpsSafe) {
       link.href = s.https_url;
       link.textContent = s.https_url;
       row.hidden = false;

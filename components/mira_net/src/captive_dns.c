@@ -1,12 +1,17 @@
 #include "net_internal.h"
 
+#include <errno.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_log.h"
+#include "lwip/inet.h"
 #include "lwip/sockets.h"
 
+static const char *TAG = "mira_dns";
 static TaskHandle_t s_task;
 static volatile bool s_run;
 static int s_sock = -1;
@@ -29,9 +34,24 @@ static void dns_task(void *arg)
     uint8_t in[512];
     uint8_t out[512];
     while (s_run) {
+        int sock = s_sock;
+        if (sock < 0) break;
         struct sockaddr_in from;
         socklen_t fromlen = sizeof from;
-        int n = recvfrom(s_sock, in, sizeof in, 0, (struct sockaddr *)&from, &fromlen);
+        int n = recvfrom(sock, in, sizeof in, 0, (struct sockaddr *)&from, &fromlen);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            if (!s_run || errno == EBADF) break;
+            vTaskDelay(pdMS_TO_TICKS(50));
+            continue;
+        }
+        /* Only answer clients on the setup AP subnet (192.168.4.0/24). The
+         * socket is bound to all interfaces, so in login probe mode it also
+         * receives LAN traffic to the station address; don't hijack DNS there. */
+        if (from.sin_family != AF_INET ||
+            (ntohl(from.sin_addr.s_addr) & 0xFFFFFF00u) != 0xC0A80400u) {
+            continue;
+        }
         if (n < 12) continue;
         size_t qend = skip_name(in, (size_t)n, 12);
         if (!qend || qend + 4 > (size_t)n) continue;
@@ -56,31 +76,38 @@ static void dns_task(void *arg)
             out[6] = 0;
             out[7] = 0;
         }
-        sendto(s_sock, out, pos, 0, (struct sockaddr *)&from, fromlen);
+        sendto(sock, out, pos, 0, (struct sockaddr *)&from, fromlen);
     }
+    int sock = s_sock;
     s_sock = -1;
+    if (sock >= 0) close(sock);
+    s_task = NULL;
     vTaskDelete(NULL);
 }
 
 esp_err_t mira_captive_dns_start(void)
 {
     if (s_task) return ESP_OK;
-    s_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s_sock < 0) return ESP_FAIL;
+    int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (sock < 0) return ESP_FAIL;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
+    (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
     addr.sin_port = htons(53);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
-    if (bind(s_sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
-        close(s_sock);
-        s_sock = -1;
+    if (bind(sock, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(sock);
         return ESP_FAIL;
     }
+    s_sock = sock;
     s_run = true;
+    s_task = NULL;
     if (xTaskCreate(dns_task, "mira_dns", 3072, NULL, 4, &s_task) != pdPASS) {
         s_run = false;
-        close(s_sock);
+        s_task = NULL;
+        close(sock);
         s_sock = -1;
         return ESP_ERR_NO_MEM;
     }
@@ -89,13 +116,15 @@ esp_err_t mira_captive_dns_start(void)
 
 void mira_captive_dns_stop(void)
 {
-    if (!s_task) return;
     s_run = false;
-    TaskHandle_t t = s_task;
-    s_task = NULL;
-    vTaskDelete(t);
-    if (s_sock >= 0) {
-        close(s_sock);
-        s_sock = -1;
+    if (s_task) {
+        /* The task uses a short recv timeout and owns closing the socket. */
+        for (int i = 0; i < 100 && s_task; i++) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        if (s_task) {
+            ESP_LOGW(TAG, "captive DNS task did not stop within 1 s");
+            return;
+        }
     }
 }

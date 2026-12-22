@@ -13,6 +13,7 @@
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_net_logic.h"
+#include "mira_portal_logic.h"
 #include "mira_web.h"
 
 #define MIRA_BODY_MAX 8192
@@ -21,9 +22,71 @@ static httpd_handle_t s_https_server;
 static mira_config_t s_base;
 static const char *TAG = "mira_portal";
 
-static size_t append_escaped(char *dst, size_t cap, size_t pos, const char *s);
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body);
 static bool load_cfg(mira_config_t *cfg);
+static bool is_normal_request(httpd_req_t *req);
+
+static void set_security_headers(httpd_req_t *req)
+{
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    httpd_resp_set_hdr(req, "X-Frame-Options", "DENY");
+    httpd_resp_set_hdr(req, "Referrer-Policy", "no-referrer");
+    httpd_resp_set_hdr(req, "Content-Security-Policy",
+                       "default-src 'self'; img-src 'self' data:; "
+                       "style-src 'self'; script-src 'self'; base-uri 'none'; "
+                       "frame-ancestors 'none'; form-action 'self'");
+    httpd_resp_set_hdr(req, "Permissions-Policy", "camera=(), microphone=(), geolocation=()");
+}
+
+static bool get_header(httpd_req_t *req, const char *name, char *out, size_t cap)
+{
+    if (!out || cap == 0) return false;
+    size_t len = httpd_req_get_hdr_value_len(req, name);
+    if (len == 0 || len >= cap) return false;
+    if (httpd_req_get_hdr_value_str(req, name, out, cap) != ESP_OK) return false;
+    out[cap - 1] = '\0';
+    return true;
+}
+
+/* Reject cross-site form/fetch requests: state-changing endpoints require a
+ * custom header (which cross-origin forms cannot set), a JSON content type,
+ * and, when the browser sends Origin, an exact same-host match. */
+static bool require_post_protection(httpd_req_t *req)
+{
+    char token[8];
+    if (!get_header(req, "X-MIRA-Request", token, sizeof token) ||
+        strcmp(token, "1") != 0) {
+        return false;
+    }
+    char ct[64];
+    if (!get_header(req, "Content-Type", ct, sizeof ct) ||
+        !mira_portal_content_type_json(ct)) {
+        return false;
+    }
+    size_t olen = httpd_req_get_hdr_value_len(req, "Origin");
+    if (olen > 0) {
+        char origin[160];
+        char host[128];
+        if (olen >= sizeof origin) return false;
+        if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof origin) != ESP_OK)
+            return false;
+        origin[sizeof origin - 1] = '\0';
+        size_t hlen = httpd_req_get_hdr_value_len(req, "Host");
+        if (hlen == 0 || hlen >= sizeof host) return false;
+        if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof host) != ESP_OK)
+            return false;
+        host[sizeof host - 1] = '\0';
+        if (!mira_portal_origin_matches(origin, host, is_normal_request(req)))
+            return false;
+    }
+    return true;
+}
+
+static esp_err_t send_forbidden(httpd_req_t *req)
+{
+    return send_json(req, "403 Forbidden", "{\"error\":\"forbidden request\"}");
+}
 
 static bool is_normal_request(httpd_req_t *req)
 {
@@ -52,12 +115,64 @@ static bool tailnet_peer_allowed(int fd)
     return false;
 }
 
+/* The setup portal is intended only for clients on the setup AP. In login
+ * probe mode the station interface is up at the same time, so the unauthenticated
+ * setup portal must not be reachable on the LAN/station address. Check the
+ * local (destination) address, which is 192.168.4.1 only for AP clients. */
+static bool setup_ap_local(int fd)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl = sizeof ss;
+    memset(&ss, 0, sizeof ss);
+    if (fd < 0 || getsockname(fd, (struct sockaddr *)&ss, &sl) != 0) return false;
+    bool local_ok = false;
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *s4 = (const struct sockaddr_in *)&ss;
+        local_ok = ntohl(s4->sin_addr.s_addr) == 0xC0A80401u; /* 192.168.4.1 */
+    } else if (ss.ss_family == AF_INET6) {
+        const uint8_t *a = (const uint8_t *)&((const struct sockaddr_in6 *)&ss)->sin6_addr;
+        bool mapped = true;
+        for (int i = 0; i < 10; i++) if (a[i] != 0) mapped = false;
+        if (mapped && a[10] == 0xff && a[11] == 0xff) {
+            uint32_t ip = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) |
+                          ((uint32_t)a[14] << 8) | (uint32_t)a[15];
+            local_ok = ip == 0xC0A80401u;
+        }
+    }
+    if (!local_ok) return false;
+
+    /* Also require the peer to be on the setup SoftAP subnet (192.168.4.0/24)
+     * so an APSTA station-side host cannot reach the portal via the AP address. */
+    struct sockaddr_storage peer;
+    socklen_t pl = sizeof peer;
+    memset(&peer, 0, sizeof peer);
+    if (getpeername(fd, (struct sockaddr *)&peer, &pl) != 0) return false;
+    const uint8_t *p = NULL;
+    if (peer.ss_family == AF_INET) {
+        p = (const uint8_t *)&((const struct sockaddr_in *)&peer)->sin_addr;
+    } else if (peer.ss_family == AF_INET6) {
+        const uint8_t *a = (const uint8_t *)&((const struct sockaddr_in6 *)&peer)->sin6_addr;
+        bool mapped = true;
+        for (int i = 0; i < 10; i++) if (a[i] != 0) mapped = false;
+        if (mapped && a[10] == 0xff && a[11] == 0xff) p = a + 12;
+    }
+    return p && p[0] == 192 && p[1] == 168 && p[2] == 4;
+}
+
 static bool guard_request(httpd_req_t *req)
 {
-    if (!is_normal_request(req)) return true;
+    int fd = httpd_req_to_sockfd(req);
+    if (!is_normal_request(req)) {
+        if (!setup_ap_local(fd)) {
+            (void)send_json(req, "403 Forbidden",
+                            "{\"error\":\"setup portal is only available on the setup access point\"}");
+            return false;
+        }
+        return true;
+    }
     mira_config_t cfg;
     if (load_cfg(&cfg) && cfg.web_tailnet_only) {
-        if (!tailnet_peer_allowed(httpd_req_to_sockfd(req))) {
+        if (!tailnet_peer_allowed(fd)) {
             (void)send_json(req, "403 Forbidden",
                             "{\"error\":\"web interface is restricted to the tailnet\"}");
             return false;
@@ -70,14 +185,20 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *bod
 {
     if (status) httpd_resp_set_status(req, status);
     httpd_resp_set_type(req, "application/json");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    set_security_headers(req);
     return httpd_resp_sendstr(req, body);
 }
 
 static esp_err_t send_error(httpd_req_t *req, const char *msg)
 {
-    char body[160];
-    snprintf(body, sizeof body, "{\"error\":\"%s\"}", msg);
+    char body[256];
+    mira_jbuf_t jb;
+    mira_jbuf_init(&jb, body, sizeof body);
+    if (!mira_jbuf_append(&jb, "{\"error\":") ||
+        !mira_jbuf_append_json_string(&jb, msg ? msg : "error") ||
+        !mira_jbuf_append(&jb, "}") || !mira_jbuf_ok(&jb)) {
+        return send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+    }
     return send_json(req, "400 Bad Request", body);
 }
 
@@ -90,7 +211,7 @@ static esp_err_t asset_handler(httpd_req_t *req)
     if (!data) data = mira_web_asset("/", &len, &mime);
     if (!data) return ESP_FAIL;
     httpd_resp_set_type(req, mime);
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    set_security_headers(req);
     return httpd_resp_send(req, (const char *)data, len);
 }
 
@@ -137,29 +258,40 @@ static esp_err_t status_get(httpd_req_t *req)
     bool https = mira_https_portal_active();
 
     char out[1536];
-    int n = snprintf(out, sizeof out,
-                     "{\"version\":\"0.1.0\",\"setup\":%s,\"wifi\":\"%s\","
-                     "\"vpn\":\"%s\",\"login_probe\":%s,\"login_url\":\"",
-                     setup ? "true" : "false", wifi_phase_name(st.wifi),
-                     vpn_phase_name(st.vpn), probe ? "true" : "false");
-    if (n < 0 || (size_t)n >= sizeof out) return send_error(req, "status encoding failed");
-    size_t pos = append_escaped(out, sizeof out, (size_t)n,
-                                has_login_url ? login_url : "");
-    pos += (size_t)snprintf(out + pos, sizeof out - pos, "\",\"fqdn\":\"");
-    pos = append_escaped(out, sizeof out, pos, fqdn);
-    pos += (size_t)snprintf(out + pos, sizeof out - pos,
-                            "\",\"cert_status\":\"%s\",\"cert_ready\":%s,\"cert_domain\":\"",
-                            mira_cert_phase_name(cert_phase), cert_ready ? "true" : "false");
-    pos = append_escaped(out, sizeof out, pos, cert_domain);
-    pos += (size_t)snprintf(out + pos, sizeof out - pos, "\",\"cert_error\":\"");
-    pos = append_escaped(out, sizeof out, pos, cert_error);
     char https_url[MIRA_VPN_FQDN_MAX + 16] = "";
-    if (fqdn[0] && https) snprintf(https_url, sizeof https_url, "https://%s/", fqdn);
-    pos += (size_t)snprintf(out + pos, sizeof out - pos, "\",\"https\":%s,\"https_url\":\"",
-                            https ? "true" : "false");
-    pos = append_escaped(out, sizeof out, pos, https_url);
-    snprintf(out + pos, sizeof out - pos, "\"}");
-    return send_json(req, NULL, out);
+    if (fqdn[0] && https) {
+        int hu = snprintf(https_url, sizeof https_url, "https://%s/", fqdn);
+        if (hu < 0 || (size_t)hu >= sizeof https_url) https_url[0] = '\0';
+    }
+    mira_jbuf_t jb;
+    mira_jbuf_init(&jb, out, sizeof out);
+    mira_jbuf_append_fmt(&jb,
+                         "{\"version\":\"0.1.0\",\"setup\":%s,\"wifi\":\"%s\","
+                         "\"vpn\":\"%s\",\"login_probe\":%s,\"login_url\":",
+                         setup ? "true" : "false", wifi_phase_name(st.wifi),
+                         vpn_phase_name(st.vpn), probe ? "true" : "false");
+    mira_jbuf_append_json_string(&jb, has_login_url ? login_url : "");
+    mira_jbuf_append(&jb, ",\"fqdn\":");
+    mira_jbuf_append_json_string(&jb, fqdn);
+    mira_jbuf_append(&jb, ",\"cert_status\":");
+    mira_jbuf_append_json_string(&jb, mira_cert_phase_name(cert_phase));
+    mira_jbuf_append_fmt(&jb, ",\"cert_ready\":%s,\"cert_domain\":",
+                         cert_ready ? "true" : "false");
+    mira_jbuf_append_json_string(&jb, cert_domain);
+    mira_jbuf_append(&jb, ",\"cert_error\":");
+    mira_jbuf_append_json_string(&jb, cert_error);
+    mira_jbuf_append_fmt(&jb, ",\"https\":%s,\"https_url\":",
+                         https ? "true" : "false");
+    mira_jbuf_append_json_string(&jb, https_url);
+    mira_jbuf_append(&jb, "}");
+    if (!mira_jbuf_ok(&jb)) {
+        mira_portal_secure_zero(login_url, sizeof login_url);
+        return send_error(req, "status encoding failed");
+    }
+    esp_err_t res = send_json(req, NULL, out);
+    mira_portal_secure_zero(login_url, sizeof login_url);
+    mira_portal_secure_zero(out, sizeof out);
+    return res;
 }
 
 static bool load_cfg(mira_config_t *cfg)
@@ -188,13 +320,17 @@ static bool read_body(httpd_req_t *req, char **out)
     char *buf = malloc(req->content_len + 1);
     if (!buf) return false;
     size_t got = 0;
+    unsigned retries = 0;
     while (got < req->content_len) {
         int r = httpd_req_recv(req, buf + got, req->content_len - got);
+        if (r == HTTPD_SOCK_ERR_TIMEOUT && retries++ < 3) continue;
         if (r <= 0) {
+            mira_portal_secure_zero(buf, req->content_len + 1);
             free(buf);
             return false;
         }
         got += (size_t)r;
+        retries = 0;
     }
     buf[got] = 0;
     *out = buf;
@@ -204,13 +340,18 @@ static bool read_body(httpd_req_t *req, char **out)
 static esp_err_t config_post(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
+    if (!require_post_protection(req)) return send_forbidden(req);
     bool normal = is_normal_request(req);
     char *body = NULL;
     if (!read_body(req, &body)) return send_error(req, "invalid body");
     mira_config_t cfg;
-    load_cfg(&cfg);
+    if (!load_cfg(&cfg)) {
+        free(body);
+        return send_error(req, "no configuration");
+    }
     char err[64] = {0};
     mira_cfg_err_t r = mira_config_apply_json(&cfg, body, strlen(body), err, sizeof err);
+    mira_portal_secure_zero(body, req->content_len + 1);
     free(body);
     if (r != MIRA_CFG_OK) return send_error(req, err[0] ? err : "invalid configuration");
     r = mira_config_validate(&cfg, err, sizeof err);
@@ -245,59 +386,67 @@ static esp_err_t config_post(httpd_req_t *req)
     return e;
 }
 
-static size_t append_escaped(char *dst, size_t cap, size_t pos, const char *s)
-{
-    for (; *s && pos + 8 < cap; s++) {
-        unsigned char c = (unsigned char)*s;
-        if (c == '"' || c == '\\') {
-            dst[pos++] = '\\';
-            dst[pos++] = (char)c;
-        } else if (c < 0x20) {
-            pos += (size_t)snprintf(dst + pos, cap - pos, "\\u%04x", c);
-        } else {
-            dst[pos++] = (char)c;
-        }
-    }
-    dst[pos] = 0;
-    return pos;
-}
-
 static esp_err_t scan_post(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
+    if (!require_post_protection(req)) return send_forbidden(req);
     wifi_scan_config_t sc;
     memset(&sc, 0, sizeof sc);
     esp_err_t err = esp_wifi_scan_start(&sc, true);
-    char *out = malloc(2048);
-    if (!out) return send_error(req, "out of memory");
     if (err != ESP_OK) {
-        free(out);
         return send_json(req, NULL, "{\"networks\":[]}");
     }
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
     if (num > 16) num = 16;
     wifi_ap_record_t *rec = num ? calloc(num, sizeof *rec) : NULL;
-    if (rec) esp_wifi_scan_get_ap_records(&num, rec);
-    for (uint16_t i = 0; i < num; i++) {
-        for (uint16_t j = i + 1; j < num; j++) {
-            if (rec[j].rssi > rec[i].rssi) {
-                wifi_ap_record_t t = rec[i];
-                rec[i] = rec[j];
-                rec[j] = t;
+    if (num && !rec) return send_error(req, "out of memory");
+    if (rec && esp_wifi_scan_get_ap_records(&num, rec) != ESP_OK) num = 0;
+    if (rec) {
+        for (uint16_t i = 0; i < num; i++) {
+            for (uint16_t j = i + 1; j < num; j++) {
+                if (rec[j].rssi > rec[i].rssi) {
+                    wifi_ap_record_t t = rec[i];
+                    rec[i] = rec[j];
+                    rec[j] = t;
+                }
             }
         }
     }
-    size_t pos = (size_t)snprintf(out, 2048, "{\"networks\":[");
-    for (uint16_t i = 0; rec && i < num && pos + 100 < 2048; i++) {
-        if (i) out[pos++] = ',';
-        pos += (size_t)snprintf(out + pos, 2048 - pos, "{\"ssid\":\"");
-        pos = append_escaped(out, 2048, pos, (const char *)rec[i].ssid);
-        pos += (size_t)snprintf(out + pos, 2048 - pos,
-                                "\",\"rssi\":%d,\"auth\":%d}", rec[i].rssi, (int)rec[i].authmode);
+    char *out = malloc(4096);
+    if (!out) {
+        free(rec);
+        return send_error(req, "out of memory");
     }
-    snprintf(out + pos, 2048 - pos, "]}");
+    mira_jbuf_t jb;
+    mira_jbuf_init(&jb, out, 4096);
+    mira_jbuf_append(&jb, "{\"networks\":[");
+    bool first = true;
+    for (uint16_t i = 0; rec && i < num; i++) {
+        char ssid[33];
+        size_t slen = strnlen((const char *)rec[i].ssid, sizeof rec[i].ssid);
+        memcpy(ssid, rec[i].ssid, slen);
+        ssid[slen] = '\0';
+
+        size_t save = jb.len;
+        bool ok = mira_jbuf_append(&jb, first ? "{\"ssid\":" : ",{\"ssid\":");
+        if (ok) ok = mira_jbuf_append_json_string(&jb, ssid);
+        if (ok) ok = mira_jbuf_append_fmt(&jb, ",\"rssi\":%d,\"auth\":%d}",
+                                          rec[i].rssi, (int)rec[i].authmode);
+        if (!ok || !mira_jbuf_ok(&jb)) {
+            jb.len = save;
+            jb.failed = false;
+            if (jb.cap) jb.buf[jb.len] = '\0';
+            break;
+        }
+        first = false;
+    }
+    mira_jbuf_append(&jb, "]}");
     free(rec);
+    if (!mira_jbuf_ok(&jb)) {
+        free(out);
+        return send_error(req, "scan encoding failed");
+    }
     esp_err_t e = send_json(req, NULL, out);
     free(out);
     return e;
@@ -306,6 +455,7 @@ static esp_err_t scan_post(httpd_req_t *req)
 static esp_err_t reboot_post(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
+    if (!require_post_protection(req)) return send_forbidden(req);
     esp_err_t e = send_json(req, NULL, "{\"ok\":true,\"reboot\":true}");
     mira_net_schedule_reboot(500);
     return e;
@@ -316,7 +466,7 @@ static esp_err_t redirect_handler(httpd_req_t *req)
     if (!guard_request(req)) return ESP_OK;
     httpd_resp_set_status(req, "302 Found");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    set_security_headers(req);
     return httpd_resp_send(req, NULL, 0);
 }
 
@@ -398,6 +548,7 @@ esp_err_t mira_https_portal_start(void)
     size_t cert_len = 0, key_len = 0;
     if (!mira_cert_copy_pem(cert, MIRA_CERT_PEM_MAX, &cert_len,
                             key, MIRA_CERT_KEY_MAX, &key_len)) {
+        mira_portal_secure_zero(key, MIRA_CERT_KEY_MAX);
         free(cert);
         free(key);
         return ESP_ERR_NOT_FOUND;
@@ -413,7 +564,9 @@ esp_err_t mira_https_portal_start(void)
     cfg.httpd.lru_purge_enable = true;
     cfg.httpd.uri_match_fn = httpd_uri_match_wildcard;
     esp_err_t err = httpd_ssl_start(&s_https_server, &cfg);
-    /* httpd_ssl_start() copies both PEM buffers internally. */
+    /* httpd_ssl_start() copies both PEM buffers internally. Wipe our private
+     * key copy before returning it to the heap. */
+    mira_portal_secure_zero(key, MIRA_CERT_KEY_MAX);
     free(cert);
     free(key);
     if (err != ESP_OK) {
