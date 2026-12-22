@@ -10,6 +10,13 @@ ACME HTTPS config UI for the node's MagicDNS name.
 > ACME certificate issuance, HTTPS serving, same-user filtering, memory use on a
 > real no-PSRAM board and browser flashing remain pending.
 
+## Repositories
+
+MIRA ONE is split into three local repositories: `esp32_case` (enclosure and
+CAD), `esp32_firmware` (this repository), and `esp32_site` (static site and
+browser flasher). The site repository imports `dist/` from this repo when
+building; no built firmware binary is committed there.
+
 ## Requirements and toolchain
 
 - ESP32-S3 SuperMini assumed configuration: 4 MB flash, ~400 KB SRAM, no PSRAM,
@@ -19,7 +26,6 @@ ACME HTTPS config UI for the node's MagicDNS name.
 - First-time toolchain install:
 
 ```bash
-cd firmware
 bash scripts/setup_esp_idf.sh     # installs ESP-IDF v5.5.7 + tools
 ```
 
@@ -29,12 +35,13 @@ dependency is pulled.
 
 ## Host tests and build
 
-Run from the repository root (or `firmware/` with adjusted paths):
+Run from this repository root:
 
 ```bash
-make fw-test                         # host C tests with ASan/UBSan
-bash firmware/scripts/fw_build.sh    # IDF build + merge-bin + site manifest
-make fw-all                          # host tests + firmware + site
+bash scripts/fw_test.sh    # host C tests with ASan/UBSan + NVS config audit
+bash scripts/fw_build.sh   # IDF build + merge-bin + dist/ manifest for the site repo
+make fw-test               # convenience target for the host tests
+make fw-build              # convenience target for the firmware build
 ```
 
 Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
@@ -51,14 +58,16 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `check_v6_source.py` — source audit that the vendored fork keeps the
   dual-stack/IPv6-only patches and both address families.
 
-`scripts/fw_build.sh` runs `idf.py -C firmware build`, then
-`idf.py -C firmware merge-bin`, copies the merged image to
-`site/firmware/mira_one-<version>.bin`, and writes
-`site/firmware/manifest.json` with `chipFamily: ESP32-S3` and a single part at
-offset `0`. `firmware/version.txt` is currently `0.1.0`.
+`scripts/fw_build.sh` runs `idf.py -C . build`, then
+`idf.py -C . merge-bin`, copies the merged image to
+`dist/mira_one-<version>.bin`, and writes `dist/manifest.json` with
+`chipFamily: ESP32-S3` and a single part at offset `0`. The site repository
+consumes these generated files at build/deploy time; `dist/` is ignored and
+never committed. `version.txt` is currently `0.1.0`.
 
 Build outputs: `build/mira_one.bin` (app), `build/mira_one_merged.bin`
-(bootloader + partition table + app), `build/mira_one.elf`. Flasher args use
+(bootloader + partition table + app), `build/mira_one.elf`; release flasher
+artifacts are copied to `dist/` (ignored). Flasher args use
 `dio`, 80 MHz, 4 MB flash; bootloader at `0x0`, partition table at `0x8000`,
 app at `0x10000`.
 
