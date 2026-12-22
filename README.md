@@ -71,17 +71,17 @@ Default build (VPN + demo + control TLS enabled):
 
 | Metric | Bytes |
 |---|---:|
-| Merged image (`mira_one-0.1.0.bin`) | 1,352,400 |
-| App binary (`mira_one.bin`) | 1,286,864 |
-| Flash code | 877,126 |
-| Flash data | 285,312 |
-| DIRAM used (51.05 % of 341,760) | 174,467 (167,293 free) |
+| Merged image (`mira_one-0.1.0.bin`) | 1,360,672 |
+| App binary (`mira_one.bin`) | 1,295,136 |
+| Flash code | 883,786 |
+| Flash data | 286,928 |
+| DIRAM used (51.05 % of 341,760) | 174,475 (167,285 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
-| `libmicrolink_v6.a` total (from `size-components`) | 107,765 |
+| `libmicrolink_v6.a` total (from `size-components`) | 108,675 |
 
 VPN-disabled variant (`CONFIG_MIRA_VPN_ENABLED=n`, rebuilt after the
-certificate/HTTPS changes): app binary 983,200 bytes; Flash code 692,710;
-Flash data 166,368; DIRAM 164,707 (48.19 %, 177,053 free). Re-run the command
+security-hardening changes): app binary 987,712 bytes; Flash code 696,002;
+Flash data 167,584; DIRAM 164,715 (48.2 %, 177,045 free). Re-run the command
 if you need exact bytes for a release. Runtime heap/stack consumption of
 MicroLink, ACME and HTTPS tasks without PSRAM has **not** been measured on
 hardware.
