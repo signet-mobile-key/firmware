@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 
 #include "freertos/FreeRTOS.h"
@@ -36,9 +37,12 @@
 #include "mbedtls/x509_csr.h"
 
 #include "cJSON.h"
+#include "mira_cert_logic.h"
 #include "mira_vpn.h"
 
 static const char *TAG = "mira_cert";
+
+static long civil_to_epoch(int year, int mon, int day, int hour, int min, int sec);
 
 #define CERT_NVS_NS "mira_cert"
 #define CERT_MAX 8192
@@ -73,6 +77,7 @@ typedef struct {
 typedef struct {
     char nonce[NONCE_MAX];
     char location[URL_MAX];
+    bool invalid;
 } header_ctx_t;
 
 typedef struct {
@@ -110,19 +115,17 @@ static void lock_init(void)
 
 static void cert_set_phase(mira_cert_phase_t phase, const char *err)
 {
+    char clean[192];
+    mira_cert_sanitize_text(clean, sizeof clean, err ? err : "");
     lock_init();
     if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
     bool changed = (s_phase != phase);
     s_phase = phase;
-    if (err) {
-        snprintf(s_error, sizeof s_error, "%s", err);
-    } else {
-        s_error[0] = '\0';
-    }
+    snprintf(s_error, sizeof s_error, "%s", clean);
     if (s_mutex) xSemaphoreGive(s_mutex);
     if (changed) ESP_LOGI(TAG, "certificate state: %s%s%s",
-                          mira_cert_phase_name(phase), err && err[0] ? " (" : "",
-                          err && err[0] ? err : "");
+                          mira_cert_phase_name(phase), clean[0] ? " (" : "",
+                          clean[0] ? clean : "");
 }
 
 const char *mira_cert_phase_name(mira_cert_phase_t phase)
@@ -139,30 +142,25 @@ const char *mira_cert_phase_name(mira_cert_phase_t phase)
     return "unknown";
 }
 
-static bool contains_ci(const char *haystack, const char *needle)
-{
-    if (!haystack || !needle || !needle[0]) return false;
-    size_t nl = strlen(needle);
-    for (const char *p = haystack; *p; p++) {
-        size_t i = 0;
-        while (i < nl && p[i] &&
-               tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i])) {
-            i++;
-        }
-        if (i == nl) return true;
-    }
-    return false;
-}
-
 static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 {
     if (evt->event_id != HTTP_EVENT_ON_HEADER || !evt->user_data) return ESP_OK;
     header_ctx_t *hc = (header_ctx_t *)evt->user_data;
     if (!evt->header_key || !evt->header_value) return ESP_OK;
-    if (contains_ci(evt->header_key, "replay-nonce")) {
-        snprintf(hc->nonce, sizeof hc->nonce, "%s", evt->header_value);
-    } else if (contains_ci(evt->header_key, "location")) {
-        snprintf(hc->location, sizeof hc->location, "%s", evt->header_value);
+    if (strcasecmp(evt->header_key, "replay-nonce") == 0) {
+        if (strlen(evt->header_value) >= sizeof hc->nonce) {
+            hc->invalid = true;
+            hc->nonce[0] = '\0';
+        } else {
+            snprintf(hc->nonce, sizeof hc->nonce, "%s", evt->header_value);
+        }
+    } else if (strcasecmp(evt->header_key, "location") == 0) {
+        if (strlen(evt->header_value) >= sizeof hc->location) {
+            hc->invalid = true;
+            hc->location[0] = '\0';
+        } else {
+            snprintf(hc->location, sizeof hc->location, "%s", evt->header_value);
+        }
     }
     return ESP_OK;
 }
@@ -173,8 +171,11 @@ static esp_err_t http_event_handler(esp_http_client_event_t *evt)
 static int http_do(const char *method, const char *url, const char *body,
                    const char *content_type, const char *accept, http_res_t *out)
 {
+    if (!out) return -1;
     memset(out, 0, sizeof *out);
-    if (!url || !url[0]) return -1;
+    /* Every ACME request, including directory/order/challenge URLs supplied
+     * by the server, must be HTTPS; never follow plaintext or non-HTTP URLs. */
+    if (!mira_cert_url_https_ok(url, URL_MAX - 1)) return -1;
 
     header_ctx_t hc;
     memset(&hc, 0, sizeof hc);
@@ -242,6 +243,10 @@ static int http_do(const char *method, const char *url, const char *body,
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
 
+    if (hc.invalid) {
+        free(buf);
+        return -1;
+    }
     if (buf) buf[len] = '\0';
     out->body = buf;
     out->len = len;
@@ -273,19 +278,25 @@ static void acme_http_error(char *err, size_t cap, const char *what, const http_
         if (root) {
             cJSON *d = cJSON_GetObjectItem(root, "detail");
             cJSON *t = cJSON_GetObjectItem(root, "type");
-            const char *s = cJSON_IsString(d) ? d->valuestring :
-                            (cJSON_IsString(t) ? t->valuestring : NULL);
+            const char *s = (cJSON_IsString(d) && d->valuestring) ? d->valuestring :
+                            ((cJSON_IsString(t) && t->valuestring) ? t->valuestring : NULL);
             if (s) {
-                snprintf(detail, sizeof detail, ": %s", s);
-                /* Never let a response inject line breaks into logs/UI JSON. */
-                for (char *p = detail; *p; p++) {
-                    if (*p == '\n' || *p == '\r' || *p == '"') *p = ' ';
-                }
+                char clean[100];
+                mira_cert_sanitize_text(clean, sizeof clean, s);
+                snprintf(detail, sizeof detail, ": %s", clean);
             }
             cJSON_Delete(root);
         }
     }
     set_err(err, cap, "%s failed (HTTP %d)%s", what, r->status, detail);
+}
+
+static bool copy_https_url(char *dst, size_t cap, const char *src)
+{
+    if (!dst || cap < 2 || !mira_cert_url_https_ok(src, cap - 1)) return false;
+    size_t n = strlen(src);
+    memcpy(dst, src, n + 1);
+    return true;
 }
 
 static int b64url_encode(const uint8_t *in, size_t len, char *out, size_t cap)
@@ -373,6 +384,74 @@ static bool cert_key_matches(const char *cert_pem, size_t cert_len,
     return match;
 }
 
+static bool cert_crt_matches_key(const mbedtls_x509_crt *crt, const mbedtls_pk_context *pk)
+{
+    char cx[64], cy[64], kx[64], ky[64];
+    if (key_coords_b64(&crt->pk, cx, sizeof cx, cy, sizeof cy) != 0) return false;
+    if (key_coords_b64(pk, kx, sizeof kx, ky, sizeof ky) != 0) return false;
+    return strcmp(cx, kx) == 0 && strcmp(cy, ky) == 0;
+}
+
+/* Require the leaf SAN to name the requested domain and enforce validity
+ * against authenticated time when time is already known. */
+static bool cert_crt_checks(const mbedtls_x509_crt *crt, const char *domain, long now,
+                            const char **why)
+{
+    if (!crt || !domain || !mira_cert_domain_ok(domain)) {
+        if (why) *why = "invalid domain";
+        return false;
+    }
+    bool san_match = false;
+    const mbedtls_x509_sequence *cur = &crt->subject_alt_names;
+    while (cur) {
+        mbedtls_x509_subject_alternative_name san;
+        memset(&san, 0, sizeof san);
+        if (mbedtls_x509_parse_subject_alt_name(&cur->buf, &san) == 0) {
+            if (san.type == MBEDTLS_X509_SAN_DNS_NAME && san.san.unstructured_name.p) {
+                size_t dl = strlen(domain);
+                if (san.san.unstructured_name.len == dl) {
+                    bool eq = true;
+                    for (size_t i = 0; i < dl; i++) {
+                        if (tolower((unsigned char)san.san.unstructured_name.p[i]) !=
+                            tolower((unsigned char)domain[i])) {
+                            eq = false;
+                            break;
+                        }
+                    }
+                    if (eq) san_match = true;
+                }
+            }
+            mbedtls_x509_free_subject_alt_name(&san);
+        }
+        cur = cur->next;
+    }
+    if (!san_match) {
+        if (why) *why = "certificate SAN does not match domain";
+        return false;
+    }
+    long nb = civil_to_epoch(crt->valid_from.year, crt->valid_from.mon,
+                             crt->valid_from.day, crt->valid_from.hour,
+                             crt->valid_from.min, crt->valid_from.sec);
+    long na = civil_to_epoch(crt->valid_to.year, crt->valid_to.mon,
+                             crt->valid_to.day, crt->valid_to.hour,
+                             crt->valid_to.min, crt->valid_to.sec);
+    if (na <= TIME_VALID_AFTER) {
+        if (why) *why = "invalid certificate validity";
+        return false;
+    }
+    if (now >= TIME_VALID_AFTER) {
+        if (nb > now + 300) {
+            if (why) *why = "certificate not yet valid";
+            return false;
+        }
+        if (na <= now + 60) {
+            if (why) *why = "certificate expired";
+            return false;
+        }
+    }
+    return true;
+}
+
 static int acct_thumbprint(const acme_ctx_t *a, char out[64])
 {
     char x[64], y[64];
@@ -440,6 +519,7 @@ static void acme_ctx_free(acme_ctx_t *a)
     mbedtls_pk_free(&a->cert_key);
     mbedtls_ctr_drbg_free(&a->drbg);
     mbedtls_entropy_free(&a->entropy);
+    mira_cert_secure_zero(a, sizeof *a);
 }
 
 static bool nvs_blob_load(const char *key, char *buf, size_t cap, size_t *out_len)
@@ -489,21 +569,38 @@ static bool nvs_str_save(const char *key, const char *value)
     return err == ESP_OK;
 }
 
+static void nvs_erase(const char *key)
+{
+    nvs_handle_t h;
+    if (nvs_open(CERT_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return;
+    if (nvs_erase_key(h, key) == ESP_OK) (void)nvs_commit(h);
+    nvs_close(h);
+}
+
 static int load_or_create_key(acme_ctx_t *a, const char *nvs_key, mbedtls_pk_context *pk,
                               char *pem_out, size_t pem_cap, bool *created)
 {
     if (created) *created = false;
     size_t len = 0;
     char pem[KEY_MAX];
+    memset(pem, 0, sizeof pem);
     if (nvs_blob_load(nvs_key, pem, sizeof pem, &len)) {
         if (mbedtls_pk_parse_key(pk, (const unsigned char *)pem, len, NULL, 0,
                                  mbedtls_ctr_drbg_random, &a->drbg) == 0) {
-            if (strlen(pem) + 1 > pem_cap) return -1;
-            memcpy(pem_out, pem, strlen(pem) + 1);
+            if (pem_out) {
+                size_t sl = strnlen(pem, sizeof pem);
+                if (sl >= sizeof pem || sl + 1 > pem_cap) {
+                    mira_cert_secure_zero(pem, sizeof pem);
+                    return -1;
+                }
+                memcpy(pem_out, pem, sl + 1);
+            }
+            mira_cert_secure_zero(pem, sizeof pem);
             return 0;
         }
         ESP_LOGW(TAG, "stored %s is unreadable; generating a new key", nvs_key);
     }
+    mira_cert_secure_zero(pem, sizeof pem);
     mbedtls_pk_free(pk);
     mbedtls_pk_init(pk);
     if (mbedtls_pk_setup(pk, mbedtls_pk_info_from_type(MBEDTLS_PK_ECKEY)) != 0) return -1;
@@ -511,13 +608,27 @@ static int load_or_create_key(acme_ctx_t *a, const char *nvs_key, mbedtls_pk_con
                             mbedtls_ctr_drbg_random, &a->drbg) != 0) return -1;
     if (created) *created = true;
     memset(pem, 0, sizeof pem);
-    if (mbedtls_pk_write_key_pem(pk, (unsigned char *)pem, sizeof pem) != 0) return -1;
-    size_t plen = strlen(pem) + 1;
-    if (plen > pem_cap) return -1;
-    memcpy(pem_out, pem, plen);
+    if (mbedtls_pk_write_key_pem(pk, (unsigned char *)pem, sizeof pem) != 0) {
+        mira_cert_secure_zero(pem, sizeof pem);
+        return -1;
+    }
+    size_t sl = strnlen(pem, sizeof pem);
+    if (sl == 0 || sl >= sizeof pem) {
+        mira_cert_secure_zero(pem, sizeof pem);
+        return -1;
+    }
+    size_t plen = sl + 1;
+    if (pem_out) {
+        if (plen > pem_cap) {
+            mira_cert_secure_zero(pem, sizeof pem);
+            return -1;
+        }
+        memcpy(pem_out, pem, plen);
+    }
     if (!nvs_blob_save(nvs_key, pem, plen)) {
         ESP_LOGW(TAG, "could not persist %s", nvs_key);
     }
+    mira_cert_secure_zero(pem, sizeof pem);
     return 0;
 }
 
@@ -595,9 +706,9 @@ static int acme_jws_post(acme_ctx_t *a, const char *url, const char *payload,
             cJSON_AddStringToObject(jwk, "y", y);
             cJSON_AddItemToObject(hdr, "jwk", jwk);
         } else {
-            if (!a->acct_url[0] || a->acct_url[0] == ' ') {
+            if (!mira_cert_url_https_ok(a->acct_url, URL_MAX - 1)) {
                 cJSON_Delete(hdr);
-                set_err(err, errcap, "ACME account URL missing");
+                set_err(err, errcap, "ACME account URL missing or not HTTPS");
                 break;
             }
             cJSON_AddStringToObject(hdr, "kid", a->acct_url);
@@ -691,7 +802,10 @@ static int acme_jws_post(acme_ctx_t *a, const char *url, const char *payload,
 
 static int acme_load_directory(acme_ctx_t *a, char *err, size_t errcap)
 {
-    snprintf(a->directory, sizeof a->directory, "%s", CONFIG_MIRA_CERT_ACME_DIRECTORY);
+    if (!copy_https_url(a->directory, sizeof a->directory, CONFIG_MIRA_CERT_ACME_DIRECTORY)) {
+        set_err(err, errcap, "ACME directory URL must be HTTPS");
+        return -1;
+    }
     http_res_t r;
     if (http_do("GET", a->directory, NULL, NULL, "application/json", &r) != 0) {
         set_err(err, errcap, "ACME directory connection failed");
@@ -712,13 +826,15 @@ static int acme_load_directory(acme_ctx_t *a, char *err, size_t errcap)
     cJSON *na = cJSON_GetObjectItem(root, "newAccount");
     cJSON *no = cJSON_GetObjectItem(root, "newOrder");
     int rc = -1;
-    if (cJSON_IsString(nn) && cJSON_IsString(na) && cJSON_IsString(no)) {
-        snprintf(a->new_nonce_url, sizeof a->new_nonce_url, "%s", nn->valuestring);
-        snprintf(a->new_account_url, sizeof a->new_account_url, "%s", na->valuestring);
-        snprintf(a->new_order_url, sizeof a->new_order_url, "%s", no->valuestring);
+    if (cJSON_IsString(nn) && nn->valuestring &&
+        cJSON_IsString(na) && na->valuestring &&
+        cJSON_IsString(no) && no->valuestring &&
+        copy_https_url(a->new_nonce_url, sizeof a->new_nonce_url, nn->valuestring) &&
+        copy_https_url(a->new_account_url, sizeof a->new_account_url, na->valuestring) &&
+        copy_https_url(a->new_order_url, sizeof a->new_order_url, no->valuestring)) {
         rc = 0;
     } else {
-        set_err(err, errcap, "ACME directory is missing endpoints");
+        set_err(err, errcap, "ACME directory endpoints are missing or invalid");
     }
     cJSON_Delete(root);
     return rc;
@@ -726,19 +842,22 @@ static int acme_load_directory(acme_ctx_t *a, char *err, size_t errcap)
 
 static int acme_prepare_account(acme_ctx_t *a, char *err, size_t errcap)
 {
-    char key_pem[KEY_MAX];
     bool key_created = false;
-    if (load_or_create_key(a, "acct_key", &a->acct_key, key_pem, sizeof key_pem,
+    if (load_or_create_key(a, "acct_key", &a->acct_key, NULL, 0,
                            &key_created) != 0) {
         set_err(err, errcap, "ACME account key generation failed");
         return -1;
+    }
+    if (key_created) {
+        /* A fresh account key cannot use an account URL bound to the old key. */
+        nvs_erase("acct_url");
+        nvs_erase("acct_dir");
     }
     char stored_url[URL_MAX], stored_dir[URL_MAX];
     if (!key_created && nvs_str_load("acct_url", stored_url, sizeof stored_url) &&
         nvs_str_load("acct_dir", stored_dir, sizeof stored_dir) &&
         strcmp(stored_dir, a->directory) == 0 &&
-        strncmp(stored_url, "https://", 8) == 0) {
-        snprintf(a->acct_url, sizeof a->acct_url, "%s", stored_url);
+        copy_https_url(a->acct_url, sizeof a->acct_url, stored_url)) {
         return 0;
     }
 
@@ -747,10 +866,13 @@ static int acme_prepare_account(acme_ctx_t *a, char *err, size_t errcap)
                       false, &r, err, errcap) != 0) return -1;
     int rc = -1;
     if ((r.status == 200 || r.status == 201) && r.location[0]) {
-        snprintf(a->acct_url, sizeof a->acct_url, "%s", r.location);
-        nvs_str_save("acct_url", a->acct_url);
-        nvs_str_save("acct_dir", a->directory);
-        rc = 0;
+        if (copy_https_url(a->acct_url, sizeof a->acct_url, r.location)) {
+            nvs_str_save("acct_url", a->acct_url);
+            nvs_str_save("acct_dir", a->directory);
+            rc = 0;
+        } else {
+            set_err(err, errcap, "ACME newAccount returned an invalid account URL");
+        }
     } else {
         acme_http_error(err, errcap, "ACME newAccount", &r);
     }
@@ -760,14 +882,17 @@ static int acme_prepare_account(acme_ctx_t *a, char *err, size_t errcap)
 
 static int json_get_string(const char *body, const char *key, char *out, size_t cap)
 {
-    if (!body) return -1;
+    if (!body || !out || cap == 0) return -1;
     cJSON *root = cJSON_Parse(body);
     if (!root) return -1;
     cJSON *v = cJSON_GetObjectItem(root, key);
     int rc = -1;
     if (cJSON_IsString(v) && v->valuestring) {
-        snprintf(out, cap, "%s", v->valuestring);
-        rc = 0;
+        size_t n = strlen(v->valuestring);
+        if (n < cap) {
+            memcpy(out, v->valuestring, n + 1);
+            rc = 0;
+        }
     }
     cJSON_Delete(root);
     return rc;
@@ -798,7 +923,11 @@ static int acme_new_order(acme_ctx_t *a, const char *domain, char *order_url, si
         http_res_free(&r);
         return -1;
     }
-    snprintf(order_url, order_cap, "%s", r.location);
+    if (!copy_https_url(order_url, order_cap, r.location)) {
+        set_err(err, errcap, "ACME newOrder returned an invalid order URL");
+        http_res_free(&r);
+        return -1;
+    }
     cJSON *resp = cJSON_Parse(r.body);
     http_res_free(&r);
     if (!resp) {
@@ -809,12 +938,12 @@ static int acme_new_order(acme_ctx_t *a, const char *domain, char *order_url, si
     cJSON *authz = cJSON_GetObjectItem(resp, "authorizations");
     cJSON *first_authz = (authz && cJSON_IsArray(authz)) ? cJSON_GetArrayItem(authz, 0) : NULL;
     if (cJSON_IsString(fin) && fin->valuestring &&
-        first_authz && cJSON_IsString(first_authz) && first_authz->valuestring) {
-        snprintf(finalize_url, finalize_cap, "%s", fin->valuestring);
-        snprintf(authz_url, authz_cap, "%s", first_authz->valuestring);
+        first_authz && cJSON_IsString(first_authz) && first_authz->valuestring &&
+        copy_https_url(finalize_url, finalize_cap, fin->valuestring) &&
+        copy_https_url(authz_url, authz_cap, first_authz->valuestring)) {
         rc = 0;
     } else {
-        set_err(err, errcap, "ACME order missing authorization/finalize");
+        set_err(err, errcap, "ACME order missing or invalid authorization/finalize");
         rc = -1;
     }
     cJSON_Delete(resp);
@@ -838,13 +967,25 @@ static int find_dns01_challenge(const char *body, char *challenge_url, size_t ur
         cJSON *ch;
         cJSON_ArrayForEach(ch, challenges) {
             cJSON *type = cJSON_GetObjectItem(ch, "type");
-            if (cJSON_IsString(type) && strcmp(type->valuestring, "dns-01") == 0) {
+            if (cJSON_IsString(type) && type->valuestring &&
+                strcmp(type->valuestring, "dns-01") == 0) {
                 cJSON *url = cJSON_GetObjectItem(ch, "url");
                 cJSON *tok = cJSON_GetObjectItem(ch, "token");
-                if (cJSON_IsString(url) && cJSON_IsString(tok) &&
-                    url->valuestring && tok->valuestring) {
-                    snprintf(challenge_url, url_cap, "%s", url->valuestring);
-                    snprintf(token, token_cap, "%s", tok->valuestring);
+                if (cJSON_IsString(url) && url->valuestring &&
+                    cJSON_IsString(tok) && tok->valuestring &&
+                    copy_https_url(challenge_url, url_cap, url->valuestring)) {
+                    size_t tl = strlen(tok->valuestring);
+                    if (tl == 0 || tl >= token_cap) continue;
+                    bool tok_ok = true;
+                    for (size_t ti = 0; ti < tl; ti++) {
+                        unsigned char c = (unsigned char)tok->valuestring[ti];
+                        if (!(isalnum(c) || c == '-' || c == '_')) {
+                            tok_ok = false;
+                            break;
+                        }
+                    }
+                    if (!tok_ok) continue;
+                    memcpy(token, tok->valuestring, tl + 1);
                     rc = 0;
                     break;
                 }
@@ -878,7 +1019,9 @@ static int acme_authorize(acme_ctx_t *a, const char *domain, const char *authz_u
         return 0;
     }
     if (strcmp(status, "pending") != 0 && strcmp(status, "processing") != 0) {
-        set_err(err, errcap, "ACME authorization is %s", status[0] ? status : "unknown");
+        char clean[24];
+        mira_cert_sanitize_text(clean, sizeof clean, status);
+        set_err(err, errcap, "ACME authorization is %s", clean[0] ? clean : "unknown");
         http_res_free(&r);
         return -1;
     }
@@ -953,6 +1096,7 @@ static int acme_authorize(acme_ctx_t *a, const char *domain, const char *authz_u
 
 static int build_csr_b64(acme_ctx_t *a, const char *domain, char *out, size_t out_cap)
 {
+    if (!mira_cert_domain_ok(domain)) return -1;
     unsigned char der[1024];
     mbedtls_x509write_csr csr;
     mbedtls_x509write_csr_init(&csr);
@@ -963,7 +1107,11 @@ static int build_csr_b64(acme_ctx_t *a, const char *domain, char *out, size_t ou
     san.node.san.unstructured_name.len = strlen(domain);
 
     char subject[160];
-    snprintf(subject, sizeof subject, "CN=%s", domain);
+    int sn = snprintf(subject, sizeof subject, "CN=%s", domain);
+    if (sn < 0 || (size_t)sn >= sizeof subject) {
+        mbedtls_x509write_csr_free(&csr);
+        return -1;
+    }
     int ret = mbedtls_x509write_csr_set_subject_name(&csr, subject);
     if (ret == 0) ret = mbedtls_x509write_csr_set_subject_alternative_name(&csr, &san);
     if (ret == 0) {
@@ -1032,6 +1180,10 @@ static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
         set_err(err, errcap, "ACME certificate URL missing/timeout");
         return -1;
     }
+    if (!mira_cert_url_https_ok(cert_url, sizeof cert_url - 1)) {
+        set_err(err, errcap, "ACME certificate URL is not HTTPS");
+        return -1;
+    }
     if (acme_jws_post(a, cert_url, NULL, false, true, &r, err, errcap) != 0) return -1;
     if (r.status != 200 || !r.body || strstr(r.body, "BEGIN CERTIFICATE") == NULL) {
         acme_http_error(err, errcap, "ACME certificate download", &r);
@@ -1051,9 +1203,21 @@ static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);
     int pr = mbedtls_x509_crt_parse(&crt, (const unsigned char *)cert_pem, n);
-    mbedtls_x509_crt_free(&crt);
+    bool accepted = false;
+    const char *why = NULL;
     if (pr != 0) {
-        set_err(err, errcap, "downloaded certificate is not valid PEM");
+        why = "not valid PEM";
+    } else if (!cert_crt_matches_key(&crt, &a->cert_key)) {
+        why = "does not match private key";
+    } else if (!cert_crt_checks(&crt, domain, (long)time(NULL), &why)) {
+        accepted = false;
+    } else {
+        accepted = true;
+    }
+    mbedtls_x509_crt_free(&crt);
+    if (!accepted) {
+        set_err(err, errcap, "downloaded certificate rejected (%s)",
+                why ? why : "invalid");
         return -1;
     }
     return 0;
@@ -1125,13 +1289,24 @@ static bool save_certificate(const char *domain, const char *cert, size_t cert_l
 static void set_cached_cert(const char *domain, const char *cert, size_t cert_len,
                             const char *key, long not_after)
 {
+    (void)cert_len;
     lock_init();
     if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
-    snprintf(s_domain, sizeof s_domain, "%s", domain);
-    snprintf(s_cert, sizeof s_cert, "%s", cert);
-    s_cert_len = cert_len;
-    snprintf(s_key, sizeof s_key, "%s", key);
-    s_key_len = strlen(s_key) + 1;
+    size_t dl = strnlen(domain, DOMAIN_MAX);
+    if (dl >= DOMAIN_MAX) dl = DOMAIN_MAX - 1;
+    memcpy(s_domain, domain, dl);
+    s_domain[dl] = '\0';
+    size_t cl = strnlen(cert, CERT_MAX);
+    if (cl >= CERT_MAX) cl = CERT_MAX - 1;
+    memcpy(s_cert, cert, cl);
+    s_cert[cl] = '\0';
+    s_cert_len = cl + 1;
+    mira_cert_secure_zero(s_key, sizeof s_key);
+    size_t kl = strnlen(key, KEY_MAX);
+    if (kl >= KEY_MAX) kl = KEY_MAX - 1;
+    memcpy(s_key, key, kl);
+    s_key[kl] = '\0';
+    s_key_len = kl + 1;
     s_not_after = not_after;
     s_generation++;
     if (s_mutex) xSemaphoreGive(s_mutex);
@@ -1143,6 +1318,7 @@ static bool load_cached_certificate(void)
     char *key = malloc(KEY_MAX);
     char domain[DOMAIN_MAX];
     if (!cert || !key) {
+        if (key) mira_cert_secure_zero(key, KEY_MAX);
         free(cert);
         free(key);
         return false;
@@ -1150,18 +1326,30 @@ static bool load_cached_certificate(void)
     size_t clen = 0, klen = 0;
     bool loaded = nvs_blob_load("cert", cert, CERT_MAX, &clen) &&
                   nvs_blob_load("key", key, KEY_MAX, &klen) &&
-                  nvs_str_load("domain", domain, sizeof domain);
-    if (loaded && cert_key_matches(cert, clen, key, klen)) {
-        long na = cert_not_after(cert, clen);
-        if (na > 0) {
+                  nvs_str_load("domain", domain, sizeof domain) &&
+                  mira_cert_domain_ok(domain) &&
+                  cert_key_matches(cert, clen, key, klen);
+    if (loaded) {
+        mbedtls_x509_crt crt;
+        mbedtls_x509_crt_init(&crt);
+        int pr = mbedtls_x509_crt_parse(&crt, (const unsigned char *)cert, clen);
+        const char *why = NULL;
+        bool ok = (pr == 0) &&
+                  cert_crt_checks(&crt, domain, (long)time(NULL), &why);
+        mbedtls_x509_crt_free(&crt);
+        long na = ok ? cert_not_after(cert, clen) : 0;
+        if (ok && na > 0) {
             set_cached_cert(domain, cert, clen, key, na);
             ESP_LOGI(TAG, "loaded cached certificate for %s", domain);
         } else {
+            ESP_LOGW(TAG, "cached certificate rejected%s%s",
+                     why ? ": " : "", why ? why : "");
             loaded = false;
         }
     } else {
         loaded = false;
     }
+    mira_cert_secure_zero(key, KEY_MAX);
     free(cert);
     free(key);
     return loaded;
@@ -1202,9 +1390,10 @@ static void cert_task(void *arg)
             continue;
         }
         char domain[DOMAIN_MAX];
-        if (!mira_vpn_get_cert_domain(domain, sizeof domain) || !domain[0]) {
+        if (!mira_vpn_get_cert_domain(domain, sizeof domain) || !domain[0] ||
+            !mira_cert_domain_ok(domain)) {
             cert_set_phase(MIRA_CERT_WAITING_DOMAIN,
-                           "control server did not advertise CertDomains");
+                           "control server did not advertise a valid CertDomain");
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
@@ -1244,7 +1433,7 @@ static void cert_task(void *arg)
         bool enough_validity = domain_matches && cached_not_after > now + RENEW_MARGIN_S;
         bool still_valid = domain_matches && cached_not_after > now + 60;
 
-        if (enough_validity && s_phase != MIRA_CERT_READY) {
+        if (enough_validity && mira_cert_get_phase() != MIRA_CERT_READY) {
             cert_set_phase(MIRA_CERT_READY, NULL);
         }
         if (enough_validity) {
@@ -1254,13 +1443,14 @@ static void cert_task(void *arg)
 
         /* Renewal/request needed. Keep serving the old certificate until it
          * actually expires if it is still valid for this domain. */
-        if (s_phase != MIRA_CERT_REQUESTING) {
+        if (mira_cert_get_phase() != MIRA_CERT_REQUESTING) {
             cert_set_phase(MIRA_CERT_REQUESTING, NULL);
         }
         ESP_LOGI(TAG, "requesting ACME certificate for %s", domain);
         char *new_cert = malloc(CERT_MAX);
         char *new_key = malloc(KEY_MAX);
         if (!new_cert || !new_key) {
+            if (new_key) mira_cert_secure_zero(new_key, KEY_MAX);
             free(new_cert);
             free(new_key);
             cert_set_phase(MIRA_CERT_ERROR, "out of memory");
@@ -1280,6 +1470,7 @@ static void cert_task(void *arg)
             backoff_ms = 60000;
             ESP_LOGI(TAG, "certificate ready for %s", domain);
             free(new_cert);
+            mira_cert_secure_zero(new_key, KEY_MAX);
             free(new_key);
             cert_wait(pdMS_TO_TICKS(30000));
         } else {
@@ -1292,6 +1483,7 @@ static void cert_task(void *arg)
             }
             ESP_LOGW(TAG, "certificate request failed: %s", err[0] ? err : "unknown");
             free(new_cert);
+            mira_cert_secure_zero(new_key, KEY_MAX);
             free(new_key);
             cert_wait(pdMS_TO_TICKS(backoff_ms));
             if (backoff_ms < 600000) backoff_ms *= 2;
@@ -1305,10 +1497,12 @@ void mira_cert_start(bool enabled)
     lock_init();
     s_enabled = enabled;
     if (!enabled) {
-        if (s_phase != MIRA_CERT_DISABLED) cert_set_phase(MIRA_CERT_DISABLED, NULL);
+        if (mira_cert_get_phase() != MIRA_CERT_DISABLED)
+            cert_set_phase(MIRA_CERT_DISABLED, NULL);
         return;
     }
-    if (s_phase == MIRA_CERT_DISABLED) cert_set_phase(MIRA_CERT_WAITING_VPN, NULL);
+    if (mira_cert_get_phase() == MIRA_CERT_DISABLED)
+        cert_set_phase(MIRA_CERT_WAITING_VPN, NULL);
     if (!s_task_started) {
         if (xTaskCreate(cert_task, "mira_cert", 10240, NULL, 4, &s_task) == pdPASS) {
             s_task_started = true;
@@ -1321,7 +1515,8 @@ void mira_cert_start(bool enabled)
 void mira_cert_set_enabled(bool enabled)
 {
     s_enabled = enabled;
-    if (!enabled && s_phase != MIRA_CERT_DISABLED) cert_set_phase(MIRA_CERT_DISABLED, NULL);
+    if (!enabled && mira_cert_get_phase() != MIRA_CERT_DISABLED)
+        cert_set_phase(MIRA_CERT_DISABLED, NULL);
 }
 
 void mira_cert_stop(void)
