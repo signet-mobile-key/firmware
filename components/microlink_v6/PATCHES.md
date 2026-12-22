@@ -33,7 +33,18 @@ and add the control-plane identity/DNS hooks needed by MIRA ONE.
   (`Node.Name`) and `CertDomains`, refresh the self node during long-poll
   changes, reset identity/FQDN state on release, and do not log the interactive
   login AuthURL (it is a credential shown only through
-  `mira_vpn_get_login_url()`/the setup portal).
+  `mira_vpn_get_login_url()`/the setup portal). Security hardening: require
+  `cJSON_IsString`/array/object types and non-NULL `valuestring` before reading
+  control-plane supplied fields (`CertDomains`, `Node.Name`, `Addresses`,
+  peer `Name`/`Key`/`DiscoKey`/`Endpoints`, `KeyExpiry`, DERPMap fields,
+  patches), clamp port/region numbers, use bounded string copies, and reject
+  ambiguous characters (quotes, backslash, angle brackets, backticks, braces,
+  pipes) in `AuthURL` in addition to requiring `http(s)://` printable ASCII.
+- `src/ml_h2.c`: security hardening for HPACK/frame builders: encode lengths
+  >= 127 with the RFC 7541 multi-byte integer form, bounds-check every HPACK
+  append and the final frame (`9 + hpack_len <= out_size`), reject oversized
+  DATA/window/preface/SETTINGS inputs and NULL pointers instead of truncating
+  lengths or writing past fixed buffers.
 - `include/microlink.h`, `src/microlink.c`, `src/ml_coord.c`: add blocking
   `/machine/set-dns` support (`ML_CMD_SET_DNS`/`COORD_SET_DNS`/
   `microlink_set_dns()`) so the certificate manager can publish

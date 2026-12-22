@@ -29,9 +29,31 @@ def test_patched_vpn_sources_do_not_require_ipv4():
     assert "microlink_get_vpn_ip6" in hdr and "vpn_ip6[16]" in hdr
 
 
+def test_control_parser_and_hpack_hardening():
+    coord = _read("src/ml_coord.c")
+    h2 = _read("src/ml_h2.c")
+    # Untrusted control-plane JSON must be type-checked before dereferencing.
+    assert "cJSON_IsString(first_domain)" in coord, "CertDomains[0] is not type-checked"
+    assert "cJSON_IsString(rcode)" in coord, "DERPMap RegionCode is not type-checked"
+    assert "cJSON_IsString(hn)" in coord, "DERPMap HostName is not type-checked"
+    assert "cJSON_GetArrayItem(addresses, 0)->valuestring" not in coord, (
+        "Addresses[0] is dereferenced without cJSON_IsString"
+    )
+    assert "case '>':" in coord and "case '}':" in coord, "AuthURL character filter missing"
+    # HPACK length encoding and frame bounds.
+    assert "static int hpack_literal_indexed(uint8_t *out, size_t out_size," in h2
+    assert "out_size < 2" in h2
+    assert "vlen > out_size - pos" in h2
+    assert "hpack_len > 256 || (size_t)hpack_len > out_size - 9" in h2
+    assert "size_t vlen = strlen(value);\n    out[pos++] = (uint8_t)vlen;" not in h2, (
+        "HPACK literal length is still truncated to one byte"
+    )
+
+
 if __name__ == "__main__":
     try:
         test_patched_vpn_sources_do_not_require_ipv4()
+        test_control_parser_and_hpack_hardening()
     except AssertionError as exc:
         raise SystemExit(f"FAIL: {exc}")
-    print("OK: vendored MicroLink dual-stack/IPv6-only source audit")
+    print("OK: vendored MicroLink dual-stack/IPv6-only and parser hardening audit")

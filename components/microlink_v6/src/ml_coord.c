@@ -1017,11 +1017,22 @@ esp_err_t microlink_get_auth_url(microlink_t *ml, char *buf, size_t buf_len) {
 /* An AuthURL is shown to the user (and as a QR code), so accept only a
  * plain http(s) URL of printable ASCII that fits. */
 static bool auth_url_ok(const char *url) {
+    if (!url) return false;
     if (strncmp(url, "https://", 8) != 0 && strncmp(url, "http://", 7) != 0) return false;
     size_t n = strnlen(url, MICROLINK_AUTH_URL_MAX);
     if (n >= MICROLINK_AUTH_URL_MAX) return false;
+    /* URL is handed to the browser/QR; reject whitespace, controls, quotes,
+     * backslashes and other characters that make escaping/parsing ambiguous. */
     for (size_t i = 0; i < n; i++) {
-        if (url[i] <= 0x20 || url[i] >= 0x7F) return false;
+        unsigned char c = (unsigned char)url[i];
+        if (c <= 0x20 || c >= 0x7F) return false;
+        switch (c) {
+        case '"': case '\'': case '\\': case '<': case '>': case '`':
+        case '^': case '{': case '|': case '}':
+            return false;
+        default:
+            break;
+        }
     }
     return true;
 }
@@ -1403,8 +1414,9 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
+            cJSON *first = cJSON_GetArrayItem(addresses, 0);
+            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
             if (addr) {
                 unsigned a, b, c, d;
                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
@@ -1423,7 +1435,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
         } else {
             cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
-            if (self_derp && self_derp->valuestring) {
+            if (self_derp && cJSON_IsString(self_derp) && self_derp->valuestring) {
                 ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
                 const char *colon = strrchr(self_derp->valuestring, ':');
                 if (colon) {
@@ -1441,7 +1453,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
             ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
         }
         cJSON *self_key = cJSON_GetObjectItem(node, "Key");
-        if (self_key && self_key->valuestring) {
+        if (self_key && cJSON_IsString(self_key) && self_key->valuestring) {
             ESP_LOGI(TAG, "Self-Node Key (from server): %s", self_key->valuestring);
             char our_key_hex[65];
             bytes_to_hex(ml->wg_public_key, 32, our_key_hex);
@@ -1523,7 +1535,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         /* Hostname */
         cJSON *name = cJSON_GetObjectItem(peer, "Name");
-        if (name && name->valuestring) {
+        if (name && cJSON_IsString(name) && name->valuestring) {
             strncpy(update->hostname, name->valuestring, sizeof(update->hostname) - 1);
             /* Strip trailing dot from FQDN */
             size_t hlen = strlen(update->hostname);
@@ -1534,7 +1546,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         /* NodeKey: "nodekey:HEX..." */
         cJSON *key = cJSON_GetObjectItem(peer, "Key");
-        if (key && key->valuestring) {
+        if (key && cJSON_IsString(key) && key->valuestring) {
             const char *hex = key->valuestring;
             if (strncmp(hex, "nodekey:", 8) == 0) hex += 8;
             update->key_valid = parse_key32(hex, update->public_key);
@@ -1551,7 +1563,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
 
         /* DiscoKey: "discokey:HEX..." */
         cJSON *disco = cJSON_GetObjectItem(peer, "DiscoKey");
-        if (disco && disco->valuestring) {
+        if (disco && cJSON_IsString(disco) && disco->valuestring) {
             const char *hex = disco->valuestring;
             if (strncmp(hex, "discokey:", 9) == 0) hex += 9;
             update->disco_valid = parse_key32(hex, update->disco_key);
@@ -1560,8 +1572,9 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
         /* VPN IP from Addresses */
         cJSON *addresses = cJSON_GetObjectItem(peer, "Addresses");
         if (addresses) update->has_ip6 = addresses_ip6(addresses, update->vpn_ip6);
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
+            cJSON *first = cJSON_GetArrayItem(addresses, 0);
+            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
             if (addr) {
                 unsigned a, b, c, d;
                 /* Handle CIDR notation (e.g., "100.64.1.2/32") */
@@ -1583,7 +1596,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             update->derp_region = (uint16_t)peer_home_derp->valueint;
         } else {
             cJSON *derp = cJSON_GetObjectItem(peer, "DERP");
-            if (derp && derp->valuestring) {
+            if (derp && cJSON_IsString(derp) && derp->valuestring) {
                 /* Format: "127.3.3.40:N" where N is the region number */
                 unsigned dr;
                 if (sscanf(derp->valuestring, "127.3.3.40:%u", &dr) == 1) {
@@ -1599,7 +1612,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             cJSON *ep;
             cJSON_ArrayForEach(ep, endpoints) {
                 if (ep_count >= ML_MAX_ENDPOINTS) break;
-                if (ep->valuestring) {
+                if (cJSON_IsString(ep) && ep->valuestring) {
                     unsigned ea, eb, ec, ed, eport;
                     if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
                                &ea, &eb, &ec, &ed, &eport) == 5) {
@@ -1742,7 +1755,7 @@ check_removed:
                         update->derp_region = (uint16_t)patch_derp_region->valueint;
                     } else {
                         cJSON *derp = cJSON_GetObjectItem(patch, "DERP");
-                        if (derp && derp->valuestring) {
+                        if (derp && cJSON_IsString(derp) && derp->valuestring) {
                             unsigned dr;
                             if (sscanf(derp->valuestring, "127.3.3.40:%u", &dr) == 1) {
                                 update->derp_region = (uint16_t)dr;
@@ -1757,7 +1770,7 @@ check_removed:
                         cJSON *ep;
                         cJSON_ArrayForEach(ep, endpoints) {
                             if (ep_count >= ML_MAX_ENDPOINTS) break;
-                            if (ep->valuestring) {
+                            if (cJSON_IsString(ep) && ep->valuestring) {
                                 unsigned ea, eb, ec, ed, eport;
                                 if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
                                            &ea, &eb, &ec, &ed, &eport) == 5) {
@@ -1939,8 +1952,11 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     if (dns && cJSON_IsObject(dns)) {
         cJSON *cd = cJSON_GetObjectItem(dns, "CertDomains");
         const char *d = NULL;
-        if (cd && cJSON_IsArray(cd) && cJSON_GetArraySize(cd) > 0)
-            d = cJSON_GetArrayItem(cd, 0)->valuestring;
+        if (cd && cJSON_IsArray(cd) && cJSON_GetArraySize(cd) > 0) {
+            cJSON *first_domain = cJSON_GetArrayItem(cd, 0);
+            if (first_domain && cJSON_IsString(first_domain))
+                d = first_domain->valuestring;
+        }
         if (d && d[0]) {
             strlcpy(ml->cert_domain, d, sizeof(ml->cert_domain));
             size_t n = strlen(ml->cert_domain);
@@ -1952,7 +1968,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     cJSON *node = cJSON_GetObjectItem(map_json, "Node");
     if (!node) return;
     cJSON *sname = cJSON_GetObjectItem(node, "Name");
-    if (sname && sname->valuestring && sname->valuestring[0]) {
+    if (sname && cJSON_IsString(sname) && sname->valuestring && sname->valuestring[0]) {
         strlcpy(ml->fqdn, sname->valuestring, sizeof(ml->fqdn));
         size_t n = strlen(ml->fqdn);
         if (n && ml->fqdn[n - 1] == '.') ml->fqdn[n - 1] = '\0';
@@ -1967,8 +1983,9 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
     if (ml->vpn_ip == 0) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
+            cJSON *first = cJSON_GetArrayItem(addresses, 0);
+            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
             if (addr) {
                 unsigned a, b, c, d;
                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
@@ -1988,7 +2005,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         ESP_LOGI(TAG, "Home DERP region: %d (from server, HomeDERP)", ml->derp_home_region);
     } else {
         cJSON *self_derp = cJSON_GetObjectItem(node, "DERP");
-        if (self_derp && self_derp->valuestring) {
+        if (self_derp && cJSON_IsString(self_derp) && self_derp->valuestring) {
             ESP_LOGI(TAG, "Self-Node DERP: %s", self_derp->valuestring);
             const char *colon = strrchr(self_derp->valuestring, ':');
             if (colon) {
@@ -2006,7 +2023,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         ESP_LOGI(TAG, "Home DERP region: %d (default)", ML_DERP_REGION);
     }
     cJSON *self_key = cJSON_GetObjectItem(node, "Key");
-    if (self_key && self_key->valuestring) {
+    if (self_key && cJSON_IsString(self_key) && self_key->valuestring) {
         ESP_LOGI(TAG, "Self-Node Key (server): %.40s...", self_key->valuestring);
         char our_hex[65];
         bytes_to_hex(ml->wg_public_key, 32, our_hex);
@@ -2015,7 +2032,7 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
 
     /* Parse KeyExpiry (ISO 8601: "YYYY-MM-DDTHH:MM:SSZ") */
     cJSON *key_expiry = cJSON_GetObjectItem(node, "KeyExpiry");
-    if (key_expiry && key_expiry->valuestring) {
+    if (key_expiry && cJSON_IsString(key_expiry) && key_expiry->valuestring) {
         int yr, mo, dy, hr, mn, sc;
         if (sscanf(key_expiry->valuestring, "%d-%d-%dT%d:%d:%d",
                    &yr, &mo, &dy, &hr, &mn, &sc) >= 6 &&
@@ -2068,11 +2085,12 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
         memset(r, 0, sizeof(*r));
 
         cJSON *rid = cJSON_GetObjectItem(region_obj, "RegionID");
-        if (rid) r->region_id = (uint16_t)rid->valuedouble;
+        if (rid && cJSON_IsNumber(rid) && rid->valuedouble > 0 && rid->valuedouble <= 65535)
+            r->region_id = (uint16_t)rid->valuedouble;
 
         cJSON *rcode = cJSON_GetObjectItem(region_obj, "RegionCode");
-        if (rcode && rcode->valuestring) {
-            strncpy(r->code, rcode->valuestring, sizeof(r->code) - 1);
+        if (rcode && cJSON_IsString(rcode) && rcode->valuestring) {
+            strlcpy(r->code, rcode->valuestring, sizeof(r->code));
         }
 
         cJSON *avoid = cJSON_GetObjectItem(region_obj, "Avoid");
@@ -2088,25 +2106,27 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
                 memset(n, 0, sizeof(*n));
 
                 cJSON *hn = cJSON_GetObjectItem(node_obj, "HostName");
-                if (hn && hn->valuestring) {
-                    strncpy(n->hostname, hn->valuestring, sizeof(n->hostname) - 1);
+                if (hn && cJSON_IsString(hn) && hn->valuestring) {
+                    strlcpy(n->hostname, hn->valuestring, sizeof(n->hostname));
                 }
 
                 cJSON *ip4 = cJSON_GetObjectItem(node_obj, "IPv4");
-                if (ip4 && ip4->valuestring) {
-                    strncpy(n->ipv4, ip4->valuestring, sizeof(n->ipv4) - 1);
+                if (ip4 && cJSON_IsString(ip4) && ip4->valuestring) {
+                    strlcpy(n->ipv4, ip4->valuestring, sizeof(n->ipv4));
                 }
 
                 cJSON *ip6 = cJSON_GetObjectItem(node_obj, "IPv6");
-                if (ip6 && ip6->valuestring) {
-                    strncpy(n->ipv6, ip6->valuestring, sizeof(n->ipv6) - 1);
+                if (ip6 && cJSON_IsString(ip6) && ip6->valuestring) {
+                    strlcpy(n->ipv6, ip6->valuestring, sizeof(n->ipv6));
                 }
 
                 cJSON *sp = cJSON_GetObjectItem(node_obj, "STUNPort");
-                if (sp) n->stun_port = (uint16_t)sp->valuedouble;
+                if (sp && cJSON_IsNumber(sp) && sp->valuedouble >= 0 && sp->valuedouble <= 65535)
+                    n->stun_port = (uint16_t)sp->valuedouble;
 
                 cJSON *dp = cJSON_GetObjectItem(node_obj, "DERPPort");
-                if (dp) n->derp_port = (uint16_t)dp->valuedouble;
+                if (dp && cJSON_IsNumber(dp) && dp->valuedouble >= 0 && dp->valuedouble <= 65535)
+                    n->derp_port = (uint16_t)dp->valuedouble;
 
                 cJSON *so = cJSON_GetObjectItem(node_obj, "STUNOnly");
                 if (so && cJSON_IsTrue(so)) n->stun_only = true;
@@ -2615,8 +2635,9 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
         if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_GetArraySize(addresses) > 0) {
-            const char *addr = cJSON_GetArrayItem(addresses, 0)->valuestring;
+        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
+            cJSON *first = cJSON_GetArrayItem(addresses, 0);
+            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
             if (addr) {
                 unsigned a, b, c, d;
                 if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
