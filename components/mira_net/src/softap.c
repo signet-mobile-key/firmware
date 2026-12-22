@@ -38,6 +38,10 @@ esp_err_t mira_softap_start(const mira_config_t *existing, const char **ssid_out
         if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return err;
         s_ap_netif = esp_netif_create_default_wifi_ap();
         if (!s_ap_netif) return ESP_ERR_NO_MEM;
+        /* The station netif must exist before Wi-Fi starts in APSTA mode so
+         * the default STA_START handler initializes and starts it. */
+        esp_netif_t *sta_netif = esp_netif_create_default_wifi_sta();
+        if (!sta_netif) return ESP_ERR_NO_MEM;
         s_netif_ready = true;
     }
     if (!s_wifi_ready) {

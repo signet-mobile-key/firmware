@@ -122,7 +122,7 @@ static uint32_t now_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
-static void sta_cleanup(bool wifi_started)
+static void sta_cleanup(bool wifi_started, bool destroy_netif)
 {
     mira_https_portal_stop();
 #if CONFIG_MIRA_VPN_ENABLED
@@ -136,7 +136,7 @@ static void sta_cleanup(bool wifi_started)
         esp_wifi_deinit();
         s_wifi_inited = false;
     }
-    if (s_sta_netif) {
+    if (destroy_netif && s_sta_netif) {
         esp_netif_destroy_default_wifi(s_sta_netif);
         s_sta_netif = NULL;
     }
@@ -156,6 +156,7 @@ static void station_task(void *arg)
     bool wifi_started = false;
     bool setup_coexist = mira_net_setup_active();
     bool owns_wifi = false;
+    bool owns_sta_netif = true;
     uint32_t https_gen = 0;
     bool https_fail_reported = false;
 
@@ -173,10 +174,19 @@ static void station_task(void *arg)
         ESP_LOGE(TAG, "event loop: %s", esp_err_to_name(err));
         goto fail;
     }
-    s_sta_netif = esp_netif_create_default_wifi_sta();
-    if (!s_sta_netif) {
-        ESP_LOGE(TAG, "could not create station netif");
-        goto fail;
+    if (setup_coexist) {
+        s_sta_netif = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+        if (!s_sta_netif) {
+            ESP_LOGE(TAG, "setup station netif is unavailable");
+            goto fail;
+        }
+        owns_sta_netif = false;
+    } else {
+        s_sta_netif = esp_netif_create_default_wifi_sta();
+        if (!s_sta_netif) {
+            ESP_LOGE(TAG, "could not create station netif");
+            goto fail;
+        }
     }
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();
     err = esp_wifi_init(&init);
@@ -376,7 +386,7 @@ static void station_task(void *arg)
     }
 
 done:
-    sta_cleanup(owns_wifi && wifi_started);
+    sta_cleanup(owns_wifi && wifi_started, owns_sta_netif);
     portENTER_CRITICAL(&s_lock);
     s_status.wifi = MIRA_WIFI_IDLE;
     s_status.vpn = MIRA_VPN_DISABLED;
@@ -386,7 +396,7 @@ done:
 fail:
     set_wifi_phase(MIRA_WIFI_ERROR);
     publish_status();
-    sta_cleanup(owns_wifi && wifi_started);
+    sta_cleanup(owns_wifi && wifi_started, owns_sta_netif);
 
 finish:
     portENTER_CRITICAL(&s_lock);
