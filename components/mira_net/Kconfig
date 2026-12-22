@@ -1,0 +1,31 @@
+menu "MIRA ONE network"
+
+    config MIRA_SETUP_AP_PASSPHRASE
+        string "Setup SoftAP WPA2 passphrase"
+        default "miraone-setup"
+        help
+            Public default passphrase used only during local setup mode. Must be
+            8-63 characters. Override at build time for a private factory image.
+
+    config MIRA_SETUP_TIMEOUT_MS
+        int "Setup mode idle timeout (milliseconds)"
+        default 600000
+        help
+            Setup mode closes the access point and reboots after this period
+            without saving a configuration.
+
+    config MIRA_VPN_ENABLED
+        bool "Enable Tailscale/Headscale VPN support"
+        default y
+        help
+            Compile the vendored dual-stack / IPv6-only-capable MicroLink
+            adapter into the firmware. Set to n for a smaller Wi-Fi-only image.
+
+    config MIRA_DEMO_ENABLED
+        bool "Enable built-in UI demo sequence"
+        default y
+        help
+            Cycle through built-in states using the demo ownership level.
+            Network states always take priority over the demo.
+
+endmenu
