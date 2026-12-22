@@ -1202,14 +1202,19 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
 
     if (followup) coord_set_rcv_timeout(ml, ML_LOGIN_FOLLOWUP_WAIT_MS);
 
-    /* Read RegisterResponse - accumulate all Noise frames into H2 buffer first,
-     * then parse H2 frames (same pattern as MapResponse). */
-    uint8_t *h2_resp = ml_psram_malloc(16384);
-    if (!h2_resp) return -1;
+    /* Read RegisterResponse into one compact buffer (8 KB). The firmware
+     * targets no-PSRAM ESP32-S3 boards; under APSTA + TLS only ~27 KB of
+     * internal heap is free, so a separate 16 KB + 8 KB + 4 KB allocation
+     * fails. Decrypt each Noise frame directly into the tail of the buffer
+     * and compact stream-1 DATA to the front in place. */
+    uint8_t *h2_resp = ml_psram_malloc(8192);
+    if (!h2_resp) {
+        ESP_LOGE(TAG, "RegisterResponse buffer alloc failed (free=%u largest=%u)",
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
+        return -1;
+    }
     size_t h2_resp_len = 0;
-
-    uint8_t *resp_buf = ml_psram_malloc(8192);
-    if (!resp_buf) { free(h2_resp); return -1; }
     size_t resp_total = 0;
 
     /* Accumulate Noise frames into H2 buffer.
@@ -1217,22 +1222,17 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
      * instead of blocking 60s waiting for more data that won't come. */
     bool got_register_end = false;
     for (int frame_count = 0; frame_count < 10 && !got_register_end; frame_count++) {
-        uint8_t *frame_buf = ml_psram_malloc(4096);
-        if (!frame_buf) break;
-
-        int frame_len = noise_recv(ml, noise, frame_buf, 4096);
-        if (frame_len <= 0) {
-            free(frame_buf);
+        size_t room = 8192 - h2_resp_len;
+        if (room < 16) {
+            ESP_LOGW(TAG, "RegisterResponse buffer full at %u bytes", (unsigned)h2_resp_len);
             break;
         }
 
-        ESP_LOGI(TAG, "RegisterResponse Noise frame %d: %d bytes", frame_count, frame_len);
+        int frame_len = noise_recv(ml, noise, h2_resp + h2_resp_len, room);
+        if (frame_len <= 0) break;
 
-        if (h2_resp_len + frame_len < 16384) {
-            memcpy(h2_resp + h2_resp_len, frame_buf, frame_len);
-            h2_resp_len += frame_len;
-        }
-        free(frame_buf);
+        ESP_LOGI(TAG, "RegisterResponse Noise frame %d: %d bytes", frame_count, frame_len);
+        h2_resp_len += (size_t)frame_len;
 
         /* Scan accumulated buffer for H2 END_STREAM on stream 1 */
         int scan = 0;
@@ -1252,7 +1252,8 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         }
     }
 
-    /* Parse H2 frames from accumulated buffer */
+    /* Parse H2 frames from accumulated buffer, compacting stream-1 DATA
+     * to the front of the same buffer (dest <= source, so memmove is safe). */
     bool got_end_stream = false;
     int fpos = 0;
     while (fpos + 9 <= (int)h2_resp_len) {
@@ -1276,7 +1277,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         if (f_stream == 1) {
             if (f_type == 0x00 && f_len > 0) {  /* DATA frame */
                 if (resp_total + f_len < 8192) {
-                    memcpy(resp_buf + resp_total, h2_resp + fpos, f_len);
+                    memmove(h2_resp + resp_total, h2_resp + fpos, f_len);
                     resp_total += f_len;
                 }
                 if (f_flags & 0x01) got_end_stream = true;
@@ -1287,7 +1288,6 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         fpos += f_len;
     }
     (void)got_end_stream;  /* Currently unused for completion detection (suppress -Wunused-but-set-variable) */
-    free(h2_resp);
 
     /* Send connection-level WINDOW_UPDATE for RegisterResponse.
      * Stream 1 is closed (END_STREAM received), only update connection level. */
@@ -1300,7 +1300,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
     ESP_LOGI(TAG, "RegisterResponse: %d bytes total data", (int)resp_total);
 
     if (resp_total == 0) {
-        free(resp_buf);
+        free(h2_resp);
         if (followup) {
             ESP_LOGI(TAG, "Still waiting for the login");
             return ML_REG_PENDING;
@@ -1310,7 +1310,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         return 0;
     }
 
-    uint8_t *json_data = resp_buf;
+    uint8_t *json_data = h2_resp;
     size_t json_data_len = resp_total;
 
     /* Hex dump first 32 bytes for debugging prefix issues */
@@ -1341,7 +1341,7 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         parse_len -= json_offset;
     } else if (json_offset < 0) {
         ESP_LOGW(TAG, "No '{' found in RegisterResponse data");
-        free(resp_buf);
+        free(h2_resp);
         return 0;
     }
 
@@ -1354,11 +1354,11 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         ESP_LOGW(TAG, "Failed to parse RegisterResponse JSON (len=%d)", (int)parse_len);
         ESP_LOGW(TAG, "First 100 chars: %.100s", parse_start);
         parse_start[parse_len] = saved;
-        free(resp_buf);
+        free(h2_resp);
         return 0;  /* Not fatal - we'll get peers in MapResponse */
     }
     parse_start[parse_len] = saved;
-    free(resp_buf);
+    free(h2_resp);
 
     /* The control plane reports auth problems in-band: a non-empty Error or
      * MachineAuthorized=false means the auth key was rejected (expired,

@@ -40,6 +40,11 @@ and add the control-plane identity/DNS hooks needed by MIRA ONE.
   patches), clamp port/region numbers, use bounded string copies, and reject
   ambiguous characters (quotes, backslash, angle brackets, backticks, braces,
   pipes) in `AuthURL` in addition to requiring `http(s)://` printable ASCII.
+- `src/ml_coord.c`: make the registration response path fit no-PSRAM devices:
+  use one 8 KB buffer, decrypt each Noise frame directly into its tail and
+  compact stream-1 DATA in place instead of allocating separate 16 KB, 8 KB and
+  4 KB buffers (which failed under APSTA + TLS with ~27 KB free heap and broke
+  interactive login before `AuthURL` parsing).
 - `src/ml_h2.c`: security hardening for HPACK/frame builders: encode lengths
   >= 127 with the RFC 7541 multi-byte integer form, bounds-check every HPACK
   append and the final frame (`9 + hpack_len <= out_size`), reject oversized
