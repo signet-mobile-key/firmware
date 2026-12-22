@@ -3,7 +3,7 @@
 **Date:** 2026-12-22  
 **Target:** `/workspace/esp32_case` (ESP32-S3 / ESP-IDF 5.5.7 firmware, vendored MicroLink fork, static site, build/test scripts)  
 **Status:** Local audit with fixes applied; coordinator re-ran tests/build and committed the changes  
-**Hardware:** None available; all runtime/radio/ACME/VPN/HTTPS/Web Serial properties remain unverified on a physical board.
+**Hardware:** Partial validation on an ESP32-S3 board (4 MB flash, PSRAM disabled in firmware) was performed after the audit: setup AP/portal, portal guard/redaction, HMAC NVS/eFuse, APSTA login-probe stability and interactive Tailscale login URL were exercised; display visuals, RF/thermal/battery, full Headscale/VPN tunnel, ACME/HTTPS, same-user filtering and browser Web Serial remain unverified.
 
 **Repository split note:** The project was subsequently split into three repositories: `/workspace/esp32_case` (enclosure/CAD; report paths starting `hardware/`), `/workspace/esp32_firmware` (this repository; report paths starting `firmware/`), and `/workspace/esp32_site` (site/checker; report paths starting `site/` or root `scripts/`). Built flasher artifacts are generated into the site repo `firmware/` directory and are not committed.
 
@@ -41,7 +41,7 @@ Reviewed paths include:
 
 Limitations:
 
-- No physical ESP32-S3 hardware, RF test setup, real Headscale/Tailscale server, real ACME/DNS provider, browser Web Serial device, or flash-encryption eFuse provisioning was available.
+- At audit time no physical ESP32-S3 hardware, RF test setup, real Headscale/Tailscale server, real ACME/DNS provider, browser Web Serial device, or flash-encryption eFuse provisioning was available. Subsequent partial hardware testing is recorded at the end of this report; full Headscale/tunnel, ACME/HTTPS, RF/display and Web Serial testing remain unavailable.
 - CVE/advisory research was web-assisted where feasible but is not a guarantee of exhaustiveness; embedded/vendor CVEs change over time.
 - No upstream maintainers were contacted. No public disclosure was made.
 
@@ -335,7 +335,22 @@ Follow-up verification:
 | `node --check site/app.js` and `node --check firmware/components/mira_web/assets/portal.js` | Passed |
 | `python3 scripts/check_site.py site --repo-root .` | Passed |
 | `python3 scripts/test_check_site.py -q` | 12 tests passed |
-| `bash firmware/scripts/fw_build.sh` | Passed. App `mira_one.bin` 1,305,696 bytes; merged `mira_one-0.1.0.bin` 1,371,232 bytes; SHA-256 `32c1db6b56bb43ea54ef0752ddcdc406c771f2a26a85cbd7965a29ad57fda73a` |
+| `bash firmware/scripts/fw_build.sh` | Passed. Current app `mira_one.bin` 1,305,920 bytes; merged `mira_one-0.1.0.bin` 1,371,456 bytes; SHA-256 `ea4bcdb05e4a276592e5edfdb6f3a03d4fd2ce51e3486671d50174f9a6f69899` |
 | VPN-disabled build | Passed; app 998,112 bytes; Flash code 703,162; Flash data 170,592; DIRAM 165,331 bytes (48.38 %) |
 
 This mitigation protects against simple offline flash dumps and NVS cloning, but does not stop an attacker who can run unsigned firmware on the device or access live console/RAM; those require Secure Boot/flash encryption and debug lockdown in a future production provisioning workflow. Physical-hardware validation of the first-boot eFuse/NVS path remains pending.
+
+
+## Partial hardware validation (post-audit, 2026-12-22)
+
+Hardware: ESP32-S3 QFN56 revision v0.2 with 4 MB XMC flash and 2 MB embedded PSRAM; the firmware was built with PSRAM/SPIRAM disabled to exercise the no-PSRAM memory configuration. The first boot burned the HMAC NVS eFuse key as designed.
+
+Verified on hardware:
+- Setup WPA2 AP join and DHCP by a separate ESP32 Wi-Fi client; captive DNS answer `192.168.4.1`; setup portal HTML and `/api/status`/`/api/config` GETs.
+- Portal POST guards: missing/wrong CSRF header, wrong `Origin`, missing/wrong JSON `Content-Type` all rejected; valid scan/config POSTs accepted; config/status JSON redacts Wi-Fi password and VPN auth key.
+- Full config POST returned `login:true` in login mode; station joined home Wi-Fi in APSTA coexistence with the setup AP remaining reachable.
+- HMAC NVS encryption at rest: NVS dump contained no plaintext SSID/password/hostname/config/certificate markers; encrypted NVS persisted across reboot; erasing the NVS region returned the device to the setup portal with the eFuse key still burned.
+- Wi-Fi-disabled/normal config path exposed no LAN HTTP/HTTPS with `web_tailnet_only:true` and `vpn_enabled:false` (expected while VPN disabled).
+- Three failures found during hardware testing were fixed and re-verified: (1) a 4 KB stack allocation in UI glyph sampling (`mira_ui` stack-overflow crash), (2) APSTA startup ordering/ownership where the station netif was created after `esp_wifi_start()` and never started (DHCP/RX crash), and (3) interactive login failure on no-PSRAM because a 16 KB RegisterResponse allocation failed with ~27 KB free heap (now an 8 KB single in-place buffer). After these fixes the setup APSTA login probe stayed stable, `/api/status` reported `vpn:"needs_login"` with a valid Tailscale `AuthURL`, and the follow-up loop waited/reconnected without panic.
+
+Still unverified on hardware: display visuals/orientation/colors, UI/browser UX on phones, BOOT GPIO0 setup entry, setup timeout/recovery, completing browser login approval and reboot, Headscale/custom control URL, DERP/STUN/WireGuard tunnel data paths, IPv4-only/dual-stack/IPv6-only networks, `/machine/set-dns` ACME DNS-01 issuance/renewal, HTTPS serving of the normal UI, tailnet-only and same-user packet filtering, SNTP/time failures, RF range/thermal behaviour, battery runtime, a physical no-PSRAM board, and browser Web Serial flashing.

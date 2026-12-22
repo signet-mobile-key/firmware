@@ -5,10 +5,13 @@ particle display, NVS configuration, WPA2 setup hotspot with captive HTTP
 portal, Wi-Fi station retry logic, an optional Tailscale/Headscale VPN and an
 ACME HTTPS config UI for the node's MagicDNS name.
 
-> **No hardware test has been performed.** Everything below is host-tested or
-> compile-verified only. Display pins, timing, RF behaviour, VPN connectivity,
-> ACME certificate issuance, HTTPS serving, same-user filtering, memory use on a
-> real no-PSRAM board and browser flashing remain pending.
+> **Partial hardware validation only.** Setup AP/captive portal, portal request
+> guards, HMAC-encrypted NVS/eFuse first boot, APSTA login-probe stability and
+> interactive Tailscale login-URL display were tested on an ESP32-S3 board
+> (PSRAM disabled in firmware). Display visuals/orientation, RF/range/thermal
+> and battery behaviour, full VPN tunnel/Headscale operation, ACME certificate
+> issuance, HTTPS serving, same-user filtering, a physical no-PSRAM board and
+> browser Web Serial flashing remain pending.
 
 ## Repositories
 
@@ -74,16 +77,16 @@ app at `0x10000`.
 Partition layout (`partitions.csv`): NVS `0x9000`/24 KB, PHY init
 `0xf000`/4 KB, factory app `0x10000`/`0x3f0000` (4 MB total).
 
-### Measured build sizes (compile-time only)
+### Measured build sizes
 
 Default build (VPN + demo + control TLS enabled):
 
 | Metric | Bytes |
 |---|---:|
-| Merged image (`mira_one-0.1.0.bin`) | 1,371,232 |
-| App binary (`mira_one.bin`) | 1,305,696 |
-| Flash code | 891,094 |
-| Flash data | 289,936 |
+| Merged image (`mira_one-0.1.0.bin`) | 1,371,456 |
+| App binary (`mira_one.bin`) | 1,305,920 |
+| Flash code | 891,146 |
+| Flash data | 290,112 |
 | DIRAM used (51.23 % of 341,760) | 175,091 (166,669 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
 | `libmicrolink_v6.a` total (from `size-components`) | 108,675 |
@@ -301,7 +304,14 @@ Patch set highlights:
 ## Verification status and limits
 
 Done: ESP-IDF v5.5.7 default and VPN-disabled builds, merged image generation,
-host tests, source audit, site checks. Config schema-2 fields and migration,
+host tests, source audit, site checks. Hardware-tested on ESP32-S3 (4 MB flash,
+PSRAM disabled): setup WPA2 AP join/DHCP, captive DNS answer, setup portal HTML
+and status/config APIs, POST CSRF/Origin/Content-Type guards, Wi-Fi scan/config
+POST, secret redaction, HMAC NVS encryption at rest (no plaintext config in
+flash), NVS persistence/erase-recovery, `web_https`/`web_tailnet_only` config
+path, APSTA setup+station coexistence, stable interactive login probe and
+Tailscale `AuthURL` surfaced through `/api/status`, including logout/re-login
+pending follow-up without crashes. Config schema-2 fields and migration,
 tailnet source checks, same-user policy and ACME/HTTPS compilation are covered
 by host tests/builds only.
 
@@ -309,13 +319,13 @@ Done in the browser-login follow-up: config/Kconfig validation and JSON
 `null` clearing are host-tested, the portal JS/HTML status flow is implemented,
 and the default ESP-IDF build succeeds with the login adapter.
 
-Pending on physical hardware: display init/orientation/SPI pinout, SoftAP and
-captive portal UX, APSTA coexistence during the login probe, BOOT GPIO0 hold,
-Headscale/Tailscale browser-login URL display/approval/auto-reboot flow,
-retry/timeout timing, IPv4-only/dual-stack/IPv6-only Tailscale/Headscale
+Pending on physical hardware: display visuals/orientation/SPI pinout, captive
+portal UX in browsers/phones, BOOT GPIO0 hold, completing
+Headscale/Tailscale browser-login approval/auto-reboot flow, setup timeout,
+retry timing, IPv4-only/dual-stack/IPv6-only Tailscale/Headscale
 control+DERP+STUN+tunnel, direct IPv4 UDP paths, ACME DNS-01 issuance through
 Headscale/Tailscale `/machine/set-dns`, HTTPS config UI serving/restart after
 renewal, MagicDNS FQDN display, tailnet-only source blocking, same-user packet
 filtering (including tagged/unknown peers), measurement and limits documented
-above, no-PSRAM heap/task/thermal behavior, battery runtime, and browser Web
-Serial flashing. The firmware makes no claim that these have been tested.
+above, physical no-PSRAM board heap/thermal behavior (PSRAM was present but disabled
+during tests), battery runtime, and browser Web Serial flashing. The firmware makes no claim that these have been tested.
