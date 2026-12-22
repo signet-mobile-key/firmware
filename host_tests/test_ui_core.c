@@ -105,6 +105,9 @@ static void test_glyph_sampling_bounded_deterministic(void)
         TEST_ASSERT(a[i].x >= 0 && a[i].x < 32);
         TEST_ASSERT(a[i].y >= 0 && a[i].y < 32);
     }
+    /* Sampling must keep the evenly spaced set-pixel ranks. */
+    TEST_ASSERT(a[0].x == 3 && a[0].y == 0);
+    TEST_ASSERT(a[139].x == 28 && a[139].y == 31);
     size_t capped = mira_glyph_sample(full, a, 7);
     TEST_ASSERT(capped <= 7);
 

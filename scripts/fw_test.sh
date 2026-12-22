@@ -38,4 +38,5 @@ for test_src in "${TESTS[@]}"; do
   "$exe"
 done
 python3 "$ROOT/host_tests/check_nvs_security.py"
+python3 "$ROOT/host_tests/check_ui_stack.py"
 echo "Host tests passed."

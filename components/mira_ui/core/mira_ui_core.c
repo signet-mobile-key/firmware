@@ -81,25 +81,27 @@ size_t mira_glyph_sample(const uint8_t glyph[MIRA_GLYPH_BYTES], mira_point_t *ou
 {
     if (!glyph || !out || max_points == 0) return 0;
     if (max_points > MIRA_UI_MAX_GLYPH_POINTS) max_points = MIRA_UI_MAX_GLYPH_POINTS;
-    mira_point_t all[32 * 32];
     size_t n = 0;
-    for (int y = 0; y < 32; y++) {
-        for (int x = 0; x < 32; x++) {
-            uint32_t bit = (uint32_t)y * 32u + (uint32_t)x;
-            if (glyph[bit >> 3] & (1u << (bit & 7u))) {
-                all[n].x = (int16_t)x;
-                all[n].y = (int16_t)y;
-                n++;
-            }
-        }
+    for (size_t bit = 0; bit < 32u * 32u; bit++) {
+        if (glyph[bit >> 3] & (1u << (bit & 7u))) n++;
     }
     if (n == 0) return 0;
     size_t wanted = n < max_points ? n : max_points;
-    for (size_t i = 0; i < wanted; i++) {
-        size_t idx = ((2 * i + 1) * n) / (2 * wanted);
-        out[i] = all[idx];
+    size_t rank = 0;
+    size_t out_i = 0;
+    size_t target = ((2 * out_i + 1) * n) / (2 * wanted);
+    for (size_t bit = 0; bit < 32u * 32u && out_i < wanted; bit++) {
+        if (!(glyph[bit >> 3] & (1u << (bit & 7u)))) continue;
+        if (rank == target) {
+            out[out_i].x = (int16_t)(bit % 32u);
+            out[out_i].y = (int16_t)(bit / 32u);
+            out_i++;
+            if (out_i < wanted)
+                target = ((2 * out_i + 1) * n) / (2 * wanted);
+        }
+        rank++;
     }
-    return wanted;
+    return out_i;
 }
 
 static void init_particles(mira_ui_core_t *core, uint32_t count)
