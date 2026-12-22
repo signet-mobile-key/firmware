@@ -37,4 +37,5 @@ for test_src in "${TESTS[@]}"; do
     -fno-omit-frame-pointer "${INCLUDES[@]}" "$test_src" "${SOURCES[@]}" -o "$exe"
   "$exe"
 done
+python3 "$ROOT/host_tests/check_nvs_security.py"
 echo "Host tests passed."
