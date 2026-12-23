@@ -23,7 +23,16 @@ if [[ ! -x "$ASKPASS" ]]; then
 fi
 
 ARGS=("$@")
-if [[ " ${ARGS[*]-} " != *" --askpass "* && -x "$ASKPASS" ]]; then
+HAS_ASKPASS=0
+for arg in "$@"; do
+  case "$arg" in
+    --askpass|--askpass=*)
+      HAS_ASKPASS=1
+      break
+      ;;
+  esac
+done
+if [[ "$HAS_ASKPASS" -eq 0 && -x "$ASKPASS" ]]; then
   ARGS+=(--askpass "$ASKPASS")
 fi
 exec "$BRIDGE" "${ARGS[@]}"

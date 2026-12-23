@@ -19,6 +19,20 @@ final class PhaseMappingTests: XCTestCase {
         XCTAssertEqual(AskpassPhase.idle.stateName, "IDLE")
     }
 
+    func testInteractionAndTerminalWindowPolicy() {
+        XCTAssertTrue(AskpassPhase.agentWaitKey.isInteraction)
+        XCTAssertTrue(AskpassPhase.agentWaitTouch.isInteraction)
+        XCTAssertEqual(AskpassPhase.agentWaitKey.terminalDisplaySeconds, 0.0)
+        XCTAssertEqual(AskpassPhase.agentWaitTouch.terminalDisplaySeconds, 0.0)
+
+        for phase in [AskpassPhase.agentSigned, .agentError, .online, .idle] {
+            XCTAssertTrue(phase.isTerminal)
+            XCTAssertFalse(phase.isInteraction)
+            XCTAssertGreaterThan(phase.terminalDisplaySeconds, 0.0)
+            XCTAssertLessThanOrEqual(phase.terminalDisplaySeconds, 1.5)
+        }
+    }
+
     func testPhaseStatusLinesAreShortAndSecretFree() {
         let forbidden = ["pin", "password", "secret", "tskey", "private key"]
         for phase in AskpassPhase.allCases {

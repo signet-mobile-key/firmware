@@ -58,9 +58,10 @@ struct AskpassRootView: View {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let model = AskpassModel()
     private var window: NSWindow?
+    private var hideWorkItem: DispatchWorkItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         let root = AskpassRootView(model: model, onCancel: { [weak self] in
@@ -76,12 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         win.title = "Signet One Agent"
         win.isReleasedWhenClosed = false
         win.isMovableByWindowBackground = true
+        win.delegate = self
         win.contentView = hosting
         win.center()
         win.level = .floating
         window = win
-        showWindow()
-        NSApp.activate(ignoringOtherApps: true)
         startStdinReader()
     }
 
@@ -89,8 +89,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         true
     }
 
-    private func showWindow() {
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        cancel()
+        return false
+    }
+
+    private func showWindow(activate: Bool) {
         window?.orderFrontRegardless()
+        if activate {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    private func cancelHide() {
+        hideWorkItem?.cancel()
+        hideWorkItem = nil
+    }
+
+    private func scheduleHide(after seconds: Double) {
+        cancelHide()
+        let work = DispatchWorkItem { [weak self] in
+            self?.hideWorkItem = nil
+            self?.window?.orderOut(nil)
+        }
+        hideWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     func handle(line: String) {
@@ -98,12 +121,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .state(let name):
             if let phase = AskpassPhase(rawValue: name) {
                 model.apply(phase: phase)
-                showWindow()
+                showWindow(activate: phase.isInteraction)
+                if phase.isInteraction {
+                    cancelHide()
+                } else {
+                    scheduleHide(after: phase.terminalDisplaySeconds)
+                }
             }
         case .status(let text):
             model.apply(status: text)
-            showWindow()
+            if model.phase.isInteraction {
+                cancelHide()
+                showWindow(activate: false)
+            }
         case .quit:
+            cancelHide()
             NSApp.terminate(nil)
         case .cancel, .unknown:
             break
@@ -111,10 +143,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func cancel() {
-        if let data = "CANCEL\n".data(using: .utf8) {
-            try? FileHandle.standardOutput.write(contentsOf: data)
+        cancelHide()
+        // Only interaction phases can be cancelled; terminal phases (Signed /
+        // Error / Online / Idle) are informational and must not emit a stale
+        // CANCEL that could race with the next request.
+        if model.phase.isInteraction {
+            if let data = "CANCEL\n".data(using: .utf8) {
+                try? FileHandle.standardOutput.write(contentsOf: data)
+            }
         }
-        NSApp.terminate(nil)
+        window?.orderOut(nil)
     }
 
     private func startStdinReader() {

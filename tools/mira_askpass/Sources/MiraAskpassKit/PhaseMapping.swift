@@ -11,6 +11,34 @@ public enum AskpassPhase: String, CaseIterable, Sendable {
 
     public var stateName: String { rawValue }
 
+    /// Interaction phases keep the minimal panel visible until the bridge
+    /// reports a terminal phase or the user presses Cancel.
+    public var isInteraction: Bool {
+        switch self {
+        case .agentWaitKey, .agentWaitTouch:
+            return true
+        case .agentSigned, .agentError, .online, .idle:
+            return false
+        }
+    }
+
+    public var isTerminal: Bool { !isInteraction }
+
+    /// Terminal phases are shown briefly before the window is hidden; the
+    /// helper process stays alive for reuse on the next interaction.
+    public var terminalDisplaySeconds: Double {
+        switch self {
+        case .agentWaitKey, .agentWaitTouch:
+            return 0.0
+        case .agentSigned:
+            return 1.0
+        case .agentError:
+            return 0.9
+        case .online, .idle:
+            return 0.6
+        }
+    }
+
     public var statusText: String {
         switch self {
         case .agentWaitKey:

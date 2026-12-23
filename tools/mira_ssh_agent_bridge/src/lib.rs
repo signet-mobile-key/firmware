@@ -512,6 +512,21 @@ pub trait AgentTransport {
         frame: &[u8],
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, BridgeError>;
+
+    /// Perform an exchange while polling a cancellation predicate. Transports
+    /// that can interrupt I/O (such as `HttpsTransport`) override this to drop
+    /// the active request promptly when the user cancels the askpass prompt.
+    fn exchange_cancellable(
+        &self,
+        host: &str,
+        port: u16,
+        frame: &[u8],
+        timeout: std::time::Duration,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u8>, BridgeError> {
+        let _ = cancel;
+        self.exchange(host, port, frame, timeout)
+    }
 }
 
 impl<T: AgentTransport + ?Sized> AgentTransport for Arc<T> {
@@ -523,6 +538,17 @@ impl<T: AgentTransport + ?Sized> AgentTransport for Arc<T> {
         timeout: std::time::Duration,
     ) -> Result<Vec<u8>, BridgeError> {
         (**self).exchange(host, port, frame, timeout)
+    }
+
+    fn exchange_cancellable(
+        &self,
+        host: &str,
+        port: u16,
+        frame: &[u8],
+        timeout: std::time::Duration,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u8>, BridgeError> {
+        (**self).exchange_cancellable(host, port, frame, timeout, cancel)
     }
 }
 
@@ -543,6 +569,20 @@ fn timeout_error() -> BridgeError {
         io::ErrorKind::TimedOut,
         "operation timed out",
     ))
+}
+
+fn cancelled_error() -> BridgeError {
+    BridgeError::Io(io::Error::new(
+        io::ErrorKind::Interrupted,
+        "request cancelled by askpass helper",
+    ))
+}
+
+fn is_cancelled_error(err: &BridgeError) -> bool {
+    matches!(
+        err,
+        BridgeError::Io(io_err) if io_err.kind() == io::ErrorKind::Interrupted
+    )
 }
 
 fn server_name_for(host: &str) -> Result<rustls::pki_types::ServerName<'static>, BridgeError> {
@@ -773,13 +813,14 @@ impl HttpsTransport {
     }
 }
 
-impl AgentTransport for HttpsTransport {
-    fn exchange(
+impl HttpsTransport {
+    fn exchange_with_cancel(
         &self,
         host: &str,
         port: u16,
         frame: &[u8],
         timeout: Duration,
+        cancel: Option<&(dyn Fn() -> bool + Sync)>,
     ) -> Result<Vec<u8>, BridgeError> {
         validate_agent_request(frame).map_err(BridgeError::InvalidFrame)?;
         let device = self.device.clone();
@@ -788,14 +829,60 @@ impl AgentTransport for HttpsTransport {
         let ip_override = self.ip_override;
         let frame = frame.to_vec();
         self.handle.block_on(async move {
-            let ip = tokio::time::timeout(
-                timeout,
-                resolve_tailnet_ip(&device, &host, ip_override),
-            )
-            .await
-            .map_err(|_| timeout_error())??;
-            agent_over_tls_async(&device, config, &host, ip, port, &frame, timeout).await
+            let operation = async {
+                let ip = tokio::time::timeout(
+                    timeout,
+                    resolve_tailnet_ip(&device, &host, ip_override),
+                )
+                .await
+                .map_err(|_| timeout_error())??;
+                agent_over_tls_async(&device, config, &host, ip, port, &frame, timeout).await
+            };
+            match cancel {
+                None => operation.await,
+                Some(cancel) => {
+                    if cancel() {
+                        return Err(cancelled_error());
+                    }
+                    tokio::pin!(operation);
+                    let mut poll = tokio::time::interval(Duration::from_millis(20));
+                    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                    loop {
+                        tokio::select! {
+                            result = &mut operation => return result,
+                            _ = poll.tick() => {
+                                if cancel() {
+                                    return Err(cancelled_error());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         })
+    }
+}
+
+impl AgentTransport for HttpsTransport {
+    fn exchange(
+        &self,
+        host: &str,
+        port: u16,
+        frame: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>, BridgeError> {
+        self.exchange_with_cancel(host, port, frame, timeout, None)
+    }
+
+    fn exchange_cancellable(
+        &self,
+        host: &str,
+        port: u16,
+        frame: &[u8],
+        timeout: Duration,
+        cancel: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Vec<u8>, BridgeError> {
+        self.exchange_with_cancel(host, port, frame, timeout, Some(cancel))
     }
 }
 
@@ -822,6 +909,51 @@ impl Drop for SocketGuard {
 }
 
 #[cfg(unix)]
+mod unix_umask {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    ))]
+    type ModeT = u16;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd"
+    )))]
+    type ModeT = u32;
+
+    extern "C" {
+        fn umask(mask: ModeT) -> ModeT;
+    }
+
+    pub struct UmaskGuard(ModeT);
+
+    impl Drop for UmaskGuard {
+        fn drop(&mut self) {
+            unsafe {
+                umask(self.0);
+            }
+        }
+    }
+
+    pub fn set_restrictive() -> UmaskGuard {
+        // Socket nodes are created with 0777 & ~umask; use 0077 during bind so
+        // the node is never group/other accessible before the explicit 0600 chmod.
+        UmaskGuard(unsafe { umask(0o077) })
+    }
+}
+
+#[cfg(unix)]
+fn restrictive_umask_guard() -> unix_umask::UmaskGuard {
+    unix_umask::set_restrictive()
+}
+
+#[cfg(unix)]
 pub fn bind_local_socket(
     sock_path: &str,
 ) -> Result<(std::os::unix::net::UnixListener, SocketGuard), BridgeError> {
@@ -839,10 +971,15 @@ pub fn bind_local_socket(
     }
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(BridgeError::Io)?;
+            if !parent.exists() {
+                std::fs::create_dir_all(parent).map_err(BridgeError::Io)?;
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+            }
         }
     }
+    let _umask = restrictive_umask_guard();
     let listener = std::os::unix::net::UnixListener::bind(&path).map_err(BridgeError::Io)?;
+    drop(_umask);
     if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)) {
         let _ = std::fs::remove_file(&path);
         return Err(BridgeError::Io(e));
@@ -880,7 +1017,13 @@ fn handle_local_client(
                 }
             }
             Err(e) => {
-                eprintln!("mira-agent: agent request failed: {e}");
+                if is_cancelled_error(&e) {
+                    eprintln!("mira-agent: agent request cancelled by askpass helper");
+                } else {
+                    eprintln!("mira-agent: agent request failed: {e}");
+                }
+                let failure = [0u8, 0, 0, 1, SSH_AGENT_FAILURE];
+                let _ = stream.write_all(&failure);
                 break;
             }
         }
@@ -1260,6 +1403,7 @@ pub struct AskpassController {
     helper: Option<PathBuf>,
     inner: Mutex<AskpassInner>,
     history: Mutex<Vec<AskpassPhase>>,
+    cancel_requested: Arc<AtomicBool>,
 }
 
 impl AskpassController {
@@ -1272,7 +1416,17 @@ impl AskpassController {
                 warning: None,
             }),
             history: Mutex::new(Vec::new()),
+            cancel_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Reset the cancellation flag at the start of a new agent interaction.
+    pub fn begin_request(&self) {
+        self.cancel_requested.store(false, Ordering::SeqCst);
+    }
+
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel_requested.load(Ordering::SeqCst)
     }
 
     pub fn history(&self) -> Vec<AskpassPhase> {
@@ -1313,7 +1467,7 @@ impl AskpassController {
             }
         }
         if inner.process.is_none() {
-            match spawn_helper(&helper) {
+            match spawn_helper(&helper, self.cancel_requested.clone()) {
                 Ok(process) => {
                     inner.process = Some(process);
                     inner.warned = false;
@@ -1379,18 +1533,33 @@ impl Drop for AskpassController {
     }
 }
 
-fn spawn_helper(path: &Path) -> io::Result<AskpassProcess> {
-    let mut child = Command::new(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+fn spawn_helper(path: &Path, cancel_requested: Arc<AtomicBool>) -> io::Result<AskpassProcess> {
+    let mut attempts = 0;
+    let mut child = loop {
+        let mut command = Command::new(path);
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        match command.spawn() {
+            Ok(child) => break child,
+            // On Unix, concurrently forked processes can transiently hold an
+            // inherited write fd to a just-written helper script, yielding
+            // ETXTBSY until they exec. Retry briefly; production binaries are
+            // installed and never mutated while running.
+            Err(e) if e.kind() == io::ErrorKind::ExecutableFileBusy && attempts < 10 => {
+                attempts += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let stdout_thread = child.stdout.take().map(|out| {
         std::thread::spawn(move || {
             use std::io::{BufRead, BufReader};
             for line in BufReader::new(out).lines().map_while(Result::ok) {
                 if line.trim() == "CANCEL" {
-                    eprintln!("mira-agent: askpass cancelled by user");
+                    cancel_requested.store(true, Ordering::SeqCst);
                 }
             }
         })
@@ -1437,8 +1606,16 @@ impl<T: AgentTransport> AgentTransport for AskpassTransport<T> {
             AgentRequestKind::Sign => AgentEvent::SignRequest,
             _ => AgentEvent::ListRequest,
         };
+        self.askpass.begin_request();
         self.askpass.notify(map_agent_event(request_event));
-        let result = self.inner.exchange(host, port, frame, timeout);
+        let askpass = self.askpass.clone();
+        let cancel = || askpass.cancel_requested();
+        let mut result = self
+            .inner
+            .exchange_cancellable(host, port, frame, timeout, &cancel);
+        if result.is_ok() && self.askpass.cancel_requested() {
+            result = Err(cancelled_error());
+        }
         match &result {
             Ok(response) => {
                 let failed = response.get(4).copied() == Some(SSH_AGENT_FAILURE);
@@ -2093,7 +2270,7 @@ mod tests {
 
     fn plan_for(dir: &std::path::Path) -> TailnetOptions {
         let key_file = dir.join("auth-key.txt");
-        std::fs::write(&key_file, b"tskey-secret-do-not-log\n").unwrap();
+        std::fs::write(&key_file, b"test-auth-fixture-not-real\n").unwrap();
         TailnetOptions {
             cli_control_url: Some("https://headscale.example".into()),
             env_control_url: None,
@@ -2114,20 +2291,20 @@ mod tests {
         assert_eq!(plan.control_url, "https://headscale.example");
         assert_eq!(plan.hostname.as_deref(), Some("mira-bridge"));
         assert!(plan.ephemeral);
-        assert_eq!(plan.auth_key(), Some("tskey-secret-do-not-log"));
+        assert_eq!(plan.auth_key(), Some("test-auth-fixture-not-real"));
         let debug = format!("{plan:?}");
-        assert!(!debug.contains("tskey-secret-do-not-log"));
+        assert!(!debug.contains("test-auth-fixture-not-real"));
         let summary = plan.summary();
         assert!(summary.contains("https://headscale.example"));
         assert!(summary.contains("auth_key=present"));
-        assert!(!summary.contains("tskey-secret-do-not-log"));
+        assert!(!summary.contains("test-auth-fixture-not-real"));
 
         let mut env_opts = TailnetOptions {
             cli_control_url: None,
             env_control_url: Some("https://env-headscale.example".into()),
             state_file: dir.join("env-state.json"),
             auth_key_file: None,
-            env_auth_key: Some("tskey-env-secret".into()),
+            env_auth_key: Some("env-auth-fixture-not-real".into()),
             hostname: None,
             env_hostname: Some("ts-env-host".into()),
             ephemeral: false,
@@ -2136,9 +2313,9 @@ mod tests {
         assert_eq!(env_plan.control_url, "https://env-headscale.example");
         assert_eq!(env_plan.hostname.as_deref(), Some("ts-env-host"));
         assert!(!env_plan.ephemeral);
-        assert_eq!(env_plan.auth_key(), Some("tskey-env-secret"));
-        assert!(!format!("{env_plan:?}").contains("tskey-env-secret"));
-        assert!(!env_plan.summary().contains("tskey-env-secret"));
+        assert_eq!(env_plan.auth_key(), Some("env-auth-fixture-not-real"));
+        assert!(!format!("{env_plan:?}").contains("env-auth-fixture-not-real"));
+        assert!(!env_plan.summary().contains("env-auth-fixture-not-real"));
 
         env_opts.cli_control_url = None;
         env_opts.env_control_url = None;
@@ -2358,6 +2535,189 @@ mod tests {
         assert!(text.contains("STATE AGENT_WAIT_TOUCH"), "got: {text}");
         assert!(text.contains("STATUS Touch your YubiKey"), "got: {text}");
         assert_safe_protocol(&text);
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_cancel_aborts_inflight_exchange() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::AtomicUsize;
+
+        struct WaitForCancelTransport {
+            calls: AtomicUsize,
+        }
+
+        impl AgentTransport for WaitForCancelTransport {
+            fn exchange(
+                &self,
+                _host: &str,
+                _port: u16,
+                _frame: &[u8],
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, BridgeError> {
+                Err(BridgeError::Usage(
+                    "wait-for-cancel transport requires cancellable exchange".into(),
+                ))
+            }
+
+            fn exchange_cancellable(
+                &self,
+                _host: &str,
+                _port: u16,
+                _frame: &[u8],
+                _timeout: Duration,
+                cancel: &(dyn Fn() -> bool + Sync),
+            ) -> Result<Vec<u8>, BridgeError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                for _ in 0..400 {
+                    if cancel() {
+                        return Err(cancelled_error());
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Ok(agent_frame(14, &[1]))
+            }
+        }
+
+        let dir = temp_dir("cancel");
+        let script = dir.join("cancel-askpass.sh");
+        let content =
+            "#!/bin/sh\nIFS= read -r _line\nprintf 'CANCEL\\n'\nwhile IFS= read -r _line; do :; done\n";
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let controller = Arc::new(AskpassController::new(Some(script)));
+        let transport = AskpassTransport::new(
+            WaitForCancelTransport {
+                calls: AtomicUsize::new(0),
+            },
+            controller.clone(),
+        );
+        let started = std::time::Instant::now();
+        let result = transport.exchange(
+            "mira",
+            443,
+            &agent_frame(13, &[0]),
+            Duration::from_secs(5),
+        );
+        assert!(
+            matches!(&result, Err(BridgeError::Io(e)) if e.kind() == io::ErrorKind::Interrupted),
+            "expected cancellation error, got {result:?}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            controller.history(),
+            vec![AskpassPhase::AgentWaitTouch, AskpassPhase::AgentError]
+        );
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn askpass_cancel_suppresses_success_from_non_cancellable_transport() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct SlowSuccessTransport;
+
+        impl AgentTransport for SlowSuccessTransport {
+            fn exchange(
+                &self,
+                _host: &str,
+                _port: u16,
+                _frame: &[u8],
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, BridgeError> {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(agent_frame(14, &[1]))
+            }
+        }
+
+        let dir = temp_dir("cancel-success");
+        let script = dir.join("cancel-askpass.sh");
+        let content =
+            "#!/bin/sh\nIFS= read -r _line\nprintf 'CANCEL\\n'\nwhile IFS= read -r _line; do :; done\n";
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let controller = Arc::new(AskpassController::new(Some(script)));
+        let transport = AskpassTransport::new(SlowSuccessTransport, controller.clone());
+        let result = transport.exchange(
+            "mira",
+            443,
+            &agent_frame(13, &[0]),
+            Duration::from_secs(2),
+        );
+        assert!(
+            matches!(&result, Err(BridgeError::Io(e)) if e.kind() == io::ErrorKind::Interrupted),
+            "cancelled request must not return a signature, got {result:?}"
+        );
+        assert_eq!(
+            controller.history(),
+            vec![AskpassPhase::AgentWaitTouch, AskpassPhase::AgentError]
+        );
+        controller.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_socket_returns_failure_frame_when_cancelled() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixStream;
+
+        struct SlowSuccessTransport;
+
+        impl AgentTransport for SlowSuccessTransport {
+            fn exchange(
+                &self,
+                _host: &str,
+                _port: u16,
+                _frame: &[u8],
+                _timeout: Duration,
+            ) -> Result<Vec<u8>, BridgeError> {
+                std::thread::sleep(Duration::from_millis(300));
+                Ok(agent_frame(14, &[1]))
+            }
+        }
+
+        let dir = temp_dir("sock-cancel");
+        let script = dir.join("cancel-askpass.sh");
+        let content =
+            "#!/bin/sh\nIFS= read -r _line\nprintf 'CANCEL\\n'\nwhile IFS= read -r _line; do :; done\n";
+        std::fs::write(&script, content).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let controller = Arc::new(AskpassController::new(Some(script)));
+        let transport: Arc<dyn AgentTransport + Send + Sync> =
+            Arc::new(AskpassTransport::new(SlowSuccessTransport, controller.clone()));
+        let lock = Arc::new(Mutex::new(()));
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let server_thread = std::thread::spawn(move || {
+            handle_local_client(
+                server,
+                "mira",
+                443,
+                transport,
+                &lock,
+                Duration::from_secs(2),
+            );
+        });
+
+        client.write_all(&agent_frame(13, &[0])).unwrap();
+        let mut response = [0u8; 5];
+        client.read_exact(&mut response).unwrap();
+        assert_eq!(response, [0, 0, 0, 1, SSH_AGENT_FAILURE]);
+        let mut trailing = [0u8; 1];
+        assert_eq!(client.read(&mut trailing).unwrap(), 0);
+        server_thread.join().unwrap();
+        assert_eq!(
+            controller.history(),
+            vec![AskpassPhase::AgentWaitTouch, AskpassPhase::AgentError]
+        );
         controller.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

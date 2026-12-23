@@ -12,8 +12,13 @@ YubiKey.
 - Phases: `AGENT_WAIT_KEY`, `AGENT_WAIT_TOUCH`, `AGENT_SIGNED`,
   `AGENT_ERROR`, `ONLINE`, `IDLE`.
 - The Rust bridge writes `STATE <name>` / `STATUS <text>` lines to stdin and
-  `QUIT` on shutdown. Cancel writes `CANCEL` to stdout and exits; the bridge
-  treats cancellation as non-fatal and logs a warning.
+  `QUIT` on shutdown. Interaction phases (`AGENT_WAIT_KEY`/`AGENT_WAIT_TOUCH`)
+  show the single reusable window; terminal phases (`AGENT_SIGNED`,
+  `AGENT_ERROR`, `ONLINE`, `IDLE`) display briefly and then hide via
+  `orderOut`, keeping the helper process reusable without duplicate windows.
+  Cancel writes `CANCEL` to stdout, hides the window immediately, and causes
+  the bridge to abort the in-flight upstream request and return
+  `SSH_AGENT_FAILURE` to the local SSH client.
 
 ## Build
 
