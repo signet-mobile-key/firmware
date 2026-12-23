@@ -40,6 +40,8 @@ bool mira_vpn_get_cert_domain(char *out, size_t cap);
 /* Ask the control plane to publish an ACME DNS-01 TXT record. */
 esp_err_t mira_vpn_set_dns(const char *name, const char *type, const char *value,
                            uint32_t timeout_ms);
+/* Confirm a pending OTA image after a healthy boot so the bootloader keeps it. */
+void mira_vpn_confirm_ota(void);
 
 #ifdef __cplusplus
 }

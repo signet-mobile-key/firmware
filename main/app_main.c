@@ -3,11 +3,13 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "nvs_flash.h"
 #include "demo.h"
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_ui.h"
+#include "mira_vpn.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "mira";
@@ -55,7 +57,18 @@ void app_main(void)
         }
     }
 
+    int64_t boot_us = esp_timer_get_time();
+    bool ota_confirmed = false;
+
     for (;;) {
+        if (!ota_confirmed) {
+            uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - boot_us) / 1000LL);
+            if (mira_net_ota_health_confirmed(elapsed_ms)) {
+                mira_vpn_confirm_ota();
+                ota_confirmed = true;
+                ESP_LOGI(TAG, "Wi-Fi healthy; OTA image confirmed");
+            }
+        }
         if (mira_boot_setup_requested()) {
             mira_boot_clear_setup_request();
             ESP_LOGW(TAG, "entering setup mode after reboot");

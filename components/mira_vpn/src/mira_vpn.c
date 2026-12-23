@@ -11,6 +11,9 @@
 #include "lwip/inet.h"
 #include "microlink.h"
 
+/* MicroLink's OTA rollback guard (declared in microlink_internal.h). */
+void ml_ota_confirm(void);
+
 static const char *TAG = "mira_vpn";
 
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
@@ -394,6 +397,11 @@ bool mira_vpn_get_cert_domain(char *out, size_t cap)
     snprintf(s_cert_domain, sizeof s_cert_domain, "%s", out);
     portEXIT_CRITICAL(&s_lock);
     return out[0] != '\0';
+}
+
+void mira_vpn_confirm_ota(void)
+{
+    ml_ota_confirm();
 }
 
 esp_err_t mira_vpn_set_dns(const char *name, const char *type, const char *value,

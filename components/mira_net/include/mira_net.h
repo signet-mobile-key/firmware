@@ -20,6 +20,9 @@ bool mira_net_setup_active(void);
 /* Station Wi-Fi with indefinite backoff, VPN orchestration and recovery. */
 esp_err_t mira_net_start_station(const mira_config_t *cfg, uint32_t now_ms);
 void mira_net_stop_station(void);
+bool mira_net_wifi_connected(void);
+/* OTA health confirmation predicate: Wi-Fi has an IP and the boot is old enough. */
+bool mira_net_ota_health_confirmed(uint32_t elapsed_ms);
 
 /* BOOT-button / recovery setup entry. The volatile request is consumed by the
  * main loop; the persistent flag makes the next boot open setup mode. */

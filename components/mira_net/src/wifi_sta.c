@@ -14,6 +14,7 @@
 #include "mira_ui.h"
 #include "mira_ui_system.h"
 #include "mira_net_logic.h"
+#include "mira_ota_health.h"
 #include "mira_vpn.h"
 #include "mira_cert.h"
 #include "sdkconfig.h"
@@ -458,6 +459,19 @@ bool mira_net_station_active(void)
     bool active = s_active;
     portEXIT_CRITICAL(&s_lock);
     return active;
+}
+
+bool mira_net_wifi_connected(void)
+{
+    portENTER_CRITICAL(&s_lock);
+    bool connected = s_active && s_status.wifi == MIRA_WIFI_CONNECTED;
+    portEXIT_CRITICAL(&s_lock);
+    return connected;
+}
+
+bool mira_net_ota_health_confirmed(uint32_t elapsed_ms)
+{
+    return mira_ota_health_should_confirm(elapsed_ms, mira_net_wifi_connected());
 }
 
 void mira_net_stop_station(void)
