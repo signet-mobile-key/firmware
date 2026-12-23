@@ -64,5 +64,6 @@ esp_err_t mira_ui_init(void);
 esp_err_t mira_ui_start(void);
 void mira_ui_set_state(mira_state_id_t id);
 esp_err_t mira_ui_set_custom_state(const mira_ui_state_desc_t *desc);
+void mira_ui_set_system_custom_state(const mira_ui_state_desc_t *desc);
 void mira_ui_release_to_system(void);
 mira_state_id_t mira_ui_get_state(void);

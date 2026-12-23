@@ -9,6 +9,7 @@ typedef enum {
     REQ_APP_CUSTOM,
     REQ_APP_RELEASE,
     REQ_SYS_STATE,
+    REQ_SYS_CUSTOM,
     REQ_SYS_CLEAR,
     REQ_DEMO_STATE,
     REQ_DEMO_CLEAR
@@ -64,14 +65,27 @@ void mira_ui_set_state(mira_state_id_t id)
     queue_request(REQ_APP_STATE, id, NULL);
 }
 
+static bool custom_desc_valid(const mira_ui_state_desc_t *desc)
+{
+    return desc != NULL && desc->name[0] != '\0' &&
+           memchr(desc->name, '\0', sizeof(desc->name)) != NULL &&
+           desc->particle_count > 0 &&
+           desc->particle_count <= MIRA_UI_MAX_PARTICLES;
+}
+
 esp_err_t mira_ui_set_custom_state(const mira_ui_state_desc_t *desc)
 {
-    if (desc == NULL || desc->name[0] == '\0' ||
-        strnlen(desc->name, sizeof(desc->name)) == sizeof(desc->name) ||
-        desc->particle_count == 0 || desc->particle_count > MIRA_UI_MAX_PARTICLES)
+    if (!custom_desc_valid(desc))
         return ESP_ERR_INVALID_ARG;
     queue_request(REQ_APP_CUSTOM, (mira_state_id_t)desc->id, desc);
     return ESP_OK;
+}
+
+void mira_ui_set_system_custom_state(const mira_ui_state_desc_t *desc)
+{
+    if (!custom_desc_valid(desc))
+        return;
+    queue_request(REQ_SYS_CUSTOM, (mira_state_id_t)desc->id, desc);
 }
 
 void mira_ui_release_to_system(void)
@@ -142,6 +156,10 @@ void mira_ui_apply_requests(uint32_t now_ms)
     case REQ_SYS_STATE:
         desc = mira_ui_builtin_state(request.id);
         if (desc != NULL) mira_ui_owner_set_network(&s_owner, desc, now_ms);
+        break;
+    case REQ_SYS_CUSTOM:
+        desc = &request.desc;
+        mira_ui_owner_set_network(&s_owner, desc, now_ms);
         break;
     case REQ_SYS_CLEAR:
         mira_ui_owner_release_network(&s_owner, now_ms);
