@@ -1,19 +1,13 @@
 #pragma once
 
+#include "mira_agent_types.h"
+
 #include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
-
-/* Transport operations used by the CTAPHID/CTAP2 session core. Reports are
- * fixed 64-byte USB HID interrupt reports; callers bound every wait with
- * timeout_ms. */
-typedef struct {
-    bool (*send)(void *ctx, const uint8_t report[64], uint32_t timeout_ms);
-    bool (*recv)(void *ctx, uint8_t report[64], uint32_t timeout_ms);
-} mira_hid_transport_ops_t;
 
 /* Start the USB OTG host and FIDO2 HID event task. Idempotent: returns true
  * once the transport has started. */
