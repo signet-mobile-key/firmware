@@ -12,11 +12,13 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
+#include "mira_agent.h"
 #include "mira_cert.h"
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_net_logic.h"
 #include "mira_ota_logic.h"
+#include "mira_portal_busy.h"
 #include "mira_portal_logic.h"
 #include "mira_ui_system.h"
 #include "mira_web.h"
@@ -32,7 +34,6 @@ static httpd_handle_t s_server;
 static httpd_handle_t s_https_server;
 static mira_config_t s_base;
 static const char *TAG = "mira_portal";
-static volatile bool s_ota_in_progress;
 static esp_timer_handle_t s_ota_ui_timer;
 static volatile mira_state_id_t s_ota_prior_state = MIRA_STATE_ONLINE;
 
@@ -546,7 +547,7 @@ static void ota_ui_progress(size_t written, size_t total)
 
 static esp_err_t ota_fail(httpd_req_t *req, const char *status, const char *msg)
 {
-    s_ota_in_progress = false;
+    mira_portal_busy_end(MIRA_PORTAL_OP_OTA);
     mira_ui_set_system_state(MIRA_STATE_OTA_ERROR);
     ota_ui_schedule_restore(MIRA_OTA_UI_ERROR_MS);
     ESP_LOGW(TAG, "OTA failure: %s", msg ? msg : "error");
@@ -555,7 +556,7 @@ static esp_err_t ota_fail(httpd_req_t *req, const char *status, const char *msg)
 
 bool mira_portal_ota_active(void)
 {
-    return s_ota_in_progress;
+    return mira_portal_busy_active() == MIRA_PORTAL_OP_OTA;
 }
 
 /* POST /api/ota: stream a firmware image from the tailnet HTTPS portal into
@@ -566,10 +567,9 @@ static esp_err_t ota_post(httpd_req_t *req)
     if (!guard_request(req)) return ESP_OK;
     if (!require_post_headers(req)) return send_forbidden(req);
     if (!is_normal_request(req)) return send_forbidden(req);
-    if (s_ota_in_progress) {
-        return send_json_error(req, "409 Conflict", "OTA already in progress");
+    if (!mira_portal_busy_begin(MIRA_PORTAL_OP_OTA)) {
+        return send_json_error(req, "409 Conflict", "busy");
     }
-    s_ota_in_progress = true;
     ota_ui_cancel_restore();
     ota_ui_capture_prior();
 
@@ -680,7 +680,79 @@ static esp_err_t ota_post(httpd_req_t *req)
     mira_ui_set_system_state(MIRA_STATE_OTA_SUCCESS);
     ota_ui_schedule_restore(MIRA_OTA_UI_SUCCESS_MS);
     esp_err_t res = send_json(req, NULL, out);
+    mira_portal_busy_end(MIRA_PORTAL_OP_OTA);
     mira_net_schedule_reboot(MIRA_OTA_REBOOT_MS);
+    return res;
+}
+
+/* POST /api/agent/request: relay one bounded SSH-agent request frame to the
+ * USB HID agent runtime. Only registered on the normal tailnet HTTPS portal. */
+static esp_err_t agent_request_post(httpd_req_t *req)
+{
+    if (!guard_request(req)) return ESP_OK;
+    if (!is_normal_request(req)) return send_forbidden(req);
+    if (!require_post_headers(req)) {
+        return send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+    }
+
+    char ct[64];
+    if (!get_header(req, "Content-Type", ct, sizeof ct) ||
+        !mira_ota_is_octet_stream(ct)) {
+        return send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+    }
+
+    char cl[24];
+    size_t len = 0;
+    if (!get_header(req, "Content-Length", cl, sizeof cl) ||
+        !parse_decimal_size(cl, &len) ||
+        len < 5 || len > MIRA_AGENT_MAX_MESSAGE ||
+        len != req->content_len) {
+        return send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+    }
+
+    if (!mira_portal_busy_begin(MIRA_PORTAL_OP_AGENT)) {
+        return send_json(req, "409 Conflict", "{\"error\":\"busy\"}");
+    }
+
+    static uint8_t s_agent_req[MIRA_AGENT_MAX_MESSAGE];
+    static uint8_t s_agent_resp[MIRA_AGENT_MAX_MESSAGE];
+
+    size_t got = 0;
+    int timeouts = 0;
+    bool timed_out = false;
+    while (got < len) {
+        int n = httpd_req_recv(req, (char *)s_agent_req + got, len - got);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 6) continue;
+        if (n == HTTPD_SOCK_ERR_TIMEOUT) {
+            timed_out = true;
+            break;
+        }
+        if (n <= 0) break;
+        timeouts = 0;
+        got += (size_t)n;
+    }
+    if (got != len) {
+        mira_portal_busy_end(MIRA_PORTAL_OP_AGENT);
+        return timed_out
+            ? send_json(req, "408 Request Timeout", "{\"error\":\"timeout\"}")
+            : send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+    }
+
+    size_t resp_len = 0;
+    bool ok = mira_agent_handle_http_request(s_agent_req, len, s_agent_resp,
+                                             sizeof s_agent_resp, &resp_len);
+    if (!ok || resp_len == 0 || resp_len > sizeof s_agent_resp) {
+        mira_portal_busy_end(MIRA_PORTAL_OP_AGENT);
+        return send_json(req, "500 Internal Server Error",
+                         "{\"error\":\"agent failure\"}");
+    }
+
+    httpd_resp_set_type(req, "application/octet-stream");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_hdr(req, "X-Content-Type-Options", "nosniff");
+    esp_err_t res = httpd_resp_send(req, (const char *)s_agent_resp,
+                                    (ssize_t)resp_len);
+    mira_portal_busy_end(MIRA_PORTAL_OP_AGENT);
     return res;
 }
 
@@ -726,6 +798,7 @@ static esp_err_t register_portal_routes(httpd_handle_t server, bool normal)
         {"/api/scan", HTTP_POST, scan_post, false},
         {"/api/reboot", HTTP_POST, reboot_post, false},
         {"/api/ota", HTTP_POST, ota_post, true},
+        {"/api/agent/request", HTTP_POST, agent_request_post, true},
         {"/*", HTTP_GET, catchall_handler, false},
     };
     void *ctx = normal ? (void *)(uintptr_t)1 : NULL;
