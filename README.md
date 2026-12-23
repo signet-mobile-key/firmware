@@ -15,10 +15,14 @@ ACME HTTPS config UI for the node's MagicDNS name.
 
 ## Repositories
 
-MIRA ONE is split into three local repositories: `esp32_case` (enclosure and
-CAD), `esp32_firmware` (this repository), and `esp32_site` (static site and
-browser flasher). The site repository imports `dist/` from this repo when
-building; no built firmware binary is committed there.
+MIRA ONE is split into four local repositories: `esp32_case` (enclosure and
+CAD), `esp32_firmware` (this repository), `esp32_site` (static site and
+browser flasher), and `signet-bridge` (standalone host SSH-agent bridge and
+macOS askpass particle UI). The site repository imports `dist/` from this repo
+when building; no built firmware binary is committed there. Host bridge code
+lives only in `signet-bridge/tools/mira_ssh_agent_bridge/` and
+`signet-bridge/tools/mira_askpass/`; firmware tests are self-contained and do
+not require Rust/cargo or Swift.
 
 ## Requirements and toolchain
 
@@ -110,7 +114,7 @@ hardware.
 | `components/mira_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
 | `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
 | `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
-| `tools/gen_glyphs.py` | Generates 32×32 glyph masks C header |
+| `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-bridge`) |
 | `host_tests/` | Portable C host tests, stubs and IPv6 source audit |
 | `scripts/` | ESP-IDF bootstrap, env loader, host test runner, build+merge script |
 
