@@ -34,8 +34,8 @@ void app_main(void)
     bool have_cfg = (mira_config_nvs_load(&cfg) == ESP_OK);
 
     if (mira_ui_init() == ESP_OK) {
-        /* Boot is system-owned so network/OTA system states are not masked
-         * by a stuck app owner. */
+        /* Boot uses the system-state API (network owner), not the app owner,
+         * so network/OTA system states can paint from the start. */
         mira_ui_set_system_state(MIRA_STATE_BOOT);
         if (mira_ui_start() != ESP_OK)
             ESP_LOGE(TAG, "display task failed to start");
