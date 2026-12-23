@@ -21,3 +21,7 @@ CONFIG_MBEDTLS_DYNAMIC_BUFFER=y
 CONFIG_NVS_ENCRYPTION=y
 CONFIG_NVS_SEC_KEY_PROTECT_USING_HMAC=y
 CONFIG_NVS_SEC_HMAC_EFUSE_KEY_ID=0
+# USB OTG host owns GPIO19/20, so disable the secondary USB Serial/JTAG
+# console; the primary UART console remains. Native USB Serial/JTAG
+# application logs are unavailable while the OTG host is active.
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
