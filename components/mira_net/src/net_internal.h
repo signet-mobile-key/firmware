@@ -16,6 +16,7 @@ void mira_http_portal_stop(void);
 esp_err_t mira_https_portal_start(void);
 void mira_https_portal_stop(void);
 bool mira_https_portal_active(void);
+bool mira_portal_ota_active(void);
 void mira_net_get_station_status(mira_net_status_t *out);
 bool mira_net_station_active(void);
 void mira_net_schedule_reboot(uint32_t delay_ms);

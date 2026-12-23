@@ -7,20 +7,34 @@
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "esp_partition.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "lwip/sockets.h"
 #include "mira_cert.h"
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_net_logic.h"
+#include "mira_ota_logic.h"
 #include "mira_portal_logic.h"
+#include "mira_ui_system.h"
 #include "mira_web.h"
 
 #define MIRA_BODY_MAX 8192
+#define MIRA_OTA_BUF_SIZE 4096u
+#define MIRA_OTA_PROGRESS_PCT_STEP 5u
+#define MIRA_OTA_PROGRESS_BYTES_STEP (64u * 1024u)
+#define MIRA_OTA_UI_SUCCESS_MS 800u
+#define MIRA_OTA_UI_ERROR_MS 1500u
+#define MIRA_OTA_REBOOT_MS 1000u
 static httpd_handle_t s_server;
 static httpd_handle_t s_https_server;
 static mira_config_t s_base;
 static const char *TAG = "mira_portal";
+static volatile bool s_ota_in_progress;
+static esp_timer_handle_t s_ota_ui_timer;
+static volatile mira_state_id_t s_ota_prior_state = MIRA_STATE_ONLINE;
 
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body);
 static bool load_cfg(mira_config_t *cfg);
@@ -50,18 +64,14 @@ static bool get_header(httpd_req_t *req, const char *name, char *out, size_t cap
 }
 
 /* Reject cross-site form/fetch requests: state-changing endpoints require a
- * custom header (which cross-origin forms cannot set), a JSON content type,
- * and, when the browser sends Origin, an exact same-host match. */
-static bool require_post_protection(httpd_req_t *req)
+ * custom header (which cross-origin forms cannot set) and, when the browser
+ * sends Origin, an exact same-host match. Binary endpoints use this directly;
+ * JSON endpoints additionally require a JSON content type. */
+static bool require_post_headers(httpd_req_t *req)
 {
     char token[8];
     if (!get_header(req, "X-MIRA-Request", token, sizeof token) ||
         strcmp(token, "1") != 0) {
-        return false;
-    }
-    char ct[64];
-    if (!get_header(req, "Content-Type", ct, sizeof ct) ||
-        !mira_portal_content_type_json(ct)) {
         return false;
     }
     size_t olen = httpd_req_get_hdr_value_len(req, "Origin");
@@ -79,6 +89,17 @@ static bool require_post_protection(httpd_req_t *req)
         host[sizeof host - 1] = '\0';
         if (!mira_portal_origin_matches(origin, host, is_normal_request(req)))
             return false;
+    }
+    return true;
+}
+
+static bool require_post_protection(httpd_req_t *req)
+{
+    if (!require_post_headers(req)) return false;
+    char ct[64];
+    if (!get_header(req, "Content-Type", ct, sizeof ct) ||
+        !mira_portal_content_type_json(ct)) {
+        return false;
     }
     return true;
 }
@@ -189,7 +210,7 @@ static esp_err_t send_json(httpd_req_t *req, const char *status, const char *bod
     return httpd_resp_sendstr(req, body);
 }
 
-static esp_err_t send_error(httpd_req_t *req, const char *msg)
+static esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *msg)
 {
     char body[256];
     mira_jbuf_t jb;
@@ -197,9 +218,14 @@ static esp_err_t send_error(httpd_req_t *req, const char *msg)
     if (!mira_jbuf_append(&jb, "{\"error\":") ||
         !mira_jbuf_append_json_string(&jb, msg ? msg : "error") ||
         !mira_jbuf_append(&jb, "}") || !mira_jbuf_ok(&jb)) {
-        return send_json(req, "400 Bad Request", "{\"error\":\"bad request\"}");
+        return send_json(req, status, "{\"error\":\"bad request\"}");
     }
-    return send_json(req, "400 Bad Request", body);
+    return send_json(req, status, body);
+}
+
+static esp_err_t send_error(httpd_req_t *req, const char *msg)
+{
+    return send_json_error(req, "400 Bad Request", msg);
 }
 
 static esp_err_t asset_handler(httpd_req_t *req)
@@ -452,6 +478,212 @@ static esp_err_t scan_post(httpd_req_t *req)
     return e;
 }
 
+static bool parse_decimal_size(const char *s, size_t *out)
+{
+    if (!s || s[0] == '\0' || !out) return false;
+    size_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        size_t d = (size_t)(*p - '0');
+        if (v > (SIZE_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return true;
+}
+
+static void ota_ui_capture_prior(void)
+{
+    mira_state_id_t state = mira_ui_get_state();
+    if (state >= MIRA_STATE_BOOT && state <= MIRA_STATE_LAST_BUILTIN &&
+        state != MIRA_STATE_OTA_UPDATING && state != MIRA_STATE_OTA_SUCCESS &&
+        state != MIRA_STATE_OTA_ERROR) {
+        s_ota_prior_state = state;
+    } else {
+        s_ota_prior_state = MIRA_STATE_ONLINE;
+    }
+}
+
+static void ota_ui_restore_cb(void *arg)
+{
+    (void)arg;
+    mira_state_id_t state = mira_ui_get_state();
+    if (state == MIRA_STATE_OTA_SUCCESS || state == MIRA_STATE_OTA_ERROR)
+        mira_ui_set_system_state(s_ota_prior_state);
+}
+
+static void ota_ui_cancel_restore(void)
+{
+    if (s_ota_ui_timer) esp_timer_stop(s_ota_ui_timer);
+}
+
+static void ota_ui_schedule_restore(uint32_t delay_ms)
+{
+    if (!s_ota_ui_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = ota_ui_restore_cb,
+            .name = "mira_ota_ui",
+        };
+        if (esp_timer_create(&args, &s_ota_ui_timer) != ESP_OK) {
+            s_ota_ui_timer = NULL;
+            ESP_LOGW(TAG, "OTA UI restore timer unavailable");
+            return;
+        }
+    }
+    esp_timer_stop(s_ota_ui_timer);
+    if (esp_timer_start_once(s_ota_ui_timer, (uint64_t)delay_ms * 1000ULL) != ESP_OK)
+        ESP_LOGW(TAG, "could not schedule OTA UI restore");
+}
+
+static void ota_ui_progress(size_t written, size_t total)
+{
+    const mira_ui_state_desc_t *base = mira_ui_builtin_state(MIRA_STATE_OTA_UPDATING);
+    if (!base) return;
+    mira_ui_state_desc_t desc;
+    if (mira_ota_progress_desc(base, written, total, &desc))
+        mira_ui_set_system_custom_state(&desc);
+}
+
+static esp_err_t ota_fail(httpd_req_t *req, const char *status, const char *msg)
+{
+    s_ota_in_progress = false;
+    mira_ui_set_system_state(MIRA_STATE_OTA_ERROR);
+    ota_ui_schedule_restore(MIRA_OTA_UI_ERROR_MS);
+    ESP_LOGW(TAG, "OTA failure: %s", msg ? msg : "error");
+    return send_json_error(req, status, msg);
+}
+
+bool mira_portal_ota_active(void)
+{
+    return s_ota_in_progress;
+}
+
+/* POST /api/ota: stream a firmware image from the tailnet HTTPS portal into
+ * the inactive OTA slot. The body must be application/octet-stream with an
+ * explicit decimal Content-Length. */
+static esp_err_t ota_post(httpd_req_t *req)
+{
+    if (!guard_request(req)) return ESP_OK;
+    if (!require_post_headers(req)) return send_forbidden(req);
+    if (!is_normal_request(req)) return send_forbidden(req);
+    if (s_ota_in_progress) {
+        return send_json_error(req, "409 Conflict", "OTA already in progress");
+    }
+    s_ota_in_progress = true;
+    ota_ui_cancel_restore();
+    ota_ui_capture_prior();
+
+    char cl[24];
+    size_t len = 0;
+    if (!get_header(req, "Content-Length", cl, sizeof cl) ||
+        !parse_decimal_size(cl, &len)) {
+        return ota_fail(req, "400 Bad Request", "invalid Content-Length");
+    }
+    if (len != req->content_len) {
+        return ota_fail(req, "400 Bad Request", "Content-Length mismatch");
+    }
+
+    char ct[64];
+    if (!get_header(req, "Content-Type", ct, sizeof ct) ||
+        !mira_ota_is_octet_stream(ct)) {
+        return ota_fail(req, "400 Bad Request", "expected application/octet-stream");
+    }
+
+    const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
+    if (!part) {
+        return ota_fail(req, "500 Internal Server Error", "no OTA update partition");
+    }
+    if (!mira_ota_length_valid(len, part->size)) {
+        const char *status = (len == 0) ? "400 Bad Request" : "413 Payload Too Large";
+        return ota_fail(req, status, "invalid content length");
+    }
+
+    esp_ota_handle_t ota = 0;
+    esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &ota);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA begin failed: %s", esp_err_to_name(err));
+        return ota_fail(req, "500 Internal Server Error", "OTA begin failed");
+    }
+    ESP_LOGW(TAG, "OTA upload started: %u bytes to %s",
+             (unsigned)len, part->label);
+
+    uint8_t *buf = malloc(MIRA_OTA_BUF_SIZE);
+    if (!buf) {
+        esp_ota_abort(ota);
+        return ota_fail(req, "500 Internal Server Error", "out of memory");
+    }
+
+    size_t received = 0;
+    int timeouts = 0;
+    uint32_t last_pct = 0;
+    size_t last_ui_bytes = 0;
+    bool write_failed = false;
+    ota_ui_progress(0, len);
+    while (received < len) {
+        size_t want = len - received;
+        if (want > MIRA_OTA_BUF_SIZE) want = MIRA_OTA_BUF_SIZE;
+        int n = httpd_req_recv(req, (char *)buf, want);
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts <= 6) continue;
+        if (n <= 0) {
+            err = ESP_FAIL;
+            break;
+        }
+        timeouts = 0;
+        err = esp_ota_write(ota, buf, (size_t)n);
+        if (err != ESP_OK) {
+            write_failed = true;
+            break;
+        }
+        received += (size_t)n;
+        uint32_t pct = (uint32_t)(((uint64_t)received * 100u) / (uint64_t)len);
+        if (received == len || pct >= last_pct + MIRA_OTA_PROGRESS_PCT_STEP ||
+            received - last_ui_bytes >= MIRA_OTA_PROGRESS_BYTES_STEP) {
+            ota_ui_progress(received, len);
+            last_pct = pct;
+            last_ui_bytes = received;
+        }
+    }
+    free(buf);
+    if (err != ESP_OK || received != len) {
+        esp_ota_abort(ota);
+        ESP_LOGE(TAG, "OTA upload failed after %u/%u bytes: %s",
+                 (unsigned)received, (unsigned)len,
+                 write_failed ? esp_err_to_name(err) : "incomplete upload");
+        return write_failed
+            ? ota_fail(req, "500 Internal Server Error", "flash write failed")
+            : ota_fail(req, "400 Bad Request", "upload failed or truncated");
+    }
+
+    err = esp_ota_end(ota);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA image rejected: %s", esp_err_to_name(err));
+        return ota_fail(req, "400 Bad Request", "image rejected");
+    }
+    err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "OTA set boot partition failed: %s", esp_err_to_name(err));
+        return ota_fail(req, "500 Internal Server Error",
+                        "could not select boot partition");
+    }
+
+    char out[128];
+    mira_jbuf_t jb;
+    mira_jbuf_init(&jb, out, sizeof out);
+    mira_jbuf_append(&jb, "{\"ok\":true,\"partition\":");
+    mira_jbuf_append_json_string(&jb, part->label);
+    mira_jbuf_append_fmt(&jb, ",\"bytes\":%u,\"restarting\":true}",
+                         (unsigned)received);
+    if (!mira_jbuf_ok(&jb))
+        return ota_fail(req, "500 Internal Server Error", "response encoding failed");
+
+    ESP_LOGW(TAG, "OTA image written to %s; restarting", part->label);
+    mira_ui_set_system_state(MIRA_STATE_OTA_SUCCESS);
+    ota_ui_schedule_restore(MIRA_OTA_UI_SUCCESS_MS);
+    esp_err_t res = send_json(req, NULL, out);
+    mira_net_schedule_reboot(MIRA_OTA_REBOOT_MS);
+    return res;
+}
+
 static esp_err_t reboot_post(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
@@ -482,20 +714,23 @@ static esp_err_t register_portal_routes(httpd_handle_t server, bool normal)
         const char *uri;
         httpd_method_t method;
         esp_err_t (*handler)(httpd_req_t *);
+        bool normal_only;
     } defs[] = {
-        {"/", HTTP_GET, asset_handler},
-        {"/index.html", HTTP_GET, asset_handler},
-        {"/portal.css", HTTP_GET, asset_handler},
-        {"/portal.js", HTTP_GET, asset_handler},
-        {"/api/status", HTTP_GET, status_get},
-        {"/api/config", HTTP_GET, config_get},
-        {"/api/config", HTTP_POST, config_post},
-        {"/api/scan", HTTP_POST, scan_post},
-        {"/api/reboot", HTTP_POST, reboot_post},
-        {"/*", HTTP_GET, catchall_handler},
+        {"/", HTTP_GET, asset_handler, false},
+        {"/index.html", HTTP_GET, asset_handler, false},
+        {"/portal.css", HTTP_GET, asset_handler, false},
+        {"/portal.js", HTTP_GET, asset_handler, false},
+        {"/api/status", HTTP_GET, status_get, false},
+        {"/api/config", HTTP_GET, config_get, false},
+        {"/api/config", HTTP_POST, config_post, false},
+        {"/api/scan", HTTP_POST, scan_post, false},
+        {"/api/reboot", HTTP_POST, reboot_post, false},
+        {"/api/ota", HTTP_POST, ota_post, true},
+        {"/*", HTTP_GET, catchall_handler, false},
     };
     void *ctx = normal ? (void *)(uintptr_t)1 : NULL;
     for (size_t i = 0; i < sizeof defs / sizeof defs[0]; i++) {
+        if (defs[i].normal_only && !normal) continue;
         httpd_uri_t route = {
             .uri = defs[i].uri,
             .method = defs[i].method,
@@ -514,7 +749,7 @@ esp_err_t mira_http_portal_start(const mira_config_t *existing)
     mira_https_portal_stop();
     if (existing) s_base = *existing;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 16;
     cfg.stack_size = 6144;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     esp_err_t err = httpd_start(&s_server, &cfg);
@@ -551,7 +786,7 @@ esp_err_t mira_https_portal_start(void)
     cfg.servercert_len = cert_len;
     cfg.prvtkey_pem = (const uint8_t *)key;
     cfg.prvtkey_len = key_len;
-    cfg.httpd.max_uri_handlers = 12;
+    cfg.httpd.max_uri_handlers = 16;
     cfg.httpd.stack_size = 10240;
     cfg.httpd.max_open_sockets = 3;
     cfg.httpd.lru_purge_enable = true;
