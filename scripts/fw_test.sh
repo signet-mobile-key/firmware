@@ -42,4 +42,14 @@ done
 python3 "$ROOT/host_tests/check_nvs_security.py"
 python3 "$ROOT/host_tests/check_ui_stack.py"
 python3 "$ROOT/host_tests/check_boot_ui_owner.py"
+
+echo "==> askpass particle metadata sync check"
+python3 "$ROOT/tools/gen_glyphs.py" --check
+
+echo "==> Rust SSH-agent bridge tests"
+if ! command -v cargo >/dev/null 2>&1; then
+  echo "ERROR: cargo is required for tools/mira_ssh_agent_bridge tests" >&2
+  exit 1
+fi
+cargo test --quiet --manifest-path "$ROOT/tools/mira_ssh_agent_bridge/Cargo.toml"
 echo "Host tests passed."
