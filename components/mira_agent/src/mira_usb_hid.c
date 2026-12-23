@@ -22,6 +22,13 @@
 #define MIRA_USB_HID_USAGE_PAGE_FIDO    0xF1D0u
 #define MIRA_USB_HID_HID_REPORT_DESC    0x22u
 #define MIRA_USB_HID_CANCEL_WAIT_MS     200
+#define MIRA_USB_HID_CANCEL_ATTEMPTS    2
+#define MIRA_USB_HID_CLEANUP_ABANDON_MS 1000
+/* ESP-IDF 5.5.7 has no public API to halt/flush a control transfer on the
+ * default EP0 pipe. A timed-out HID descriptor probe therefore quarantines
+ * only its own slot; the remaining static slots keep processing new devices
+ * while cleanup defers closing the stuck device until callback/disconnect. */
+#define MIRA_USB_HID_MAX_SLOTS          3
 #define MIRA_USB_HID_MAX_PENDING_DEVS   4
 #define MIRA_USB_HID_CLIENT_EVENTS      8
 #define MIRA_USB_HID_EVENT_WAIT_TICKS   pdMS_TO_TICKS(10)
@@ -51,28 +58,37 @@ typedef struct {
 } hid_match_t;
 
 typedef struct {
+    bool in_use;
+    bool abandoned;
+    bool present;
+    bool iface_claimed;
+    uint8_t interface_num;
+    uint8_t interface_alt;
+    uint8_t in_ep_addr;
+    uint8_t out_ep_addr;
+    usb_device_handle_t dev;
+    hid_pipe_t in;
+    hid_pipe_t out;
+    int active_ops;
+    bool cleanup_pending;
+    TickType_t cleanup_since;
+    bool gone_pending;
+} hid_slot_t;
+
+typedef struct {
     bool started;
     bool init_in_progress;
     bool startup_ok;
     SemaphoreHandle_t startup_sem;
     SemaphoreHandle_t lock;
     usb_host_client_handle_t client;
-    usb_device_handle_t dev;
-    uint8_t interface_num;
-    uint8_t interface_alt;
-    bool iface_claimed;
-    uint8_t in_ep_addr;
-    uint8_t out_ep_addr;
-    hid_pipe_t in;
-    hid_pipe_t out;
-    int active_ops;
+    hid_slot_t slots[MIRA_USB_HID_MAX_SLOTS];
+    hid_slot_t *active;
     bool present;
-    bool cleanup_pending;
-    bool gone_pending;
-    usb_device_handle_t gone_dev;
     uint8_t pending_addrs[MIRA_USB_HID_MAX_PENDING_DEVS];
     size_t pending_addr_head;
     size_t pending_addr_count;
+    bool pool_exhausted_logged;
 } hid_state_t;
 
 static hid_state_t s;
@@ -128,8 +144,16 @@ static void client_event_cb(const usb_host_client_event_msg_t *event_msg, void *
         queue_new_device(event_msg->new_dev.address);
         break;
     case USB_HOST_CLIENT_EVENT_DEV_GONE:
-        s.gone_pending = true;
-        s.gone_dev = event_msg->dev_gone.dev_hdl;
+        /* Multiple slots may exist while an abandoned probe drains. Match the
+         * event to its device handle so a stuck slot cannot hide disconnect
+         * handling for the active device (or vice versa). */
+        for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+            hid_slot_t *slot = &s.slots[i];
+            if (slot->in_use && slot->dev == event_msg->dev_gone.dev_hdl) {
+                slot->gone_pending = true;
+                break;
+            }
+        }
         break;
     default:
         break;
@@ -145,9 +169,10 @@ static void transfer_done_cb(usb_transfer_t *transfer)
     p->completed = true;
     p->status = transfer->status;
     p->actual = transfer->actual_num_bytes;
+    SemaphoreHandle_t done = p->done;
     xSemaphoreGive(s.lock);
-    if (p->done != NULL) {
-        xSemaphoreGive(p->done);
+    if (done != NULL) {
+        xSemaphoreGive(done);
     }
 }
 
@@ -184,35 +209,72 @@ static bool report_descriptor_matches_fido(const uint8_t *desc, size_t len)
     return false;
 }
 
-static bool wait_pipe_pumped(hid_pipe_t *p, uint32_t timeout_ms)
+static void slot_request_cleanup_locked(hid_slot_t *slot)
+{
+    if (!slot->cleanup_pending) {
+        slot->cleanup_pending = true;
+        slot->cleanup_since = xTaskGetTickCount();
+    }
+}
+
+static void wake_slot_waiters_locked(hid_slot_t *slot)
+{
+    if (slot->in.done != NULL) xSemaphoreGive(slot->in.done);
+    if (slot->out.done != NULL) xSemaphoreGive(slot->out.done);
+}
+
+static void abandon_active_slot_locked(hid_slot_t *slot, const char *reason)
+{
+    bool newly_abandoned = !slot->abandoned;
+
+    if (s.active == slot) {
+        s.active = NULL;
+        state_set_present(false);
+    }
+    slot->present = false;
+    slot->abandoned = true;
+    slot->in.aborted = true;
+    slot->out.aborted = true;
+    slot_request_cleanup_locked(slot);
+    wake_slot_waiters_locked(slot);
+
+    if (newly_abandoned) {
+        ESP_LOGW(TAG, "quarantining USB device slot until transfer completion/disconnect (%s); new devices may use another slot",
+                 reason);
+    }
+}
+
+static bool wait_pipe_pumped(hid_slot_t *slot, hid_pipe_t *p, uint32_t timeout_ms)
 {
     TickType_t start = xTaskGetTickCount();
     TickType_t timeout_ticks = pdMS_TO_TICKS(timeout_ms);
     if (timeout_ticks == 0) timeout_ticks = 1;
     for (;;) {
         if (xSemaphoreTake(p->done, 0) == pdTRUE) return true;
-        if (s.gone_pending) return false;
+        if (slot->gone_pending || slot->abandoned) return false;
         uint32_t flags = 0;
         (void)usb_host_lib_handle_events(0, &flags);
         if (s.client != NULL) {
             (void)usb_host_client_handle_events(s.client, 0);
         }
         if (xSemaphoreTake(p->done, 0) == pdTRUE) return true;
-        if (s.gone_pending) return false;
+        if (slot->gone_pending || slot->abandoned) return false;
         if ((TickType_t)(xTaskGetTickCount() - start) >= timeout_ticks) return false;
         vTaskDelay(1);
     }
 }
 
-static bool control_get_report_descriptor(usb_device_handle_t dev, hid_pipe_t *p,
-                                          uint8_t interface_num, uint8_t *desc_out,
-                                          size_t desc_cap, size_t *desc_len)
+static bool control_get_report_descriptor(hid_slot_t *slot, uint8_t interface_num,
+                                          uint8_t *desc_out, size_t desc_cap,
+                                          size_t *desc_len)
 {
     if (desc_out == NULL || desc_len == NULL) return false;
     *desc_len = 0;
-    if (p->done == NULL) return false;
+    hid_pipe_t *p = &slot->in;
+    if (p->done == NULL || slot->dev == NULL) return false;
 
-    xSemaphoreTake(p->done, 0);
+    while (xSemaphoreTake(p->done, 0) == pdTRUE) {
+    }
     xSemaphoreTake(s.lock, portMAX_DELAY);
     if (p->xfer == NULL || p->submitted) {
         xSemaphoreGive(s.lock);
@@ -238,7 +300,7 @@ static bool control_get_report_descriptor(usb_device_handle_t dev, hid_pipe_t *p
     memcpy(t->data_buffer, &setup, sizeof(setup));
     memset(t->data_buffer + sizeof(setup), 0, req_len);
 
-    t->device_handle = dev;
+    t->device_handle = slot->dev;
     t->bEndpointAddress = 0;
     t->num_bytes = (int)(sizeof(setup) + req_len);
     t->actual_num_bytes = 0;
@@ -263,7 +325,7 @@ static bool control_get_report_descriptor(usb_device_handle_t dev, hid_pipe_t *p
         return false;
     }
 
-    bool signaled = wait_pipe_pumped(p, default_timeout_ms());
+    bool signaled = wait_pipe_pumped(slot, p, default_timeout_ms());
     xSemaphoreTake(s.lock, portMAX_DELAY);
     usb_transfer_status_t status = p->status;
     int actual = p->actual;
@@ -281,14 +343,28 @@ static bool control_get_report_descriptor(usb_device_handle_t dev, hid_pipe_t *p
             *desc_len = data_len;
             ok = true;
         }
-    } else if (!signaled && submitted) {
-        ESP_LOGW(TAG, "HID report descriptor request timed out");
+    } else if (!signaled) {
+        if (submitted) {
+            /* ESP-IDF 5.5.7 limitation: usb_host_endpoint_halt/flush/clear()
+             * only resolve non-default EP1-16 pipes, so there is no public way
+             * to abort a control transfer on the default EP0 pipe. Closing the
+             * device is also illegal while the transfer is in flight (the USBH
+             * close path asserts zero in-flight control transfers). The caller
+             * therefore quarantines this device slot until the EP0 callback
+             * arrives (normally on unplug/disconnect), while other slots keep
+             * processing new devices and cleanup never blocks the event task. */
+            ESP_LOGW(TAG, "HID report descriptor probe timed out with EP0 transfer still in flight; quarantining device slot for disconnect-only recovery");
+        } else {
+            ESP_LOGW(TAG, "HID report descriptor probe timed out");
+        }
     }
     return ok;
 }
 
-static bool find_fido_interface(usb_device_handle_t dev, hid_match_t *match)
+static bool find_fido_interface(hid_slot_t *slot, hid_match_t *match, bool *probe_stuck)
 {
+    *probe_stuck = false;
+    usb_device_handle_t dev = slot->dev;
     const usb_config_desc_t *cfg = NULL;
     esp_err_t err = usb_host_get_active_config_descriptor(dev, &cfg);
     if (err != ESP_OK || cfg == NULL) {
@@ -299,7 +375,7 @@ static bool find_fido_interface(usb_device_handle_t dev, hid_match_t *match)
     const usb_standard_desc_t *desc = (const usb_standard_desc_t *)cfg;
     int offset = 0;
     while ((desc = usb_parse_next_descriptor(desc, cfg->wTotalLength, &offset)) != NULL) {
-        if (s.gone_pending) return false;
+        if (slot->gone_pending) return false;
         if (desc->bDescriptorType != USB_B_DESCRIPTOR_TYPE_INTERFACE) continue;
         if (desc->bLength < sizeof(usb_intf_desc_t)) continue;
         const usb_intf_desc_t *intf = (const usb_intf_desc_t *)desc;
@@ -333,14 +409,19 @@ static bool find_fido_interface(usb_device_handle_t dev, hid_match_t *match)
 
         uint8_t report_desc[MIRA_USB_HID_CTRL_DESC_MAX];
         size_t report_len = 0;
-        bool got = control_get_report_descriptor(dev, &s.in, intf->bInterfaceNumber,
+        bool got = control_get_report_descriptor(slot, intf->bInterfaceNumber,
                                                  report_desc, sizeof(report_desc),
                                                  &report_len);
         if (!got) {
             xSemaphoreTake(s.lock, portMAX_DELAY);
-            bool in_flight = s.in.submitted;
+            bool in_flight = slot->in.submitted;
+            bool gone = slot->gone_pending;
             xSemaphoreGive(s.lock);
-            if (in_flight || s.gone_pending) return false;
+            if (gone) return false;
+            if (in_flight) {
+                *probe_stuck = true;
+                return false;
+            }
             continue;
         }
         if (!report_descriptor_matches_fido(report_desc, report_len)) continue;
@@ -354,20 +435,89 @@ static bool find_fido_interface(usb_device_handle_t dev, hid_match_t *match)
     return false;
 }
 
-static void request_cleanup(void)
+static void request_cleanup(hid_slot_t *slot)
 {
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    s.cleanup_pending = true;
+    slot_request_cleanup_locked(slot);
     xSemaphoreGive(s.lock);
 }
 
-static void open_and_probe(uint8_t addr)
+static hid_slot_t *slot_acquire(void)
+{
+    hid_slot_t *slot = NULL;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+        if (!s.slots[i].in_use) {
+            slot = &s.slots[i];
+            break;
+        }
+    }
+    if (slot != NULL) {
+        slot->in_use = true;
+        slot->abandoned = false;
+        slot->present = false;
+        slot->iface_claimed = false;
+        slot->interface_num = 0;
+        slot->interface_alt = 0;
+        slot->in_ep_addr = 0;
+        slot->out_ep_addr = 0;
+        slot->dev = NULL;
+        slot->in.xfer = NULL;
+        slot->in.submitted = false;
+        slot->in.completed = false;
+        slot->in.aborted = false;
+        slot->in.status = USB_TRANSFER_STATUS_ERROR;
+        slot->in.actual = 0;
+        slot->out.xfer = NULL;
+        slot->out.submitted = false;
+        slot->out.completed = false;
+        slot->out.aborted = false;
+        slot->out.status = USB_TRANSFER_STATUS_ERROR;
+        slot->out.actual = 0;
+        slot->active_ops = 0;
+        slot->cleanup_pending = false;
+        slot->cleanup_since = 0;
+        slot->gone_pending = false;
+        s.active = slot;
+        s.pool_exhausted_logged = false;
+        while (xSemaphoreTake(slot->in.done, 0) == pdTRUE) {
+        }
+        while (xSemaphoreTake(slot->out.done, 0) == pdTRUE) {
+        }
+    }
+    xSemaphoreGive(s.lock);
+    return slot;
+}
+
+static void slot_release_unused(hid_slot_t *slot)
+{
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    if (s.active == slot) {
+        s.active = NULL;
+        state_set_present(false);
+    }
+    slot->in_use = false;
+    slot->abandoned = false;
+    slot->present = false;
+    slot->iface_claimed = false;
+    slot->dev = NULL;
+    slot->in.xfer = NULL;
+    slot->out.xfer = NULL;
+    slot->cleanup_pending = false;
+    slot->cleanup_since = 0;
+    slot->gone_pending = false;
+    slot->active_ops = 0;
+    xSemaphoreGive(s.lock);
+}
+
+static void open_and_probe(hid_slot_t *slot, uint8_t addr)
 {
     usb_device_handle_t dev = NULL;
     esp_err_t err = usb_host_device_open(s.client, addr, &dev);
     if (err != ESP_OK || dev == NULL) {
         ESP_LOGW(TAG, "failed to open USB device at address %u: %s",
                  (unsigned)addr, esp_err_to_name(err));
+        slot_release_unused(slot);
         return;
     }
 
@@ -377,6 +527,7 @@ static void open_and_probe(uint8_t addr)
     if (err != ESP_OK || in_t == NULL) {
         ESP_LOGE(TAG, "failed to allocate HID IN transfer: %s", esp_err_to_name(err));
         usb_host_device_close(s.client, dev);
+        slot_release_unused(slot);
         return;
     }
     err = usb_host_transfer_alloc(MIRA_USB_HID_REPORT_SIZE, 0, &out_t);
@@ -384,29 +535,31 @@ static void open_and_probe(uint8_t addr)
         ESP_LOGE(TAG, "failed to allocate HID OUT transfer: %s", esp_err_to_name(err));
         usb_host_transfer_free(in_t);
         usb_host_device_close(s.client, dev);
+        slot_release_unused(slot);
         return;
     }
 
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    s.dev = dev;
-    s.iface_claimed = false;
-    s.interface_num = 0;
-    s.interface_alt = 0;
-    s.in_ep_addr = 0;
-    s.out_ep_addr = 0;
-    s.in.xfer = in_t;
-    s.out.xfer = out_t;
-    s.in.submitted = false;
-    s.in.completed = false;
-    s.in.aborted = false;
-    s.in.status = USB_TRANSFER_STATUS_ERROR;
-    s.in.actual = 0;
-    s.out.submitted = false;
-    s.out.completed = false;
-    s.out.aborted = false;
-    s.out.status = USB_TRANSFER_STATUS_ERROR;
-    s.out.actual = 0;
-    s.cleanup_pending = false;
+    slot->dev = dev;
+    slot->iface_claimed = false;
+    slot->interface_num = 0;
+    slot->interface_alt = 0;
+    slot->in_ep_addr = 0;
+    slot->out_ep_addr = 0;
+    slot->in.xfer = in_t;
+    slot->in.submitted = false;
+    slot->in.completed = false;
+    slot->in.aborted = false;
+    slot->in.status = USB_TRANSFER_STATUS_ERROR;
+    slot->in.actual = 0;
+    slot->out.xfer = out_t;
+    slot->out.submitted = false;
+    slot->out.completed = false;
+    slot->out.aborted = false;
+    slot->out.status = USB_TRANSFER_STATUS_ERROR;
+    slot->out.actual = 0;
+    slot->cleanup_pending = false;
+    slot->present = false;
     state_set_present(false);
     in_t->device_handle = dev;
     in_t->bEndpointAddress = 0;
@@ -415,7 +568,7 @@ static void open_and_probe(uint8_t addr)
     in_t->flags = 0;
     in_t->timeout_ms = default_timeout_ms();
     in_t->callback = transfer_done_cb;
-    in_t->context = &s.in;
+    in_t->context = &slot->in;
     out_t->device_handle = dev;
     out_t->bEndpointAddress = 0;
     out_t->num_bytes = 0;
@@ -423,21 +576,30 @@ static void open_and_probe(uint8_t addr)
     out_t->flags = 0;
     out_t->timeout_ms = default_timeout_ms();
     out_t->callback = transfer_done_cb;
-    out_t->context = &s.out;
+    out_t->context = &slot->out;
     xSemaphoreGive(s.lock);
-    xSemaphoreTake(s.in.done, 0);
-    xSemaphoreTake(s.out.done, 0);
+    while (xSemaphoreTake(slot->in.done, 0) == pdTRUE) {
+    }
+    while (xSemaphoreTake(slot->out.done, 0) == pdTRUE) {
+    }
 
     hid_match_t match;
-    if (!find_fido_interface(dev, &match)) {
-        if (!s.gone_pending) {
+    bool probe_stuck = false;
+    if (!find_fido_interface(slot, &match, &probe_stuck)) {
+        if (probe_stuck) {
+            xSemaphoreTake(s.lock, portMAX_DELAY);
+            abandon_active_slot_locked(slot, "EP0 descriptor probe still in flight");
+            xSemaphoreGive(s.lock);
+            return;
+        }
+        if (!slot->gone_pending) {
             ESP_LOGD(TAG, "USB device %u has no FIDO2 HID interface", (unsigned)addr);
         }
-        request_cleanup();
+        request_cleanup(slot);
         return;
     }
-    if (s.gone_pending) {
-        request_cleanup();
+    if (slot->gone_pending) {
+        request_cleanup(slot);
         return;
     }
 
@@ -445,16 +607,16 @@ static void open_and_probe(uint8_t addr)
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "failed to claim FIDO HID interface %u: %s",
                  (unsigned)match.interface_num, esp_err_to_name(err));
-        request_cleanup();
+        request_cleanup(slot);
         return;
     }
 
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    s.iface_claimed = true;
-    s.interface_num = match.interface_num;
-    s.interface_alt = match.alt_setting;
-    s.in_ep_addr = match.in_ep;
-    s.out_ep_addr = match.out_ep;
+    slot->iface_claimed = true;
+    slot->interface_num = match.interface_num;
+    slot->interface_alt = match.alt_setting;
+    slot->in_ep_addr = match.in_ep;
+    slot->out_ep_addr = match.out_ep;
     in_t->device_handle = dev;
     in_t->bEndpointAddress = match.in_ep;
     in_t->num_bytes = MIRA_USB_HID_REPORT_SIZE;
@@ -462,7 +624,7 @@ static void open_and_probe(uint8_t addr)
     in_t->flags = 0;
     in_t->timeout_ms = default_timeout_ms();
     in_t->callback = transfer_done_cb;
-    in_t->context = &s.in;
+    in_t->context = &slot->in;
     out_t->device_handle = dev;
     out_t->bEndpointAddress = match.out_ep;
     out_t->num_bytes = MIRA_USB_HID_REPORT_SIZE;
@@ -470,24 +632,26 @@ static void open_and_probe(uint8_t addr)
     out_t->flags = 0;
     out_t->timeout_ms = default_timeout_ms();
     out_t->callback = transfer_done_cb;
-    out_t->context = &s.out;
-    s.in.submitted = false;
-    s.in.completed = false;
-    s.in.aborted = false;
-    s.in.status = USB_TRANSFER_STATUS_ERROR;
-    s.in.actual = 0;
-    s.out.submitted = false;
-    s.out.completed = false;
-    s.out.aborted = false;
-    s.out.status = USB_TRANSFER_STATUS_ERROR;
-    s.out.actual = 0;
-    if (s.gone_pending) {
-        s.cleanup_pending = true;
+    out_t->context = &slot->out;
+    slot->in.submitted = false;
+    slot->in.completed = false;
+    slot->in.aborted = false;
+    slot->in.status = USB_TRANSFER_STATUS_ERROR;
+    slot->in.actual = 0;
+    slot->out.submitted = false;
+    slot->out.completed = false;
+    slot->out.aborted = false;
+    slot->out.status = USB_TRANSFER_STATUS_ERROR;
+    slot->out.actual = 0;
+    if (slot->gone_pending) {
+        slot_request_cleanup_locked(slot);
         xSemaphoreGive(s.lock);
         return;
     }
-    s.cleanup_pending = false;
+    slot->cleanup_pending = false;
+    slot->cleanup_since = 0;
     clear_pending_devices();
+    slot->present = true;
     state_set_present(true);
     xSemaphoreGive(s.lock);
 
@@ -497,42 +661,72 @@ static void open_and_probe(uint8_t addr)
 
 static void process_pending_gone(void)
 {
-    if (!s.gone_pending) return;
-    usb_device_handle_t gone = s.gone_dev;
-    s.gone_pending = false;
-    xSemaphoreTake(s.lock, portMAX_DELAY);
-    if (s.dev != NULL && s.dev == gone) {
-        state_set_present(false);
-        s.in.aborted = true;
-        s.out.aborted = true;
-        s.cleanup_pending = true;
-        if (s.in.done != NULL) xSemaphoreGive(s.in.done);
-        if (s.out.done != NULL) xSemaphoreGive(s.out.done);
+    for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+        hid_slot_t *slot = &s.slots[i];
+        if (!slot->in_use || !slot->gone_pending) continue;
+        xSemaphoreTake(s.lock, portMAX_DELAY);
+        slot->gone_pending = false;
+        if (slot->dev != NULL) {
+            slot->present = false;
+            if (s.active == slot) state_set_present(false);
+            slot->in.aborted = true;
+            slot->out.aborted = true;
+            slot_request_cleanup_locked(slot);
+            wake_slot_waiters_locked(slot);
+        }
+        xSemaphoreGive(s.lock);
     }
-    xSemaphoreGive(s.lock);
 }
 
-static void process_cleanup(void)
+static void cleanup_slot(hid_slot_t *slot)
 {
-    if (!s.cleanup_pending) return;
-
-    usb_device_handle_t dev;
-    bool claimed;
-    uint8_t iface;
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    if (s.active_ops > 0 || s.in.submitted || s.out.submitted) {
+    if (!slot->in_use || !slot->cleanup_pending) {
         xSemaphoreGive(s.lock);
         return;
     }
-    dev = s.dev;
-    claimed = s.iface_claimed;
-    iface = s.interface_num;
+    if (slot->present) {
+        slot->present = false;
+        if (s.active == slot) state_set_present(false);
+    }
+    if (!slot->abandoned && s.active == slot) {
+        TickType_t elapsed = xTaskGetTickCount() - slot->cleanup_since;
+        if (elapsed >= pdMS_TO_TICKS(MIRA_USB_HID_CLEANUP_ABANDON_MS)) {
+            abandon_active_slot_locked(slot, "cleanup drain timed out");
+        }
+    }
+    bool blocked = (slot->active_ops > 0 || slot->in.submitted || slot->out.submitted);
+    usb_device_handle_t dev = slot->dev;
+    bool claimed = slot->iface_claimed;
+    uint8_t iface = slot->interface_num;
     xSemaphoreGive(s.lock);
 
+    if (blocked) {
+        /* If this slot is abandoned, the event task keeps pumping client
+         * events; cleanup retries when the callback/disconnect arrives. Other
+         * free slots remain available to new devices. */
+        return;
+    }
+
     if (dev == NULL) {
+        usb_transfer_t *in_t = NULL;
+        usb_transfer_t *out_t = NULL;
         xSemaphoreTake(s.lock, portMAX_DELAY);
-        s.cleanup_pending = false;
+        in_t = slot->in.xfer;
+        out_t = slot->out.xfer;
+        slot->in.xfer = NULL;
+        slot->out.xfer = NULL;
+        if (s.active == slot) {
+            s.active = NULL;
+            state_set_present(false);
+        }
+        slot->cleanup_pending = false;
+        slot->abandoned = false;
+        slot->in_use = false;
+        slot->cleanup_since = 0;
         xSemaphoreGive(s.lock);
+        if (in_t != NULL) usb_host_transfer_free(in_t);
+        if (out_t != NULL) usb_host_transfer_free(out_t);
         return;
     }
 
@@ -543,7 +737,7 @@ static void process_cleanup(void)
             return;
         }
         xSemaphoreTake(s.lock, portMAX_DELAY);
-        if (s.dev == dev) s.iface_claimed = false;
+        if (slot->dev == dev) slot->iface_claimed = false;
         xSemaphoreGive(s.lock);
     }
 
@@ -556,41 +750,76 @@ static void process_cleanup(void)
     usb_transfer_t *in_t = NULL;
     usb_transfer_t *out_t = NULL;
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    if (s.dev == dev) {
-        in_t = s.in.xfer;
-        out_t = s.out.xfer;
-        s.in.xfer = NULL;
-        s.out.xfer = NULL;
-        s.dev = NULL;
-        s.iface_claimed = false;
-        s.interface_num = 0;
-        s.interface_alt = 0;
-        s.in_ep_addr = 0;
-        s.out_ep_addr = 0;
-        s.in.submitted = false;
-        s.in.completed = false;
-        s.in.aborted = false;
-        s.in.status = USB_TRANSFER_STATUS_ERROR;
-        s.in.actual = 0;
-        s.out.submitted = false;
-        s.out.completed = false;
-        s.out.aborted = false;
-        s.out.status = USB_TRANSFER_STATUS_ERROR;
-        s.out.actual = 0;
-        state_set_present(false);
-        s.cleanup_pending = false;
+    if (slot->dev == dev) {
+        in_t = slot->in.xfer;
+        out_t = slot->out.xfer;
+        slot->in.xfer = NULL;
+        slot->out.xfer = NULL;
+        slot->dev = NULL;
+        slot->iface_claimed = false;
+        slot->interface_num = 0;
+        slot->interface_alt = 0;
+        slot->in_ep_addr = 0;
+        slot->out_ep_addr = 0;
+        slot->in.submitted = false;
+        slot->in.completed = false;
+        slot->in.aborted = false;
+        slot->in.status = USB_TRANSFER_STATUS_ERROR;
+        slot->in.actual = 0;
+        slot->out.submitted = false;
+        slot->out.completed = false;
+        slot->out.aborted = false;
+        slot->out.status = USB_TRANSFER_STATUS_ERROR;
+        slot->out.actual = 0;
+        slot->present = false;
+        if (s.active == slot) {
+            s.active = NULL;
+            state_set_present(false);
+        }
+        slot->cleanup_pending = false;
+        slot->abandoned = false;
+        slot->cleanup_since = 0;
     }
     xSemaphoreGive(s.lock);
-    usb_host_transfer_free(in_t);
-    usb_host_transfer_free(out_t);
+    if (in_t != NULL) usb_host_transfer_free(in_t);
+    if (out_t != NULL) usb_host_transfer_free(out_t);
+
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    if (slot->dev == NULL) {
+        slot->in_use = false;
+    }
+    xSemaphoreGive(s.lock);
+}
+
+static void process_cleanup(void)
+{
+    for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+        cleanup_slot(&s.slots[i]);
+    }
 }
 
 static void process_pending_new(void)
 {
-    if (s.dev != NULL || s.cleanup_pending || s.pending_addr_count == 0) return;
+    if (s.pending_addr_count == 0) return;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    bool active_busy = (s.active != NULL);
+    xSemaphoreGive(s.lock);
+    if (active_busy) return;
+    hid_slot_t *slot = slot_acquire();
+    if (slot == NULL) {
+        if (!s.pool_exhausted_logged) {
+            s.pool_exhausted_logged = true;
+            ESP_LOGE(TAG, "all %d USB HID slots are busy/quarantined; deferring new device until a transfer completes or disconnects",
+                     MIRA_USB_HID_MAX_SLOTS);
+        }
+        return;
+    }
     uint8_t addr = 0;
-    if (!pop_new_device(&addr)) return;
-    open_and_probe(addr);
+    if (!pop_new_device(&addr)) {
+        slot_release_unused(slot);
+        return;
+    }
+    open_and_probe(slot, addr);
 }
 
 static void usb_event_task(void *arg)
@@ -640,68 +869,203 @@ static void usb_event_task(void *arg)
         process_pending_gone();
         process_cleanup();
         process_pending_new();
-        if (s.gone_pending) {
-            process_pending_gone();
-            process_cleanup();
-        }
     }
 }
 
-static void cancel_pipe(hid_pipe_t *p, uint8_t ep_addr)
+static bool transfer_status_needs_recovery(usb_transfer_status_t status)
 {
+    return status == USB_TRANSFER_STATUS_ERROR ||
+           status == USB_TRANSFER_STATUS_TIMED_OUT ||
+           status == USB_TRANSFER_STATUS_STALL ||
+           status == USB_TRANSFER_STATUS_OVERFLOW;
+}
+
+static bool wait_for_pipe_drain(hid_slot_t *slot, hid_pipe_t *p, TickType_t timeout_ticks)
+{
+    TickType_t start = xTaskGetTickCount();
+    for (;;) {
+        bool still_submitted;
+        bool stop_waiting;
+        xSemaphoreTake(s.lock, portMAX_DELAY);
+        still_submitted = p->submitted;
+        stop_waiting = slot->abandoned || slot->gone_pending;
+        xSemaphoreGive(s.lock);
+        if (!still_submitted) return true;
+        if (stop_waiting) return false;
+
+        TickType_t elapsed = xTaskGetTickCount() - start;
+        if (elapsed >= timeout_ticks) return false;
+        TickType_t remaining = timeout_ticks - elapsed;
+        (void)xSemaphoreTake(p->done, remaining);
+    }
+}
+
+/* The USB host HCD halts and flushes an interrupt pipe when a transfer ends
+ * with STALL/ERROR/OVERFLOW, and leaves that pipe halted until it is cleared.
+ * Factor out the bounded recovery sequence so non-completed transfers and
+ * failed submits restore the endpoint before the next transfer can use it. */
+static bool recover_endpoint(hid_slot_t *slot, hid_pipe_t *p, uint8_t ep_addr)
+{
+    usb_device_handle_t dev;
+    bool can_recover;
+
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    usb_device_handle_t dev = s.dev;
-    bool submitted = p->submitted;
+    dev = slot->dev;
+    can_recover = slot->in_use && slot->present && !slot->abandoned &&
+                  !slot->gone_pending && dev != NULL && slot->iface_claimed;
     xSemaphoreGive(s.lock);
-    if (!submitted || dev == NULL) return;
+    if (!can_recover) return false;
 
     esp_err_t err = usb_host_endpoint_halt(dev, ep_addr);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "endpoint halt failed on 0x%02x: %s", ep_addr, esp_err_to_name(err));
+        return false;
     }
     err = usb_host_endpoint_flush(dev, ep_addr);
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "endpoint flush failed on 0x%02x: %s", ep_addr, esp_err_to_name(err));
+        return false;
     }
 
-    TickType_t wait = pdMS_TO_TICKS(MIRA_USB_HID_CANCEL_WAIT_MS);
-    if (wait == 0) wait = 1;
-    if (xSemaphoreTake(p->done, wait) != pdTRUE) {
-        ESP_LOGW(TAG, "timed out waiting for canceled transfer on endpoint 0x%02x", ep_addr);
+    TickType_t wait_ticks = pdMS_TO_TICKS(MIRA_USB_HID_CANCEL_WAIT_MS);
+    if (wait_ticks == 0) wait_ticks = 1;
+    if (!wait_for_pipe_drain(slot, p, wait_ticks)) {
+        ESP_LOGW(TAG, "timed out draining endpoint 0x%02x after halt/flush", ep_addr);
+        return false;
     }
 
-    bool present;
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    submitted = p->submitted;
-    present = state_present();
+    bool still_present = slot->in_use && slot->present && !slot->abandoned &&
+                         !slot->gone_pending && slot->dev == dev &&
+                         slot->iface_claimed;
     xSemaphoreGive(s.lock);
-    if (!submitted && present) {
-        err = usb_host_endpoint_clear(dev, ep_addr);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "endpoint clear failed on 0x%02x: %s", ep_addr, esp_err_to_name(err));
-        }
+    if (!still_present) return false;
+
+    err = usb_host_endpoint_clear(dev, ep_addr);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "endpoint clear failed on 0x%02x: %s", ep_addr, esp_err_to_name(err));
+        return false;
     }
+    return true;
 }
 
-static usb_transfer_t *begin_transfer(hid_pipe_t *p, bool is_out, uint32_t timeout_ms,
-                                      const uint8_t *send_report, uint8_t *ep_addr_out)
+static void invalidate_slot(hid_slot_t *slot, const char *reason)
 {
-    if (p->done == NULL || s.lock == NULL) return NULL;
-    xSemaphoreTake(p->done, 0);
     xSemaphoreTake(s.lock, portMAX_DELAY);
-    if (!state_present() || p->xfer == NULL || p->submitted || s.dev == NULL) {
+    if (slot->in_use && slot->present && !slot->abandoned && !slot->gone_pending) {
+        ESP_LOGW(TAG, "marking USB device slot unusable until cleanup (%s)", reason);
+        slot->present = false;
+        if (s.active == slot) state_set_present(false);
+        slot->in.aborted = true;
+        slot->out.aborted = true;
+        slot_request_cleanup_locked(slot);
+        wake_slot_waiters_locked(slot);
+    }
+    xSemaphoreGive(s.lock);
+}
+
+static bool cancel_pipe(hid_slot_t *slot, hid_pipe_t *p, uint8_t ep_addr)
+{
+    TickType_t wait_ticks = pdMS_TO_TICKS(MIRA_USB_HID_CANCEL_WAIT_MS);
+    if (wait_ticks == 0) wait_ticks = 1;
+
+    for (int attempt = 0; attempt < MIRA_USB_HID_CANCEL_ATTEMPTS; attempt++) {
+        usb_device_handle_t dev;
+        bool submitted;
+        bool can_cancel;
+
+        xSemaphoreTake(s.lock, portMAX_DELAY);
+        dev = slot->dev;
+        submitted = p->submitted;
+        can_cancel = slot->in_use && slot->present && !slot->abandoned &&
+                     !slot->gone_pending && dev != NULL && slot->iface_claimed;
+        xSemaphoreGive(s.lock);
+
+        if (!submitted) return true;
+        if (!can_cancel) return false;
+
+        esp_err_t err = usb_host_endpoint_halt(dev, ep_addr);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "endpoint halt failed during cancel on 0x%02x: %s",
+                     ep_addr, esp_err_to_name(err));
+        }
+        err = usb_host_endpoint_flush(dev, ep_addr);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "endpoint flush failed during cancel on 0x%02x: %s",
+                     ep_addr, esp_err_to_name(err));
+        }
+
+        if (wait_for_pipe_drain(slot, p, wait_ticks)) {
+            xSemaphoreTake(s.lock, portMAX_DELAY);
+            bool still_present = slot->in_use && slot->present && !slot->abandoned &&
+                                 !slot->gone_pending && slot->dev == dev &&
+                                 slot->iface_claimed;
+            xSemaphoreGive(s.lock);
+            if (!still_present) return true;
+
+            err = usb_host_endpoint_clear(dev, ep_addr);
+            if (err == ESP_OK) return true;
+            ESP_LOGW(TAG, "endpoint clear failed after cancel on 0x%02x: %s",
+                     ep_addr, esp_err_to_name(err));
+        } else {
+            ESP_LOGW(TAG, "cancel attempt %d timed out waiting for endpoint 0x%02x callback",
+                     attempt + 1, ep_addr);
+        }
+    }
+
+    bool still_submitted;
+    bool still_usable;
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    still_submitted = p->submitted;
+    still_usable = slot->in_use && slot->present && !slot->abandoned &&
+                   !slot->gone_pending && slot->dev != NULL && slot->iface_claimed;
+    if (still_usable) {
+        /* The bounded cancel retries could not force the pipe back to active
+         * (or confirm its completion callback). Quarantine the slot and leave
+         * final cleanup to transfer completion/disconnect; reusing the pipe
+         * without a successful CLEAR_FEATURE(ENDPOINT_HALT) handshake would
+         * only wedge it again. Other slots continue serving new devices. */
+        abandon_active_slot_locked(slot, still_submitted
+                                   ? "endpoint cancel timed out; disconnect required"
+                                   : "endpoint clear failed after cancel; disconnect required");
+    }
+    xSemaphoreGive(s.lock);
+    return !still_submitted && !still_usable;
+}
+
+static usb_transfer_t *begin_transfer(bool is_out, uint32_t timeout_ms,
+                                      const uint8_t *send_report, uint8_t *ep_addr_out,
+                                      hid_slot_t **slot_out, hid_pipe_t **pipe_out)
+{
+    if (s.lock == NULL) return NULL;
+
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    hid_slot_t *slot = s.active;
+    if (!state_present() || slot == NULL || !slot->in_use || !slot->present ||
+            slot->abandoned || slot->gone_pending || slot->dev == NULL ||
+            !slot->iface_claimed) {
         xSemaphoreGive(s.lock);
         return NULL;
     }
+
+    hid_pipe_t *p = is_out ? &slot->out : &slot->in;
     usb_transfer_t *t = p->xfer;
-    uint8_t ep = is_out ? s.out_ep_addr : s.in_ep_addr;
+    uint8_t ep = is_out ? slot->out_ep_addr : slot->in_ep_addr;
+    if (t == NULL || p->done == NULL || p->submitted || ep == 0) {
+        xSemaphoreGive(s.lock);
+        return NULL;
+    }
+
+    while (xSemaphoreTake(p->done, 0) == pdTRUE) {
+    }
     p->completed = false;
     p->aborted = false;
     p->status = USB_TRANSFER_STATUS_ERROR;
     p->actual = 0;
     p->submitted = true;
-    s.active_ops++;
-    t->device_handle = s.dev;
+    slot->active_ops++;
+
+    t->device_handle = slot->dev;
     t->bEndpointAddress = ep;
     t->num_bytes = MIRA_USB_HID_REPORT_SIZE;
     t->actual_num_bytes = 0;
@@ -715,12 +1079,21 @@ static usb_transfer_t *begin_transfer(hid_pipe_t *p, bool is_out, uint32_t timeo
         memset(t->data_buffer, 0, MIRA_USB_HID_REPORT_SIZE);
     }
     *ep_addr_out = ep;
+    *slot_out = slot;
+    *pipe_out = p;
     xSemaphoreGive(s.lock);
     return t;
 }
 
-static bool finish_transfer(hid_pipe_t *p, usb_transfer_t *t, uint8_t ep_addr,
-                            uint32_t timeout_ms, bool is_in,
+static void finish_active_op(hid_slot_t *slot)
+{
+    xSemaphoreTake(s.lock, portMAX_DELAY);
+    if (slot->active_ops > 0) slot->active_ops--;
+    xSemaphoreGive(s.lock);
+}
+
+static bool finish_transfer(hid_slot_t *slot, hid_pipe_t *p, usb_transfer_t *t,
+                            uint8_t ep_addr, uint32_t timeout_ms, bool is_in,
                             uint8_t report[MIRA_USB_HID_REPORT_SIZE])
 {
     TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
@@ -731,10 +1104,30 @@ static bool finish_transfer(hid_pipe_t *p, usb_transfer_t *t, uint8_t ep_addr,
         xSemaphoreTake(s.lock, portMAX_DELAY);
         need_cancel = p->submitted && !p->aborted && state_present();
         xSemaphoreGive(s.lock);
-        if (need_cancel) cancel_pipe(p, ep_addr);
+        if (need_cancel) {
+            (void)cancel_pipe(slot, p, ep_addr);
+        }
+
+        /* A completion callback with an error status may have raced the
+         * timeout; recover that halted pipe as well instead of only handling
+         * the non-timeout completion path. */
+        bool needs_recovery = false;
+        usb_transfer_status_t status = USB_TRANSFER_STATUS_COMPLETED;
         xSemaphoreTake(s.lock, portMAX_DELAY);
-        s.active_ops--;
+        if (!p->submitted && !p->aborted && p->completed &&
+                transfer_status_needs_recovery(p->status)) {
+            needs_recovery = true;
+            status = p->status;
+        }
         xSemaphoreGive(s.lock);
+        if (needs_recovery) {
+            ESP_LOGW(TAG, "HID transfer on endpoint 0x%02x ended with status %d during timeout; recovering endpoint",
+                     ep_addr, (int)status);
+            if (!recover_endpoint(slot, p, ep_addr)) {
+                invalidate_slot(slot, "endpoint recovery failed");
+            }
+        }
+        finish_active_op(slot);
         return false;
     }
 
@@ -746,69 +1139,103 @@ static bool finish_transfer(hid_pipe_t *p, usb_transfer_t *t, uint8_t ep_addr,
     xSemaphoreGive(s.lock);
 
     bool ok = false;
-    if (!aborted && completed && status == USB_TRANSFER_STATUS_COMPLETED) {
-        if (is_in) {
-            if (report != NULL && actual > 0 && actual <= MIRA_USB_HID_REPORT_SIZE) {
-                memcpy(report, t->data_buffer, (size_t)actual);
-                if (actual < MIRA_USB_HID_REPORT_SIZE) {
-                    memset(report + actual, 0, MIRA_USB_HID_REPORT_SIZE - (size_t)actual);
+    if (!aborted && completed) {
+        if (status == USB_TRANSFER_STATUS_COMPLETED) {
+            if (is_in) {
+                if (report != NULL && actual > 0 && actual <= MIRA_USB_HID_REPORT_SIZE) {
+                    memcpy(report, t->data_buffer, (size_t)actual);
+                    if (actual < MIRA_USB_HID_REPORT_SIZE) {
+                        memset(report + actual, 0, MIRA_USB_HID_REPORT_SIZE - (size_t)actual);
+                    }
+                    ok = true;
                 }
-                ok = true;
+            } else {
+                ok = (actual == MIRA_USB_HID_REPORT_SIZE);
             }
-        } else {
-            ok = (actual == MIRA_USB_HID_REPORT_SIZE);
+        } else if (transfer_status_needs_recovery(status)) {
+            ESP_LOGW(TAG, "HID transfer on endpoint 0x%02x ended with status %d; recovering endpoint",
+                     ep_addr, (int)status);
+            if (!recover_endpoint(slot, p, ep_addr)) {
+                invalidate_slot(slot, "endpoint recovery failed");
+            }
         }
     }
 
-    xSemaphoreTake(s.lock, portMAX_DELAY);
-    s.active_ops--;
-    xSemaphoreGive(s.lock);
+    finish_active_op(slot);
     return ok;
 }
 
-static bool submit_started_transfer(hid_pipe_t *p, usb_transfer_t *t, uint8_t ep_addr,
-                                    uint32_t timeout_ms, bool is_in,
+static bool submit_started_transfer(hid_slot_t *slot, hid_pipe_t *p, usb_transfer_t *t,
+                                    uint8_t ep_addr, uint32_t timeout_ms, bool is_in,
                                     uint8_t report[MIRA_USB_HID_REPORT_SIZE])
 {
     esp_err_t err = usb_host_transfer_submit(t);
     if (err != ESP_OK) {
         xSemaphoreTake(s.lock, portMAX_DELAY);
         p->submitted = false;
-        s.active_ops--;
         xSemaphoreGive(s.lock);
         ESP_LOGW(TAG, "HID report submit failed on endpoint 0x%02x: %s",
                  ep_addr, esp_err_to_name(err));
+
+        bool present;
+        xSemaphoreTake(s.lock, portMAX_DELAY);
+        present = slot->in_use && slot->present && !slot->abandoned &&
+                  !slot->gone_pending && slot->dev != NULL && slot->iface_claimed;
+        xSemaphoreGive(s.lock);
+        if (present && !recover_endpoint(slot, p, ep_addr)) {
+            invalidate_slot(slot, "endpoint recovery failed after submit failure");
+        }
+
+        finish_active_op(slot);
         return false;
     }
-    return finish_transfer(p, t, ep_addr, timeout_ms, is_in, report);
+    return finish_transfer(slot, p, t, ep_addr, timeout_ms, is_in, report);
 }
 
 static bool usb_hid_send(void *ctx, const uint8_t report[64], uint32_t timeout_ms)
 {
     if (ctx != &s || report == NULL) return false;
     if (timeout_ms == 0) timeout_ms = default_timeout_ms();
-    hid_pipe_t *p = &s.out;
+
+    hid_slot_t *slot = NULL;
+    hid_pipe_t *p = NULL;
     uint8_t ep_addr = 0;
-    usb_transfer_t *t = begin_transfer(p, true, timeout_ms, report, &ep_addr);
+    usb_transfer_t *t = begin_transfer(true, timeout_ms, report, &ep_addr, &slot, &p);
     if (t == NULL) return false;
-    return submit_started_transfer(p, t, ep_addr, timeout_ms, false, NULL);
+    return submit_started_transfer(slot, p, t, ep_addr, timeout_ms, false, NULL);
 }
 
 static bool usb_hid_recv(void *ctx, uint8_t report[64], uint32_t timeout_ms)
 {
     if (ctx != &s || report == NULL) return false;
     if (timeout_ms == 0) timeout_ms = default_timeout_ms();
-    hid_pipe_t *p = &s.in;
+
+    hid_slot_t *slot = NULL;
+    hid_pipe_t *p = NULL;
     uint8_t ep_addr = 0;
-    usb_transfer_t *t = begin_transfer(p, false, timeout_ms, NULL, &ep_addr);
+    usb_transfer_t *t = begin_transfer(false, timeout_ms, NULL, &ep_addr, &slot, &p);
     if (t == NULL) return false;
-    return submit_started_transfer(p, t, ep_addr, timeout_ms, true, report);
+    return submit_started_transfer(slot, p, t, ep_addr, timeout_ms, true, report);
 }
 
 static const mira_hid_transport_ops_t s_ops = {
     .send = usb_hid_send,
     .recv = usb_hid_recv,
 };
+
+static void delete_slot_semaphores(void)
+{
+    for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+        if (s.slots[i].in.done != NULL) {
+            vSemaphoreDelete(s.slots[i].in.done);
+            s.slots[i].in.done = NULL;
+        }
+        if (s.slots[i].out.done != NULL) {
+            vSemaphoreDelete(s.slots[i].out.done);
+            s.slots[i].out.done = NULL;
+        }
+    }
+}
 
 bool mira_usb_hid_init(void)
 {
@@ -829,12 +1256,18 @@ bool mira_usb_hid_init(void)
 
     bool ok = false;
     s.lock = xSemaphoreCreateMutex();
-    s.in.done = xSemaphoreCreateBinary();
-    s.out.done = xSemaphoreCreateBinary();
     s.startup_sem = xSemaphoreCreateBinary();
-    if (s.lock == NULL || s.in.done == NULL || s.out.done == NULL || s.startup_sem == NULL) {
+    if (s.lock == NULL || s.startup_sem == NULL) {
         ESP_LOGE(TAG, "failed to allocate USB HID synchronization objects");
         goto out;
+    }
+    for (int i = 0; i < MIRA_USB_HID_MAX_SLOTS; i++) {
+        s.slots[i].in.done = xSemaphoreCreateBinary();
+        s.slots[i].out.done = xSemaphoreCreateBinary();
+        if (s.slots[i].in.done == NULL || s.slots[i].out.done == NULL) {
+            ESP_LOGE(TAG, "failed to allocate USB HID slot synchronization objects");
+            goto out;
+        }
     }
 
     s.startup_ok = false;
@@ -851,17 +1284,10 @@ bool mira_usb_hid_init(void)
 
 out:
     if (!ok) {
+        delete_slot_semaphores();
         if (s.startup_sem != NULL) {
             vSemaphoreDelete(s.startup_sem);
             s.startup_sem = NULL;
-        }
-        if (s.in.done != NULL) {
-            vSemaphoreDelete(s.in.done);
-            s.in.done = NULL;
-        }
-        if (s.out.done != NULL) {
-            vSemaphoreDelete(s.out.done);
-            s.out.done = NULL;
         }
         if (s.lock != NULL) {
             vSemaphoreDelete(s.lock);
