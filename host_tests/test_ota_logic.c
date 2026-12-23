@@ -4,6 +4,7 @@
 #include "mira_ui.h"
 #include "mira_ui_owner.h"
 #include "mira_glyphs.h"
+#include <stdint.h>
 #include <string.h>
 
 static void test_octet_stream(void)

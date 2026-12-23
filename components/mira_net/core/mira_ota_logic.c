@@ -50,16 +50,8 @@ bool mira_ota_progress_desc(const mira_ui_state_desc_t *base, size_t written,
 
     *out = *base;
 
-    size_t whole = written / total;
-    size_t rem = written % total;
-    uint64_t scaled;
-    if (total <= (size_t)(SIZE_MAX / OTA_PARTICLE_SPAN)) {
-        scaled = (uint64_t)(rem * OTA_PARTICLE_SPAN / total);
-    } else {
-        scaled = (uint64_t)((double)rem * (double)OTA_PARTICLE_SPAN / (double)total);
-    }
-    uint32_t count = OTA_MIN_PARTICLES + (uint32_t)(whole * OTA_PARTICLE_SPAN) +
-                     (uint32_t)scaled;
+    uint64_t scaled = ((uint64_t)written * OTA_PARTICLE_SPAN) / (uint64_t)total;
+    uint32_t count = OTA_MIN_PARTICLES + (uint32_t)scaled;
     if (count > MIRA_UI_MAX_PARTICLES)
         count = MIRA_UI_MAX_PARTICLES;
     out->particle_count = (uint16_t)count;
