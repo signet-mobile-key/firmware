@@ -59,7 +59,7 @@ esp_err_t mira_ui_start(void)
 
 void mira_ui_set_state(mira_state_id_t id)
 {
-    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_IDLE)
+    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_LAST_BUILTIN)
         return;
     queue_request(REQ_APP_STATE, id, NULL);
 }
@@ -81,7 +81,7 @@ void mira_ui_release_to_system(void)
 
 void mira_ui_set_system_state(mira_state_id_t id)
 {
-    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_IDLE)
+    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_LAST_BUILTIN)
         return;
     queue_request(REQ_SYS_STATE, id, NULL);
 }
@@ -93,7 +93,7 @@ void mira_ui_clear_system_state(void)
 
 void mira_ui_set_demo_state(mira_state_id_t id)
 {
-    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_IDLE)
+    if (id < MIRA_STATE_BOOT || id > MIRA_STATE_LAST_BUILTIN)
         return;
     queue_request(REQ_DEMO_STATE, id, NULL);
 }

@@ -5,15 +5,48 @@
 #include "mira_glyphs.h"
 #include <string.h>
 
+static bool same_appearance(const mira_ui_state_desc_t *a,
+                            const mira_ui_state_desc_t *b)
+{
+    return a->glyph == b->glyph &&
+           a->palette[0] == b->palette[0] &&
+           a->palette[1] == b->palette[1] &&
+           a->palette[2] == b->palette[2] &&
+           a->motion == b->motion;
+}
+
 static void test_builtin_catalog(void)
 {
-    for (int id = MIRA_STATE_BOOT; id <= MIRA_STATE_IDLE; id++) {
+    for (int id = MIRA_STATE_BOOT; id <= MIRA_STATE_LAST_BUILTIN; id++) {
         const mira_ui_state_desc_t *d = mira_ui_builtin_state((mira_state_id_t)id);
         TEST_ASSERT(d != NULL);
         TEST_ASSERT(d->id == (uint32_t)id);
         TEST_ASSERT(d->name[0] != '\0');
+        /* IDLE uses the glyph-less SWARM motion by design. */
+        if (id != MIRA_STATE_IDLE)
+            TEST_ASSERT(d->glyph != NULL);
         TEST_ASSERT(d->transition_ms > 0 && d->transition_ms <= 1000);
         TEST_ASSERT(d->palette[0] != 0 || d->palette[1] != 0 || d->palette[2] != 0);
+    }
+
+    const mira_state_id_t new_ids[] = {
+        MIRA_STATE_AGENT_WAIT_KEY,
+        MIRA_STATE_AGENT_WAIT_TOUCH,
+        MIRA_STATE_AGENT_SIGNED,
+        MIRA_STATE_AGENT_ERROR,
+        MIRA_STATE_OTA_UPDATING,
+        MIRA_STATE_OTA_SUCCESS,
+        MIRA_STATE_OTA_ERROR,
+    };
+    for (size_t i = 0; i < sizeof(new_ids) / sizeof(new_ids[0]); i++) {
+        const mira_ui_state_desc_t *a = mira_ui_builtin_state(new_ids[i]);
+        TEST_ASSERT(a != NULL);
+        TEST_ASSERT(a->glyph != NULL);
+        for (size_t j = i + 1; j < sizeof(new_ids) / sizeof(new_ids[0]); j++) {
+            const mira_ui_state_desc_t *b = mira_ui_builtin_state(new_ids[j]);
+            TEST_ASSERT(b != NULL);
+            TEST_ASSERT(!same_appearance(a, b));
+        }
     }
     TEST_ASSERT(mira_ui_builtin_state(MIRA_STATE_CUSTOM) == NULL);
 }
