@@ -131,6 +131,31 @@ static void test_owner_priority_and_latest_wins(void)
     TEST_ASSERT(o.core.state_id == MIRA_STATE_IDLE);
 }
 
+static void test_system_owned_boot_does_not_mask_system_updates(void)
+{
+    mira_ui_owner_t o;
+    mira_ui_owner_init(&o, 11);
+    /* Boot starts without an app owner; network owns BOOT. */
+    TEST_ASSERT(mira_ui_owner_source(&o) == MIRA_UI_SOURCE_NONE);
+    TEST_ASSERT(mira_ui_owner_set_network(&o, mira_ui_builtin_state(MIRA_STATE_BOOT), 0));
+    TEST_ASSERT(mira_ui_owner_source(&o) == MIRA_UI_SOURCE_NETWORK);
+    TEST_ASSERT(o.core.state_id == MIRA_STATE_BOOT);
+
+    /* Demo must not mask system-owned boot/network states. */
+    TEST_ASSERT(mira_ui_owner_set_demo(&o, mira_ui_builtin_state(MIRA_STATE_IDLE), 100));
+    TEST_ASSERT(mira_ui_owner_source(&o) == MIRA_UI_SOURCE_NETWORK);
+    TEST_ASSERT(o.core.state_id == MIRA_STATE_BOOT);
+
+    /* Network and OTA states paint while no app owner is active. */
+    TEST_ASSERT(mira_ui_owner_set_network(&o, mira_ui_builtin_state(MIRA_STATE_WIFI_CONNECTING), 200));
+    TEST_ASSERT(o.core.state_id == MIRA_STATE_WIFI_CONNECTING);
+    TEST_ASSERT(mira_ui_owner_set_network(&o, mira_ui_builtin_state(MIRA_STATE_OTA_UPDATING), 300));
+    TEST_ASSERT(o.core.state_id == MIRA_STATE_OTA_UPDATING);
+    TEST_ASSERT(mira_ui_owner_set_network(&o, mira_ui_builtin_state(MIRA_STATE_OTA_ERROR), 400));
+    TEST_ASSERT(o.core.state_id == MIRA_STATE_OTA_ERROR);
+    TEST_ASSERT(o.app_active == false);
+}
+
 static void test_custom_descriptor_copy_and_fallback(void)
 {
     mira_ui_owner_t o;
@@ -177,6 +202,7 @@ int main(void)
     RUN_TEST(test_smoothstep);
     RUN_TEST(test_transition_interrupt_preserves_positions_and_colors);
     RUN_TEST(test_owner_priority_and_latest_wins);
+    RUN_TEST(test_system_owned_boot_does_not_mask_system_updates);
     RUN_TEST(test_custom_descriptor_copy_and_fallback);
     return 0;
 }

@@ -9,6 +9,7 @@
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_ui.h"
+#include "mira_ui_system.h"
 #include "mira_vpn.h"
 #include "sdkconfig.h"
 
@@ -33,7 +34,9 @@ void app_main(void)
     bool have_cfg = (mira_config_nvs_load(&cfg) == ESP_OK);
 
     if (mira_ui_init() == ESP_OK) {
-        mira_ui_set_state(MIRA_STATE_BOOT);
+        /* Boot is system-owned so network/OTA system states are not masked
+         * by a stuck app owner. */
+        mira_ui_set_system_state(MIRA_STATE_BOOT);
         if (mira_ui_start() != ESP_OK)
             ESP_LOGE(TAG, "display task failed to start");
     }
