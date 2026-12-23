@@ -93,6 +93,11 @@ void mira_ui_release_to_system(void)
     queue_request(REQ_APP_RELEASE, (mira_state_id_t)0, NULL);
 }
 
+void mira_ui_set_display_enabled(bool enabled)
+{
+    mira_ui_esp_set_display_enabled(enabled);
+}
+
 void mira_ui_set_system_state(mira_state_id_t id)
 {
     if (id < MIRA_STATE_BOOT || id > MIRA_STATE_LAST_BUILTIN)

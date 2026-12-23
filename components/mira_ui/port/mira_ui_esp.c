@@ -1,4 +1,5 @@
 #include <string.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
@@ -20,6 +21,8 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
 static SemaphoreHandle_t s_done;
 static uint16_t *s_buf[2];
+static atomic_bool s_display_enabled = true;
+static bool s_display_lit;
 
 /* The render task is the only writer to the core. Public API updates enter
  * through mira_ui_apply_requests(), which exchanges pending requests under
@@ -36,13 +39,44 @@ static void draw_strip(int strip, uint16_t *pixels)
                               y0 + MIRA_LCD_STRIP_LINES, pixels);
 }
 
+void mira_ui_esp_set_display_enabled(bool enabled)
+{
+    atomic_store_explicit(&s_display_enabled, enabled, memory_order_release);
+}
+
 static void render_task(void *arg)
 {
     (void)arg;
     const size_t bytes = (size_t)MIRA_UI_WIDTH * MIRA_LCD_STRIP_LINES * sizeof(uint16_t);
     int strips = MIRA_UI_HEIGHT / MIRA_LCD_STRIP_LINES;
     TickType_t wake = xTaskGetTickCount();
+    int queued = 0;
     for (;;) {
+        if (!atomic_load_explicit(&s_display_enabled, memory_order_acquire)) {
+            if (s_display_lit) {
+                while (queued > 0) {
+                    xSemaphoreTake(s_done, portMAX_DELAY);
+                    queued--;
+                }
+                esp_lcd_panel_disp_on_off(s_panel, false);
+                esp_err_t err = esp_lcd_panel_disp_sleep(s_panel, true);
+                if (err != ESP_OK && err != ESP_ERR_NOT_SUPPORTED)
+                    ESP_LOGW(TAG, "display sleep: %s", esp_err_to_name(err));
+                s_display_lit = false;
+            }
+            vTaskDelay(pdMS_TO_TICKS(50));
+            wake = xTaskGetTickCount();
+            continue;
+        }
+        if (!s_display_lit) {
+            esp_err_t err = esp_lcd_panel_disp_sleep(s_panel, false);
+            if (err != ESP_OK && err != ESP_ERR_NOT_SUPPORTED)
+                ESP_LOGW(TAG, "display wake: %s", esp_err_to_name(err));
+            esp_lcd_panel_disp_on_off(s_panel, true);
+            s_display_lit = true;
+            wake = xTaskGetTickCount();
+            continue;
+        }
         /* Render and queue each strip into alternating DMA buffers. At most
          * two transfers are in flight; each completion frees its buffer. */
         mira_ui_owner_t *owner = mira_ui_api_owner();
@@ -50,7 +84,6 @@ static void render_task(void *arg)
         uint32_t now = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS);
         mira_ui_apply_requests(now);
         mira_ui_owner_step(owner, now);
-        int queued = 0;
         for (int s = 0; s < strips; s++) {
             uint16_t *buf = s_buf[s & 1];
             if (queued == 2) {
@@ -119,6 +152,7 @@ esp_err_t mira_ui_esp_start_task(void)
     esp_lcd_panel_mirror(s_panel, MIRA_LCD_MIRROR_X != 0, MIRA_LCD_MIRROR_Y != 0);
     esp_lcd_panel_swap_xy(s_panel, MIRA_LCD_SWAP_XY != 0);
     esp_lcd_panel_disp_on_off(s_panel, true);
+    s_display_lit = true;
     for (int i = 0; i < 2; i++) {
         s_buf[i] = heap_caps_malloc(bytes, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
         if (s_buf[i] == NULL) return ESP_ERR_NO_MEM;
