@@ -103,25 +103,34 @@ void mira_ctaphid_rx_reset(mira_ctaphid_rx_t *rx)
     memset(rx, 0, sizeof(*rx));
 }
 
+static int ctaphid_rx_fail(mira_ctaphid_rx_t *rx)
+{
+    mira_ctaphid_rx_reset(rx);
+    return -1;
+}
+
 int mira_ctaphid_rx_feed(mira_ctaphid_rx_t *rx, const uint8_t report[64],
                          uint8_t *payload, size_t payload_cap, size_t *payload_len)
 {
-    if (!rx || !report || !payload || !payload_len)
+    if (!rx)
         return -1;
-    *payload_len = 0;
+    if (payload_len)
+        *payload_len = 0;
+    if (!report || !payload || !payload_len)
+        return ctaphid_rx_fail(rx);
 
     uint32_t cid = read_u32_be(report);
 
     if (!rx->active) {
         uint8_t cmd = report[4];
-        if ((cmd & 0x80u) == 0 || cmd != MIRA_CTAPHID_CMD_CBOR)
-            return -1;
+        if ((cmd & 0x80u) == 0)
+            return ctaphid_rx_fail(rx);
 
         size_t total = read_u16_be(report + 5);
         if (total > MIRA_CTAPHID_MAX_PAYLOAD)
-            return -1;
+            return ctaphid_rx_fail(rx);
         if (total > payload_cap)
-            return -1;
+            return ctaphid_rx_fail(rx);
 
         rx->cid = cid;
         rx->cmd = cmd;
@@ -144,13 +153,13 @@ int mira_ctaphid_rx_feed(mira_ctaphid_rx_t *rx, const uint8_t report[64],
     }
 
     if (cid != rx->cid)
-        return -1;
+        return ctaphid_rx_fail(rx);
 
     uint8_t seq = report[4];
     if (seq > 127 || seq != rx->next_seq)
-        return -1;
+        return ctaphid_rx_fail(rx);
     if (rx->got >= rx->total)
-        return -1;
+        return ctaphid_rx_fail(rx);
 
     size_t remaining = rx->total - rx->got;
     size_t copy = remaining < CTAPHID_CONT_DATA ? remaining : CTAPHID_CONT_DATA;

@@ -36,6 +36,11 @@ size_t mira_ctaphid_build_reports(mira_ctaphid_report_t *out, size_t max_reports
 bool mira_ctaphid_parse_init_response(const uint8_t *payload, size_t payload_len,
                                       const uint8_t nonce[8], uint32_t *assigned_cid);
 void mira_ctaphid_rx_reset(mira_ctaphid_rx_t *rx);
+/* Feeds one 64-byte report. Accepts init reports for any command with bit 7
+ * set (INIT/CBOR/KEEPALIVE/ERROR) and stores it in rx->cmd. Returns 0 when
+ * more reports are needed, 1 when a complete message is in payload, and -1 on
+ * CID/sequence/command/BCNT/capacity error. Errors automatically reset RX
+ * state so a subsequent valid init report starts a new message. */
 int mira_ctaphid_rx_feed(mira_ctaphid_rx_t *rx, const uint8_t report[64],
                          uint8_t *payload, size_t payload_cap, size_t *payload_len);
 

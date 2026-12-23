@@ -212,6 +212,106 @@ static void test_reassemble(void)
                                      NULL) == -1);
 }
 
+static void test_other_commands(void)
+{
+    mira_ctaphid_rx_t rx;
+    uint8_t got[64];
+    size_t got_len = 0;
+
+    /* Single-report KEEPALIVE completes and exposes cmd 0xBB + status byte. */
+    mira_ctaphid_rx_reset(&rx);
+    const uint8_t status = 0x01;
+    mira_ctaphid_report_t keepalive[1];
+    TEST_ASSERT(mira_ctaphid_build_reports(keepalive, 1, 0x11223344u,
+                                           MIRA_CTAPHID_CMD_KEEPALIVE,
+                                           &status, 1) == 1);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, keepalive[0].report, got, sizeof(got),
+                                     &got_len) == 1);
+    TEST_ASSERT(rx.cmd == MIRA_CTAPHID_CMD_KEEPALIVE);
+    TEST_ASSERT(got_len == 1 && got[0] == status);
+    TEST_ASSERT(!rx.active);
+
+    /* Single-report ERROR completes and exposes cmd 0xBF + error code. */
+    mira_ctaphid_rx_reset(&rx);
+    const uint8_t err = 0x01;
+    mira_ctaphid_report_t error[1];
+    TEST_ASSERT(mira_ctaphid_build_reports(error, 1, 0x11223344u,
+                                           MIRA_CTAPHID_CMD_ERROR,
+                                           &err, 1) == 1);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, error[0].report, got, sizeof(got),
+                                     &got_len) == 1);
+    TEST_ASSERT(rx.cmd == MIRA_CTAPHID_CMD_ERROR);
+    TEST_ASSERT(got_len == 1 && got[0] == err);
+    TEST_ASSERT(!rx.active);
+
+    /* INIT response completes and exposes cmd 0x86 + payload. */
+    mira_ctaphid_rx_reset(&rx);
+    uint8_t init_payload[13];
+    for (size_t i = 0; i < 8; i++)
+        init_payload[i] = (uint8_t)(i + 1);
+    put_u32(init_payload + 8, 0x11223344u);
+    init_payload[12] = 2;
+    mira_ctaphid_report_t init[1];
+    TEST_ASSERT(mira_ctaphid_build_reports(init, 1, MIRA_CTAPHID_BROADCAST_CID,
+                                           MIRA_CTAPHID_CMD_INIT,
+                                           init_payload, sizeof(init_payload)) == 1);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, init[0].report, got, sizeof(got),
+                                     &got_len) == 1);
+    TEST_ASSERT(rx.cmd == MIRA_CTAPHID_CMD_INIT);
+    TEST_ASSERT(got_len == sizeof(init_payload));
+    TEST_ASSERT(memcmp(got, init_payload, sizeof(init_payload)) == 0);
+    TEST_ASSERT(!rx.active);
+}
+
+static void test_error_auto_reset(void)
+{
+    uint8_t payload[120];
+    for (size_t i = 0; i < sizeof(payload); i++)
+        payload[i] = (uint8_t)(0x80 + i);
+    mira_ctaphid_report_t reports[3];
+    TEST_ASSERT(mira_ctaphid_build_reports(reports, 3, 0x11223344u,
+                                           MIRA_CTAPHID_CMD_CBOR,
+                                           payload, sizeof(payload)) == 3);
+
+    mira_ctaphid_rx_t rx;
+    mira_ctaphid_rx_reset(&rx);
+    uint8_t got[120];
+    size_t got_len = 0;
+
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[0].report, got, sizeof(got),
+                                     &got_len) == 0);
+    uint8_t bad_seq[64];
+    memcpy(bad_seq, reports[1].report, sizeof(bad_seq));
+    bad_seq[4] = 0x05;
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, bad_seq, got, sizeof(got), &got_len) == -1);
+    TEST_ASSERT(!rx.active);
+
+    /* A fresh valid init/message works immediately without an explicit reset. */
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[0].report, got, sizeof(got),
+                                     &got_len) == 0);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[1].report, got, sizeof(got),
+                                     &got_len) == 0);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[2].report, got, sizeof(got),
+                                     &got_len) == 1);
+    TEST_ASSERT(got_len == sizeof(payload));
+    TEST_ASSERT(memcmp(got, payload, sizeof(payload)) == 0);
+
+    /* A command byte without bit 7 set is rejected and leaves state clean. */
+    uint8_t bad_cmd[64];
+    memcpy(bad_cmd, reports[0].report, sizeof(bad_cmd));
+    bad_cmd[4] = 0x00;
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, bad_cmd, got, sizeof(got), &got_len) == -1);
+    TEST_ASSERT(!rx.active);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[0].report, got, sizeof(got),
+                                     &got_len) == 0);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[1].report, got, sizeof(got),
+                                     &got_len) == 0);
+    TEST_ASSERT(mira_ctaphid_rx_feed(&rx, reports[2].report, got, sizeof(got),
+                                     &got_len) == 1);
+    TEST_ASSERT(got_len == sizeof(payload));
+    TEST_ASSERT(memcmp(got, payload, sizeof(payload)) == 0);
+}
+
 static void test_parse_init_response(void)
 {
     const uint8_t nonce[8] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08};
@@ -276,6 +376,8 @@ int main(void)
     RUN_TEST(test_build_cbor_fragments);
     RUN_TEST(test_build_rejects);
     RUN_TEST(test_reassemble);
+    RUN_TEST(test_other_commands);
+    RUN_TEST(test_error_auto_reset);
     RUN_TEST(test_parse_init_response);
     return 0;
 }
