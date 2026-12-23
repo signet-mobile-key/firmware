@@ -1896,16 +1896,30 @@ static esp_err_t do_set_dns(microlink_t *ml, ml_noise_state_t *noise) {
     free(json);
     if (dl < 0) { free(buf); return ESP_FAIL; }
     pos += dl;
+    uint64_t t_send = ml_get_time_ms();
     if (noise_send(ml, noise, buf, pos) < 0) { free(buf); return ESP_FAIL; }
     free(buf);
     uint8_t *resp = ml_psram_malloc(8192);
     if (!resp) return ESP_ERR_NO_MEM;
     size_t rlen = 0;
     bool end = false;
-    for (int i = 0; i < 8 && !end; i++) {
+    coord_set_rcv_timeout(ml, 5000);
+    while (!end) {
+        uint64_t now = ml_get_time_ms();
+        if (now - t_send > 150000) {
+            ESP_LOGE(TAG, "set-dns timed out after %lu ms", (unsigned long)(now - t_send));
+            errno = ETIMEDOUT;
+            break;
+        }
         uint8_t frame[4096];
         int n = noise_recv(ml, noise, frame, sizeof frame);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            ESP_LOGE(TAG, "set-dns recv failed errno=%d after %lu ms", errno,
+                     (unsigned long)(ml_get_time_ms() - t_send));
+            break;
+        }
+        if (n == 0) break;
         if (rlen + (size_t)n <= 8192) { memcpy(resp + rlen, frame, (size_t)n); rlen += (size_t)n; }
         size_t sc = 0;
         while (sc + 9 <= rlen) {

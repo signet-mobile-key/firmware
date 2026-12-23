@@ -46,7 +46,7 @@ static long civil_to_epoch(int year, int mon, int day, int hour, int min, int se
 
 #define CERT_NVS_NS "mira_cert"
 #define CERT_MAX 8192
-#define KEY_MAX 2048
+#define KEY_MAX 1024
 #define DOMAIN_MAX 128
 #define URL_MAX 512
 #define NONCE_MAX 256
@@ -95,6 +95,7 @@ typedef struct {
 } acme_ctx_t;
 
 static SemaphoreHandle_t s_mutex;
+static SemaphoreHandle_t s_worker_done;
 static TaskHandle_t s_task;
 static bool s_task_started;
 static volatile bool s_enabled;
@@ -111,6 +112,7 @@ static uint32_t s_generation;
 static void lock_init(void)
 {
     if (!s_mutex) s_mutex = xSemaphoreCreateMutex();
+    if (!s_worker_done) s_worker_done = xSemaphoreCreateBinary();
 }
 
 static void cert_set_phase(mira_cert_phase_t phase, const char *err)
@@ -186,8 +188,8 @@ static int http_do(const char *method, const char *url, const char *body,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .event_handler = http_event_handler,
         .user_data = &hc,
-        .buffer_size = 2048,
-        .buffer_size_tx = 3072,
+        .buffer_size = 1024,
+        .buffer_size_tx = 1024,
         .disable_auto_redirect = true,
         .user_agent = "MIRA-ONE/0.1.0",
     };
@@ -669,20 +671,22 @@ static int acme_jws_post(acme_ctx_t *a, const char *url, const char *payload,
 {
     /* Keep the multi-kilobyte signing buffers off the certificate task's
      * limited stack. They are not needed concurrently. */
-    char *prot_b64 = malloc(JWS_PROT_MAX);
-    char *payload_b64 = malloc(JWS_PAYLOAD_MAX);
-    char *msg = malloc(JWS_MSG_MAX);
-    if (!prot_b64 || !payload_b64 || !msg) {
-        free(prot_b64);
-        free(payload_b64);
-        free(msg);
-        set_err(err, errcap, "ACME signing out of memory");
-        return -1;
-    }
+    char *prot_b64 = NULL;
+    char *payload_b64 = NULL;
+    char *msg = NULL;
     int result = -1;
 
     for (int attempt = 0; attempt < 2; attempt++) {
         if (acme_ensure_nonce(a, err, errcap) != 0) break;
+        if (!prot_b64) {
+            prot_b64 = malloc(JWS_PROT_MAX);
+            payload_b64 = malloc(JWS_PAYLOAD_MAX);
+            msg = malloc(JWS_MSG_MAX);
+            if (!prot_b64 || !payload_b64 || !msg) {
+                set_err(err, errcap, "ACME signing out of memory");
+                break;
+            }
+        }
 
         cJSON *hdr = cJSON_CreateObject();
         if (!hdr) {
@@ -773,6 +777,12 @@ static int acme_jws_post(acme_ctx_t *a, const char *url, const char *payload,
             set_err(err, errcap, "ACME JWS encoding failed");
             break;
         }
+        free(prot_b64);
+        prot_b64 = NULL;
+        free(payload_b64);
+        payload_b64 = NULL;
+        free(msg);
+        msg = NULL;
 
         int rc = http_do("POST", url, body, "application/jose+json",
                          accept_pem ? "application/pem-certificate-chain" : "application/json",
@@ -1057,7 +1067,7 @@ static int acme_authorize(acme_ctx_t *a, const char *domain, const char *authz_u
         return -1;
     }
     ESP_LOGI(TAG, "publishing ACME DNS-01 record via control plane");
-    esp_err_t derr = mira_vpn_set_dns(dns_name, "TXT", dns_value, 30000);
+    esp_err_t derr = mira_vpn_set_dns(dns_name, "TXT", dns_value, 150000);
     if (derr != ESP_OK) {
         set_err(err, errcap, "set-dns failed: %s", esp_err_to_name(derr));
         return -1;
@@ -1131,7 +1141,7 @@ static int build_csr_b64(acme_ctx_t *a, const char *domain, char *out, size_t ou
 
 static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
                                       const char *order_url, const char *finalize_url,
-                                      char *cert_pem, size_t cert_cap, size_t *cert_len,
+                                      char **cert_pem_out, size_t *cert_len,
                                       char *err, size_t errcap)
 {
     char csr_b64[1024];
@@ -1191,14 +1201,16 @@ static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
         return -1;
     }
     size_t n = strlen(r.body) + 1;
-    if (n > cert_cap) {
+    if (n > CERT_MAX) {
         set_err(err, errcap, "certificate chain too large");
         http_res_free(&r);
         return -1;
     }
-    memcpy(cert_pem, r.body, n);
-    *cert_len = n;
+    char *cert_pem = r.body;
+    r.body = NULL;
     http_res_free(&r);
+    *cert_pem_out = cert_pem;
+    *cert_len = n;
 
     mbedtls_x509_crt crt;
     mbedtls_x509_crt_init(&crt);
@@ -1216,6 +1228,9 @@ static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
     }
     mbedtls_x509_crt_free(&crt);
     if (!accepted) {
+        free(cert_pem);
+        *cert_pem_out = NULL;
+        *cert_len = 0;
         set_err(err, errcap, "downloaded certificate rejected (%s)",
                 why ? why : "invalid");
         return -1;
@@ -1248,9 +1263,11 @@ static long cert_not_after(const char *pem, size_t len)
     return result;
 }
 
-static int acme_obtain(const char *domain, char *cert_pem, size_t cert_cap, size_t *cert_len,
+static int acme_obtain(const char *domain, char **cert_pem_out, size_t *cert_len,
                        char *key_pem, size_t key_cap, char *err, size_t errcap)
 {
+    if (cert_pem_out) *cert_pem_out = NULL;
+    if (cert_len) *cert_len = 0;
     acme_ctx_t a;
     acme_ctx_init(&a);
     int rc = -1;
@@ -1268,7 +1285,7 @@ static int acme_obtain(const char *domain, char *cert_pem, size_t cert_cap, size
                        err, errcap) != 0) goto out;
     if (acme_authorize(&a, domain, authz_url, err, errcap) != 0) goto out;
     if (acme_finalize_and_download(&a, domain, order_url, finalize_url,
-                                   cert_pem, cert_cap, cert_len, err, errcap) != 0) goto out;
+                                   cert_pem_out, cert_len, err, errcap) != 0) goto out;
     rc = 0;
 
 out:
@@ -1367,6 +1384,57 @@ static void cert_wait(TickType_t ticks)
     }
 }
 
+typedef struct {
+    const char *domain;
+    char **cert_pem_out;
+    size_t *cert_len;
+    char *key_pem;
+    size_t key_cap;
+    char *err;
+    size_t errcap;
+    int rc;
+} cert_worker_job_t;
+
+static void cert_worker_task(void *arg)
+{
+    cert_worker_job_t *job = arg;
+    job->rc = acme_obtain(job->domain, job->cert_pem_out, job->cert_len,
+                          job->key_pem, job->key_cap, job->err, job->errcap);
+    xSemaphoreGive(s_worker_done);
+    vTaskDelete(NULL);
+}
+
+static int cert_run_acme(const char *domain, char **cert_pem_out,
+                         size_t *cert_len, char *key_pem, size_t key_cap,
+                         char *err, size_t errcap)
+{
+    lock_init();
+    if (!s_worker_done) {
+        set_err(err, errcap, "ACME worker sync init failed");
+        return -1;
+    }
+    (void)xSemaphoreTake(s_worker_done, 0);
+    cert_worker_job_t job = {
+        .domain = domain,
+        .cert_pem_out = cert_pem_out,
+        .cert_len = cert_len,
+        .key_pem = key_pem,
+        .key_cap = key_cap,
+        .err = err,
+        .errcap = errcap,
+        .rc = -1,
+    };
+    if (xTaskCreate(cert_worker_task, "mira_acme", 14336, &job, 4, NULL) != pdPASS) {
+        set_err(err, errcap, "ACME worker task creation failed");
+        return -1;
+    }
+    (void)xSemaphoreTake(s_worker_done, portMAX_DELAY);
+    /* Allow the worker's self-deletion to release its large stack before the
+     * caller publishes the new certificate for HTTPS startup. */
+    vTaskDelay(pdMS_TO_TICKS(50));
+    return job.rc;
+}
+
 static void cert_task(void *arg)
 {
     (void)arg;
@@ -1447,20 +1515,17 @@ static void cert_task(void *arg)
             cert_set_phase(MIRA_CERT_REQUESTING, NULL);
         }
         ESP_LOGI(TAG, "requesting ACME certificate for %s", domain);
-        char *new_cert = malloc(CERT_MAX);
+        char *new_cert = NULL;
         char *new_key = malloc(KEY_MAX);
-        if (!new_cert || !new_key) {
-            if (new_key) mira_cert_secure_zero(new_key, KEY_MAX);
-            free(new_cert);
-            free(new_key);
+        if (!new_key) {
             cert_set_phase(MIRA_CERT_ERROR, "out of memory");
             cert_wait(pdMS_TO_TICKS(backoff_ms));
             continue;
         }
         char err[160] = "";
         size_t new_cert_len = 0;
-        if (acme_obtain(domain, new_cert, CERT_MAX, &new_cert_len,
-                        new_key, KEY_MAX, err, sizeof err) == 0) {
+        if (cert_run_acme(domain, &new_cert, &new_cert_len,
+                          new_key, KEY_MAX, err, sizeof err) == 0) {
             long na = cert_not_after(new_cert, new_cert_len);
             if (!save_certificate(domain, new_cert, new_cert_len, new_key)) {
                 ESP_LOGW(TAG, "certificate obtained but NVS save failed");
@@ -1483,6 +1548,7 @@ static void cert_task(void *arg)
             }
             ESP_LOGW(TAG, "certificate request failed: %s", err[0] ? err : "unknown");
             free(new_cert);
+            new_cert = NULL;
             mira_cert_secure_zero(new_key, KEY_MAX);
             free(new_key);
             cert_wait(pdMS_TO_TICKS(backoff_ms));
@@ -1504,7 +1570,7 @@ void mira_cert_start(bool enabled)
     if (mira_cert_get_phase() == MIRA_CERT_DISABLED)
         cert_set_phase(MIRA_CERT_WAITING_VPN, NULL);
     if (!s_task_started) {
-        if (xTaskCreate(cert_task, "mira_cert", 10240, NULL, 4, &s_task) == pdPASS) {
+        if (xTaskCreate(cert_task, "mira_cert", 6144, NULL, 4, &s_task) == pdPASS) {
             s_task_started = true;
         } else {
             cert_set_phase(MIRA_CERT_ERROR, "certificate task creation failed");
@@ -1606,6 +1672,38 @@ bool mira_cert_copy_pem(char *cert, size_t cert_cap, size_t *cert_len,
     } else {
         *cert_len = 0;
         *key_len = 0;
+    }
+    if (s_mutex) xSemaphoreGive(s_mutex);
+    return ok;
+}
+
+bool mira_cert_copy_pem_alloc(char **cert, size_t *cert_len,
+                              char **key, size_t *key_len)
+{
+    if (!cert || !cert_len || !key || !key_len) return false;
+    *cert = NULL;
+    *key = NULL;
+    *cert_len = 0;
+    *key_len = 0;
+    lock_init();
+    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
+    bool ok = s_cert_len > 0 && s_key_len > 0;
+    if (ok) {
+        char *c = malloc(s_cert_len);
+        char *k = malloc(s_key_len);
+        if (c && k) {
+            memcpy(c, s_cert, s_cert_len);
+            memcpy(k, s_key, s_key_len);
+            *cert = c;
+            *key = k;
+            *cert_len = s_cert_len;
+            *key_len = s_key_len;
+        } else {
+            if (k) mira_cert_secure_zero(k, s_key_len);
+            free(c);
+            free(k);
+            ok = false;
+        }
     }
     if (s_mutex) xSemaphoreGive(s_mutex);
     return ok;

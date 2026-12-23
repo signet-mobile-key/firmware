@@ -39,10 +39,11 @@
 
 // Peers are allocated statically inside the device structure to avoid malloc
 // Increased from 1 to support multiple Tailscale peers (10 peers for larger networks)
-/* Follow MicroLink's peer-table size so every tracked peer can get a tunnel
- * (it used to be fixed at 16 while CONFIG_ML_MAX_PEERS allowed up to 64). */
+/* Follow MicroLink's peer-table size so every tracked peer can get a tunnel.
+ * This applies to smaller configurations too: each peer costs ~928 bytes in
+ * wireguard_device, which matters on boards without PSRAM. */
 #include "sdkconfig.h"
-#if defined(CONFIG_ML_MAX_PEERS) && CONFIG_ML_MAX_PEERS > 16
+#if defined(CONFIG_ML_MAX_PEERS) && CONFIG_ML_MAX_PEERS > 0
 #define WIREGUARD_MAX_PEERS CONFIG_ML_MAX_PEERS
 #else
 #define WIREGUARD_MAX_PEERS 16

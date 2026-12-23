@@ -49,37 +49,74 @@ typedef struct __attribute__((packed)) {
     uint16_t lru_counter;           /* 2 bytes — higher = more recently used */
 } peer_nvs_entry_t;                 /* Total: 92 bytes */
 
-/* In-memory table (loaded from NVS blob) */
+/* In-memory table (loaded from NVS blob). Flexible entries array keeps the
+ * heap footprint proportional to the cached peer count instead of reserving
+ * ML_NVS_MAX_PEERS entries (~5.9KB at 64) even when only a few peers exist. */
+#define PEER_NVS_INITIAL_CAPACITY 4
 typedef struct __attribute__((packed)) {
     uint16_t count;                 /* Number of valid entries */
     uint16_t lru_clock;             /* Monotonic LRU counter */
-    peer_nvs_entry_t entries[ML_NVS_MAX_PEERS];
+    peer_nvs_entry_t entries[];     /* capacity tracked in s_capacity */
 } peer_nvs_table_t;
 
 static nvs_handle_t s_nvs = 0;
 static bool s_initialized = false;
 static peer_nvs_table_t *s_table = NULL;  /* PSRAM-allocated working copy */
+static size_t s_capacity = 0;             /* Number of entries in s_table */
 static int s_batch_depth = 0;             /* >0: flushes are deferred */
 static bool s_dirty = false;              /* stored fields changed since the last flush */
 
+static size_t table_alloc_size(size_t capacity) {
+    return sizeof(peer_nvs_table_t) + capacity * sizeof(peer_nvs_entry_t);
+}
+
+static bool grow_table(size_t new_capacity) {
+    if (new_capacity < s_capacity) return true;
+    if (new_capacity > ML_NVS_MAX_PEERS) new_capacity = ML_NVS_MAX_PEERS;
+    if (new_capacity <= s_capacity) return false;
+    peer_nvs_table_t *grown = realloc(s_table, table_alloc_size(new_capacity));
+    if (!grown) return false;
+    s_table = grown;
+    memset(s_table->entries + s_capacity, 0,
+           (new_capacity - s_capacity) * sizeof(peer_nvs_entry_t));
+    s_capacity = new_capacity;
+    return true;
+}
+
 static void load_table(void) {
+    size_t blob_len = 0;
+    esp_err_t blob_err = nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, NULL, &blob_len);
+    size_t blob_entries = 0;
+    if (blob_err == ESP_OK && blob_len >= sizeof(peer_nvs_table_t)) {
+        blob_entries = (blob_len - sizeof(peer_nvs_table_t)) / sizeof(peer_nvs_entry_t);
+        if (blob_entries > ML_NVS_MAX_PEERS) blob_entries = ML_NVS_MAX_PEERS;
+    }
+    size_t capacity = blob_entries > PEER_NVS_INITIAL_CAPACITY
+                      ? blob_entries : PEER_NVS_INITIAL_CAPACITY;
+    if (capacity > ML_NVS_MAX_PEERS) capacity = ML_NVS_MAX_PEERS;
     if (!s_table) {
-        s_table = ml_psram_calloc(1, sizeof(peer_nvs_table_t));
-        if (!s_table) return;
+        s_table = ml_psram_calloc(1, table_alloc_size(capacity));
+        if (!s_table) {
+            s_capacity = 0;
+            return;
+        }
+        s_capacity = capacity;
     }
 
-    size_t len = sizeof(peer_nvs_table_t);
-    if (nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, s_table, &len) != ESP_OK) {
-        memset(s_table, 0, sizeof(peer_nvs_table_t));
+    size_t len = table_alloc_size(s_capacity);
+    if (blob_err != ESP_OK ||
+        nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, s_table, &len) != ESP_OK) {
+        memset(s_table, 0, table_alloc_size(s_capacity));
         return;
     }
     /* Never trust stored lengths: clamp to what was actually read. */
-    size_t max_entries = (len >= sizeof(uint16_t) * 2)
-                         ? (len - sizeof(uint16_t) * 2) / sizeof(peer_nvs_entry_t) : 0;
+    size_t max_entries = (len >= sizeof(peer_nvs_table_t))
+                         ? (len - sizeof(peer_nvs_table_t)) / sizeof(peer_nvs_entry_t) : 0;
+    if (max_entries > s_capacity) max_entries = s_capacity;
     if (s_table->count > max_entries || s_table->count > ML_NVS_MAX_PEERS) {
         ESP_LOGW(TAG, "Peer cache count %u invalid (blob holds %u), resetting",
                  (unsigned)s_table->count, (unsigned)max_entries);
-        memset(s_table, 0, sizeof(peer_nvs_table_t));
+        memset(s_table, 0, table_alloc_size(s_capacity));
         return;
     }
     for (int i = 0; i < s_table->count; i++) {
@@ -175,6 +212,7 @@ void ml_peer_nvs_deinit(void) {
     if (s_table) {
         free(s_table);
         s_table = NULL;
+        s_capacity = 0;
     }
 }
 
@@ -233,7 +271,10 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
         }
         /* Update existing entry */
         s_table->entries[slot] = entry;
-    } else if (s_table->count < ML_NVS_MAX_PEERS) {
+    } else if (s_table->count < ML_NVS_MAX_PEERS &&
+               (s_table->count < s_capacity ||
+                grow_table(s_capacity < PEER_NVS_INITIAL_CAPACITY
+                           ? PEER_NVS_INITIAL_CAPACITY : s_capacity * 2))) {
         /* Append new entry */
         slot = s_table->count;
         s_table->entries[slot] = entry;
@@ -332,7 +373,7 @@ esp_err_t ml_peer_nvs_clear(void) {
     esp_err_t err = nvs_erase_all(s_nvs);
     if (err == ESP_OK) {
         nvs_commit(s_nvs);
-        if (s_table) memset(s_table, 0, sizeof(peer_nvs_table_t));
+        if (s_table) memset(s_table, 0, table_alloc_size(s_capacity));
         ESP_LOGI(TAG, "Peer NVS cleared");
     }
     return err;

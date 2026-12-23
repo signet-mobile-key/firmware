@@ -45,6 +45,13 @@ uint32_t mira_cert_generation(void);
 bool mira_cert_copy_pem(char *cert, size_t cert_cap, size_t *cert_len,
                         char *key, size_t key_cap, size_t *key_len);
 
+/* Allocate exact-sized copies of the current certificate chain and private
+ * key under the certificate mutex. The caller owns both buffers (and must
+ * wipe/free the key). Returns false when no certificate is available or
+ * memory allocation failed. */
+bool mira_cert_copy_pem_alloc(char **cert, size_t *cert_len,
+                              char **key, size_t *key_len);
+
 #ifdef __cplusplus
 }
 #endif

@@ -79,6 +79,15 @@ static void wifi_event_handler(void *arg, esp_event_base_t base,
         xEventGroupSetBits(s_events, WIFI_BIT_START);
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupSetBits(s_events, WIFI_BIT_DISCONNECTED);
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED) {
+        /* ESP-IDF does not create the IPv6 link-local address itself. Without
+         * it lwIP never runs ND6/SLAAC, even with IPv6 autoconfig enabled. */
+        if (s_sta_netif) {
+            esp_err_t err = esp_netif_create_ip6_linklocal(s_sta_netif);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "IPv6 link-local creation: %s", esp_err_to_name(err));
+            }
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         xEventGroupSetBits(s_events, WIFI_BIT_GOT_IP);
     }

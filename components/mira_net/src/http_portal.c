@@ -538,17 +538,10 @@ void mira_http_portal_stop(void)
 esp_err_t mira_https_portal_start(void)
 {
     if (s_https_server) return ESP_OK;
-    char *cert = malloc(MIRA_CERT_PEM_MAX);
-    char *key = malloc(MIRA_CERT_KEY_MAX);
-    if (!cert || !key) {
-        free(cert);
-        free(key);
-        return ESP_ERR_NO_MEM;
-    }
+    char *cert = NULL;
+    char *key = NULL;
     size_t cert_len = 0, key_len = 0;
-    if (!mira_cert_copy_pem(cert, MIRA_CERT_PEM_MAX, &cert_len,
-                            key, MIRA_CERT_KEY_MAX, &key_len)) {
-        mira_portal_secure_zero(key, MIRA_CERT_KEY_MAX);
+    if (!mira_cert_copy_pem_alloc(&cert, &cert_len, &key, &key_len)) {
         free(cert);
         free(key);
         return ESP_ERR_NOT_FOUND;
@@ -566,7 +559,7 @@ esp_err_t mira_https_portal_start(void)
     esp_err_t err = httpd_ssl_start(&s_https_server, &cfg);
     /* httpd_ssl_start() copies both PEM buffers internally. Wipe our private
      * key copy before returning it to the heap. */
-    mira_portal_secure_zero(key, MIRA_CERT_KEY_MAX);
+    mira_portal_secure_zero(key, key_len);
     free(cert);
     free(key);
     if (err != ESP_OK) {
