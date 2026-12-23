@@ -24,6 +24,12 @@ bool mira_net_wifi_connected(void);
 /* OTA health confirmation predicate: Wi-Fi has an IP and the boot is old enough. */
 bool mira_net_ota_health_confirmed(uint32_t elapsed_ms);
 
+/* Portal activity and busy state for quiet-mode tracking. The timestamp is
+ * monotonic milliseconds at the last accepted portal request (0 before any),
+ * and busy is true while an OTA or agent operation is in flight. */
+uint32_t mira_net_portal_last_activity_ms(void);
+bool mira_net_portal_busy(void);
+
 /* BOOT-button / recovery setup entry. The volatile request is consumed by the
  * main loop; the persistent flag makes the next boot open setup mode. */
 void mira_boot_request_setup(void);

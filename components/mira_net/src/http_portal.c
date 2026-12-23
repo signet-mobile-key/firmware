@@ -36,6 +36,7 @@ static mira_config_t s_base;
 static const char *TAG = "mira_portal";
 static esp_timer_handle_t s_ota_ui_timer;
 static volatile mira_state_id_t s_ota_prior_state = MIRA_STATE_ONLINE;
+static uint32_t s_last_activity_ms;
 
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body);
 static bool load_cfg(mira_config_t *cfg);
@@ -181,6 +182,23 @@ static bool setup_ap_local(int fd)
     return p && p[0] == 192 && p[1] == 168 && p[2] == 4;
 }
 
+static void portal_record_activity(void)
+{
+    __atomic_store_n(&s_last_activity_ms,
+                     (uint32_t)(esp_timer_get_time() / 1000),
+                     __ATOMIC_RELAXED);
+}
+
+uint32_t mira_net_portal_last_activity_ms(void)
+{
+    return __atomic_load_n(&s_last_activity_ms, __ATOMIC_RELAXED);
+}
+
+bool mira_net_portal_busy(void)
+{
+    return mira_portal_busy_active() != MIRA_PORTAL_OP_NONE;
+}
+
 static bool guard_request(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
@@ -190,6 +208,7 @@ static bool guard_request(httpd_req_t *req)
                             "{\"error\":\"setup portal is only available on the setup access point\"}");
             return false;
         }
+        portal_record_activity();
         return true;
     }
     mira_config_t cfg;
@@ -200,6 +219,7 @@ static bool guard_request(httpd_req_t *req)
             return false;
         }
     }
+    portal_record_activity();
     return true;
 }
 
