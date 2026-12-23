@@ -133,6 +133,20 @@ VPN_CONNECTING, VPN_ERROR, ONLINE and IDLE. Ownership priority is APP > NETWORK
 never blank or reset the field. The built-in demo can be disabled with
 `CONFIG_MIRA_DEMO_ENABLED=n`.
 
+## Battery quiet mode
+
+After `CONFIG_MIRA_QUIET_GRACE_MS` (default 60,000 ms; `0` disables quiet
+mode) with no attached YubiKey, no accepted portal activity, and no OTA/agent
+operation, MIRA ONE enters quiet mode: the display turns off and the station
+Wi-Fi/VPN/HTTPS stack stops, while USB HID polling stays active. Attaching a
+YubiKey wakes the display and restarts station networking (falling back to
+setup mode on error). Setup mode is excluded and is never put to sleep. BOOT
+3 s recovery remains available while quiet (it restarts into setup mode).
+
+Limitations: quiet mode is not deep sleep, and ESP32-S3 has no USB wake from
+sleep, so the CPU/USB host task keeps polling. Battery current, timing, and
+the physical quiet/wake cycle have not been verified on hardware.
+
 ## Provisioning and recovery
 
 - Missing/invalid stored Wi-Fi config, 60 s of continuous Wi-Fi/VPN failure, or
@@ -298,6 +312,7 @@ Patch set highlights:
 
 - `CONFIG_MIRA_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`miraone-setup`).
 - `CONFIG_MIRA_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
+- `CONFIG_MIRA_QUIET_GRACE_MS` — quiet-mode idle grace period (60000 ms; `0` disables).
 - `CONFIG_MIRA_VPN_ENABLED` — compile/advertise VPN support (default y).
 - `CONFIG_MIRA_DEMO_ENABLED` — built-in UI demo sequence (default y).
 

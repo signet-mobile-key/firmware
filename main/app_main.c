@@ -9,12 +9,18 @@
 #include "mira_agent.h"
 #include "mira_config.h"
 #include "mira_net.h"
+#include "mira_quiet_logic.h"
 #include "mira_ui.h"
 #include "mira_ui_system.h"
 #include "mira_vpn.h"
 #include "sdkconfig.h"
 
 static const char *TAG = "mira";
+
+static uint32_t monotonic_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
 void app_main(void)
 {
@@ -67,6 +73,10 @@ void app_main(void)
     int64_t boot_us = esp_timer_get_time();
     bool ota_confirmed = false;
 
+    mira_quiet_state_t quiet;
+    mira_quiet_init(&quiet, monotonic_ms());
+    uint32_t portal_seen = mira_net_portal_last_activity_ms();
+
     for (;;) {
         if (!ota_confirmed) {
             uint32_t elapsed_ms = (uint32_t)((esp_timer_get_time() - boot_us) / 1000LL);
@@ -83,6 +93,36 @@ void app_main(void)
             mira_net_mark_setup_boot_flag();
             vTaskDelay(pdMS_TO_TICKS(100));
             esp_restart();
+        }
+
+        uint32_t now = monotonic_ms();
+        uint32_t portal_now = mira_net_portal_last_activity_ms();
+        if (portal_now != portal_seen) {
+            portal_seen = portal_now;
+            if (portal_now != 0) mira_quiet_touch(&quiet, now);
+        }
+
+        mira_quiet_action_t action = mira_quiet_step(
+            &quiet, now, CONFIG_MIRA_QUIET_GRACE_MS, mira_agent_present(),
+            mira_net_portal_busy(), mira_net_setup_active());
+        if (action == MIRA_QUIET_ACTION_SLEEP) {
+            ESP_LOGI(TAG, "entering quiet mode");
+            mira_ui_set_display_enabled(false);
+            mira_net_stop_station();
+        } else if (action == MIRA_QUIET_ACTION_WAKE) {
+            ESP_LOGI(TAG, "YubiKey attached; leaving quiet mode");
+            mira_ui_set_display_enabled(true);
+            portal_seen = mira_net_portal_last_activity_ms();
+            if (!mira_net_setup_active()) {
+                err = mira_net_start_station(&cfg, monotonic_ms());
+                if (err != ESP_OK) {
+                    ESP_LOGE(TAG, "station restart failed: %s; entering setup",
+                             esp_err_to_name(err));
+                    err = mira_net_start_setup(&cfg, CONFIG_MIRA_SETUP_TIMEOUT_MS);
+                    if (err != ESP_OK)
+                        ESP_LOGE(TAG, "setup mode failed: %s", esp_err_to_name(err));
+                }
+            }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }

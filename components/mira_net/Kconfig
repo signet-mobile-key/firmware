@@ -14,6 +14,15 @@ menu "MIRA ONE network"
             Setup mode closes the access point and reboots after this period
             without saving a configuration.
 
+    config MIRA_QUIET_GRACE_MS
+        int "Quiet mode idle grace period (milliseconds)"
+        default 60000
+        help
+            Enter quiet mode after this many milliseconds with no attached
+            YubiKey, portal activity, or OTA/agent operation. Quiet mode turns
+            off the display and stops the station/VPN/HTTPS stack while keeping
+            USB polling active. Set to 0 to disable quiet mode.
+
     config MIRA_VPN_ENABLED
         bool "Enable Tailscale/Headscale VPN support"
         default y
