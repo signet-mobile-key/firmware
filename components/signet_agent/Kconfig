@@ -1,0 +1,10 @@
+menu "Signet SSH agent"
+
+    config SIGNET_AGENT_USB_TIMEOUT_MS
+        int "Default USB HID report timeout (milliseconds)"
+        default 1000
+        help
+            Default timeout used for USB HID control transfers and for
+            transport send/receive calls that pass a zero timeout.
+
+endmenu

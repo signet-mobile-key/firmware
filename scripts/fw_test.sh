@@ -9,9 +9,9 @@ if [ ! -e "${TESTS[0]}" ]; then
   exit 0
 fi
 
-BUILD_DIR="${TMPDIR:-/tmp}/mira_fw_host_tests"
+BUILD_DIR="${TMPDIR:-/tmp}/signet_fw_host_tests"
 mkdir -p "$BUILD_DIR"
-INCLUDES=(-I"$ROOT/host_tests" -I"$ROOT/host_tests/stubs" -I"$ROOT/components/mira_ui/port")
+INCLUDES=(-I"$ROOT/host_tests" -I"$ROOT/host_tests/stubs" -I"$ROOT/components/signet_ui/port")
 SOURCES=()
 for dir in "$ROOT"/components/*; do
   [ -d "$dir/include" ] && INCLUDES+=(-I"$dir/include")
@@ -22,14 +22,17 @@ for dir in "$ROOT"/components/*; do
   done
 done
 # Portable config sources only; other components keep ESP-IDF code in src/.
-for src in "$ROOT"/components/mira_config/src/*.c; do
+for src in "$ROOT"/components/signet_config/src/*.c; do
   [ -f "$src" ] && SOURCES+=("$src")
 done
+# Config NVS port is host-tested against the in-memory nvs.h stub.
+SOURCES+=("$ROOT/components/signet_config/port/signet_config_nvs.c")
+SOURCES+=("$ROOT/host_tests/stubs/nvs_stub.c")
 for src in "$ROOT"/components/microlink_v6/src/ml_v6_policy.c; do
   [ -f "$src" ] && SOURCES+=("$src")
 done
-SOURCES+=("$ROOT/components/mira_ui/port/mira_ui_api.c")
-SOURCES+=("$ROOT/host_tests/stubs/mira_ui_port_stub.c")
+SOURCES+=("$ROOT/components/signet_ui/port/signet_ui_api.c")
+SOURCES+=("$ROOT/host_tests/stubs/signet_ui_port_stub.c")
 
 for test_src in "${TESTS[@]}"; do
   name="$(basename "$test_src" .c)"

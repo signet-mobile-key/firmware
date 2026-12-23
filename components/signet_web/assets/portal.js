@@ -1,0 +1,321 @@
+'use strict';
+(function () {
+  const $ = (id) => document.getElementById(id);
+  const banner = $('banner');
+  let saved = null;
+  let pollTimer = null;
+  let pollInFlight = false;
+  let loginVisible = false;
+  let normalMode = false;
+  let statusTimer = null;
+
+  function say(text, kind) {
+    banner.textContent = text;
+    banner.className = 'banner' + (kind ? ' ' + kind : '');
+  }
+  function syncVpn() {
+    const headscale = $('vpn_type').value === 'headscale';
+    $('vpn_control_url').disabled = !headscale;
+    $('vpn_control_url').required = headscale && $('vpn_enabled').checked;
+    if (!headscale) $('vpn_control_url').value = '';
+    const login = $('vpn_auth_mode').value === 'login';
+    $('auth-key-row').hidden = login;
+    $('vpn_auth_key').disabled = login;
+    $('vpn_auth_key').placeholder = saved && saved.has_vpn_auth_key
+      ? 'Saved — leave blank to keep' : 'Paste pre-authentication key';
+    if (login) {
+      $('vpn_auth_hint').textContent = (saved && saved.has_vpn_auth_key)
+        ? 'Saving clears the saved auth key and uses browser login: Signet One shows a server login link to approve this device.'
+        : 'No auth key is stored. Signet One fetches a server login link and shows it on this page for you to approve the device.';
+    } else {
+      $('vpn_auth_hint').textContent = 'Joins automatically with a pre-authentication key. Leave blank to keep the saved key; use a dedicated revocable key.';
+    }
+  }
+  function busy(on) {
+    document.querySelectorAll('#form button, #form input, #form select').forEach((el) => {
+      el.disabled = on;
+    });
+    if (!on) syncVpn();
+  }
+  async function jsonRequest(path, options) {
+    const opts = Object.assign({ cache: 'no-store' }, options || {});
+    if ((opts.method || 'GET').toUpperCase() === 'POST') {
+      const headers = Object.assign({}, opts.headers || {});
+      const hasType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
+      if (!hasType) headers['Content-Type'] = 'application/json';
+      headers['X-Signet-Request'] = '1';
+      /* Legacy client compatibility for older firmware; send both during transition. */
+      headers['X-MIRA-Request'] = '1';
+      opts.headers = headers;
+    }
+    const res = await fetch(path, opts);
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok) throw new Error(data.error || ('Request failed (' + res.status + ')'));
+    return data;
+  }
+  function showConfig(cfg) {
+    saved = cfg;
+    $('version').textContent = cfg.firmware_version || $('version').textContent;
+    $('ssid').value = cfg.wifi_ssid || '';
+    $('password').value = '';
+    $('password').placeholder = cfg.has_wifi_password ? 'Saved — leave blank to keep' : 'Open network or 8–63 characters';
+    /* Legacy/live default hostname fallback; unchanged for DNS/ACME compatibility. */
+    $('hostname').value = cfg.hostname || 'mira-one';
+    $('vpn_enabled').checked = !!cfg.vpn_enabled;
+    $('vpn_type').value = cfg.vpn_control_url ? 'headscale' : 'tailscale';
+    $('vpn_control_url').value = cfg.vpn_control_url || '';
+    $('vpn_auth_mode').value = (cfg.vpn_enabled && !cfg.has_vpn_auth_key) ? 'login' : 'key';
+    $('vpn_auth_key').value = '';
+    $('vpn_control_public_key').value = cfg.vpn_control_public_key || '';
+    $('vpn_hostname').value = cfg.vpn_hostname || '';
+    $('web_https').checked = cfg.web_https !== false;
+    $('web_tailnet_only').checked = cfg.web_tailnet_only !== false;
+    $('same_user_only').checked = !!cfg.same_user_only;
+    syncVpn();
+  }
+  function setLoginLink(url) {
+    const link = $('login-link');
+    const safe = (typeof url === 'string' && /^https?:\/\//i.test(url) &&
+      !/[\u0000-\u001f\u007f]/.test(url)) ? url : '';
+    if (safe) {
+      link.href = safe;
+      link.textContent = safe;
+      $('login-url-row').hidden = false;
+      $('copy-login').disabled = false;
+    } else {
+      link.removeAttribute('href');
+      link.textContent = '';
+      $('login-url-row').hidden = true;
+      $('copy-login').disabled = true;
+    }
+  }
+  function stopPolling() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+  function startPolling() {
+    if (!pollTimer) pollTimer = setInterval(pollStatus, 2000);
+  }
+  function renderMode(s) {
+    normalMode = !s.setup;
+    $('mode-label').textContent = normalMode ? 'Tailnet settings' : 'Local setup';
+    document.title = normalMode ? 'Signet One settings' : 'Signet One setup';
+    $('setup-notice').hidden = normalMode;
+  }
+  function renderNodeStatus(s) {
+    const fqdn = s.fqdn || '';
+    $('node-fqdn').textContent = fqdn || 'Not available yet';
+    let line = 'Certificate: ' + (s.cert_status || 'disabled');
+    if (s.cert_domain && s.cert_domain !== fqdn) line += ' · ' + s.cert_domain;
+    if (s.cert_error) line += ' — ' + s.cert_error;
+    $('cert-status').textContent = line;
+    const row = $('https-link-row');
+    const link = $('https-link');
+    const httpsSafe = typeof s.https_url === 'string' && /^https:\/\//.test(s.https_url) &&
+      !/[\u0000-\u001f\u007f]/.test(s.https_url);
+    if (s.https && httpsSafe) {
+      link.href = s.https_url;
+      link.textContent = s.https_url;
+      row.hidden = false;
+    } else {
+      link.removeAttribute('href');
+      link.textContent = '';
+      row.hidden = true;
+    }
+  }
+  function applyStatus(s) {
+    renderMode(s);
+    renderNodeStatus(s);
+    renderStatus(s);
+  }
+  function renderStatus(s) {
+    const panel = $('login-panel');
+    const url = s.login_url || '';
+    const probe = !!s.login_probe;
+    const vpn = s.vpn || '';
+    const wifi = s.wifi || '';
+    const active = probe || !!url || vpn === 'needs_login' || vpn === 'connected' || loginVisible;
+    if (!active) {
+      panel.hidden = true;
+      stopPolling();
+      return;
+    }
+    panel.hidden = false;
+    if (vpn === 'connected' && (probe || loginVisible)) {
+      setLoginLink('');
+      $('login-status').textContent = 'Login complete. Signet One is rebooting into normal mode and closing the setup access point.';
+      stopPolling();
+      return;
+    }
+    setLoginLink(url);
+    let msg;
+    if (vpn === 'error') {
+      msg = 'VPN connection error. Check the control server settings and save again.';
+    } else if (url) {
+      msg = 'Open this link on an internet-connected device and approve Signet One. This page updates automatically.';
+    } else if (wifi === 'error') {
+      msg = 'Wi-Fi connection failed; Signet One is retrying. Check the network name and password and save again if needed.';
+    } else if (wifi === 'connected') {
+      msg = 'Wi-Fi connected. Waiting for the VPN control server to issue a login link…';
+    } else {
+      msg = 'Connecting to Wi-Fi and requesting a login link…';
+    }
+    $('login-status').textContent = msg;
+  }
+  async function pollStatus() {
+    if (pollInFlight) return;
+    pollInFlight = true;
+    try {
+      const status = await jsonRequest('/api/status');
+      applyStatus(status);
+    } catch (err) {
+      if (!$('login-panel').hidden) {
+        $('login-status').textContent = 'Waiting for Signet One… If the setup access point closed, the device is rebooting.';
+      }
+    } finally {
+      pollInFlight = false;
+    }
+  }
+  async function load() {
+    busy(true);
+    try {
+      const status = await jsonRequest('/api/status');
+      const cfg = await jsonRequest('/api/config');
+      cfg.firmware_version = status.version;
+      showConfig(cfg);
+      applyStatus(status);
+      say(normalMode ? 'Connected to Signet One over the tailnet.' : 'Connected to Signet One setup.', 'ok');
+      if (!$('login-panel').hidden && status.vpn !== 'connected') startPolling();
+      if (!statusTimer) statusTimer = setInterval(pollStatus, 5000);
+    } catch (err) {
+      say(err.message || 'Could not load configuration.', 'error');
+    } finally {
+      busy(false);
+    }
+  }
+  $('scan').addEventListener('click', async () => {
+    busy(true);
+    say('Scanning nearby networks…');
+    try {
+      const data = await jsonRequest('/api/scan', { method: 'POST' });
+      const list = $('scan-list');
+      list.textContent = '';
+      (data.networks || []).forEach((net) => {
+        const li = document.createElement('li');
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'secondary';
+        const a = document.createElement('span'); a.textContent = net.ssid;
+        const r = document.createElement('span'); r.textContent = net.rssi + ' dBm';
+        b.append(a, r);
+        b.addEventListener('click', () => { $('ssid').value = net.ssid; list.hidden = true; });
+        li.appendChild(b); list.appendChild(li);
+      });
+      list.hidden = false;
+      say((data.networks || []).length ? 'Select your network.' : 'No networks found.', 'ok');
+    } catch (err) {
+      say(err.message || 'Scan failed.', 'error');
+    } finally {
+      busy(false);
+    }
+  });
+  $('vpn_type').addEventListener('change', syncVpn);
+  $('vpn_enabled').addEventListener('change', syncVpn);
+  $('vpn_auth_mode').addEventListener('change', syncVpn);
+  $('form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const vpnEnabled = $('vpn_enabled').checked;
+    const loginMode = $('vpn_auth_mode').value === 'login';
+    const enteredKey = $('vpn_auth_key').value;
+    if (vpnEnabled && !loginMode && enteredKey === '' && !(saved && saved.has_vpn_auth_key)) {
+      say('Enter a pre-authentication key or choose Browser login.', 'error');
+      return;
+    }
+    busy(true);
+    const payload = {
+      wifi_ssid: $('ssid').value,
+      hostname: $('hostname').value,
+      vpn_enabled: vpnEnabled,
+      vpn_control_url: $('vpn_type').value === 'headscale' ? $('vpn_control_url').value : '',
+      vpn_control_public_key: $('vpn_control_public_key').value,
+      vpn_hostname: $('vpn_hostname').value,
+      web_https: $('web_https').checked,
+      web_tailnet_only: $('web_tailnet_only').checked,
+      same_user_only: $('same_user_only').checked
+    };
+    const pass = $('password').value;
+    if (pass !== '') payload.wifi_password = pass;
+    if (vpnEnabled) {
+      if (loginMode) {
+        payload.vpn_auth_key = null; /* clear any saved key for browser login */
+      } else if (enteredKey !== '') {
+        payload.vpn_auth_key = enteredKey;
+      }
+    }
+    try {
+      const data = await jsonRequest('/api/config', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+      });
+      if (data.login) {
+        saved.has_vpn_auth_key = false;
+        saved.vpn_enabled = vpnEnabled;
+        loginVisible = true;
+        $('login-panel').hidden = false;
+        setLoginLink('');
+        $('login-status').textContent = 'Saved. Connecting to Wi-Fi and requesting a login link…';
+        say('Saved. Browser login in progress; keep the setup access point available.', 'ok');
+        startPolling();
+      } else if (data.setup_login) {
+        loginVisible = false;
+        stopPolling();
+        say('Saved. Browser login selected; Signet One is rebooting into the local setup access point to show the login link.', 'ok');
+      } else {
+        loginVisible = false;
+        stopPolling();
+        say(normalMode ? 'Saved. Signet One is rebooting.' : 'Saved. Signet One is rebooting and closing the setup access point.', 'ok');
+      }
+    } catch (err) {
+      say(err.message || 'Save failed.', 'error');
+    } finally {
+      busy(false);
+    }
+  });
+  $('copy-login').addEventListener('click', async () => {
+    const url = $('login-link').getAttribute('href') || '';
+    if (!url) return;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(url);
+      } else {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        ta.remove();
+        if (!ok) throw new Error('copy failed');
+      }
+      $('copy-login').textContent = 'Copied';
+      setTimeout(() => { $('copy-login').textContent = 'Copy login link'; }, 1500);
+    } catch (err) {
+      $('login-status').textContent = 'Select and copy the link above manually.';
+    }
+  });
+  $('reboot').addEventListener('click', async () => {
+    if (!window.confirm(normalMode ? 'Reboot Signet One without saving?' : 'Reboot without saving?')) return;
+    busy(true);
+    try {
+      await jsonRequest('/api/reboot', { method: 'POST' });
+      say(normalMode ? 'Rebooting. The HTTPS page will disconnect.' : 'Rebooting. The setup access point will close.', 'ok');
+    } catch (err) {
+      say(err.message || 'Reboot failed.', 'error');
+      busy(false);
+    }
+  });
+  load();
+})();

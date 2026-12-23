@@ -1,0 +1,47 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+#include "signet_ui.h"
+#include "signet_vpn.h"
+
+typedef enum {
+    SIGNET_WIFI_IDLE,
+    SIGNET_WIFI_CONNECTING,
+    SIGNET_WIFI_CONNECTED,
+    SIGNET_WIFI_ERROR,
+} signet_wifi_phase_t;
+
+typedef struct {
+    signet_wifi_phase_t wifi;
+    signet_vpn_phase_t vpn;
+} signet_net_status_t;
+
+signet_state_id_t signet_net_logic_map_state(const signet_net_status_t *s);
+uint32_t signet_net_logic_backoff_ms(unsigned attempt);
+
+typedef struct {
+    uint32_t fail_since_ms;
+    bool failing;
+} signet_recovery_t;
+
+void signet_recovery_init(signet_recovery_t *r, uint32_t now_ms);
+void signet_recovery_on_progress(signet_recovery_t *r);
+bool signet_recovery_on_failure(signet_recovery_t *r, uint32_t now_ms);
+bool signet_recovery_setup_expired(uint32_t setup_started_ms, uint32_t now_ms);
+
+typedef struct {
+    bool pressed;
+    uint32_t pressed_since_ms;
+    bool fired;
+} signet_boot_button_t;
+
+void signet_boot_button_init(signet_boot_button_t *b);
+bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed);
+bool signet_boot_should_enter_setup(bool config_valid);
+void signet_net_format_setup_ssid(const uint8_t mac[6], char out[20]);
+
+/* True for Tailscale/Headscale tailnet addresses: 100.64.0.0/10 and
+ * fd7a:115c:a1e0::/48. Used to keep the normal config UI tailnet-only. */
+bool signet_net_is_tailnet_v4(const uint8_t addr[4]);
+bool signet_net_is_tailnet_v6(const uint8_t addr[16]);

@@ -1,120 +1,120 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "mira_net_logic.h"
+#include "signet_net_logic.h"
 #include "test_util.h"
 
 static void test_state_mapping(void)
 {
-    mira_net_status_t s = {MIRA_WIFI_IDLE, MIRA_VPN_DISABLED};
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_BOOT);
-    s.wifi = MIRA_WIFI_CONNECTING;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_WIFI_CONNECTING);
-    s.wifi = MIRA_WIFI_ERROR;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_WIFI_ERROR);
-    s.wifi = MIRA_WIFI_CONNECTED;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_READY);
-    s.vpn = MIRA_VPN_CONNECTING;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_VPN_CONNECTING);
-    s.vpn = MIRA_VPN_NEEDS_LOGIN;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_VPN_CONNECTING);
-    s.vpn = MIRA_VPN_ERROR;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_VPN_ERROR);
-    s.vpn = MIRA_VPN_CONNECTED;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_ONLINE);
-    s.wifi = MIRA_WIFI_ERROR;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_WIFI_ERROR);
-    s.wifi = MIRA_WIFI_CONNECTING;
-    s.vpn = MIRA_VPN_CONNECTED;
-    CHECK(mira_net_logic_map_state(&s) == MIRA_STATE_WIFI_CONNECTING);
+    signet_net_status_t s = {SIGNET_WIFI_IDLE, SIGNET_VPN_DISABLED};
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_BOOT);
+    s.wifi = SIGNET_WIFI_CONNECTING;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_WIFI_CONNECTING);
+    s.wifi = SIGNET_WIFI_ERROR;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_WIFI_ERROR);
+    s.wifi = SIGNET_WIFI_CONNECTED;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_READY);
+    s.vpn = SIGNET_VPN_CONNECTING;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_VPN_CONNECTING);
+    s.vpn = SIGNET_VPN_NEEDS_LOGIN;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_VPN_CONNECTING);
+    s.vpn = SIGNET_VPN_ERROR;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_VPN_ERROR);
+    s.vpn = SIGNET_VPN_CONNECTED;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_ONLINE);
+    s.wifi = SIGNET_WIFI_ERROR;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_WIFI_ERROR);
+    s.wifi = SIGNET_WIFI_CONNECTING;
+    s.vpn = SIGNET_VPN_CONNECTED;
+    CHECK(signet_net_logic_map_state(&s) == SIGNET_STATE_WIFI_CONNECTING);
 }
 
 static void test_backoff_schedule(void)
 {
     const uint32_t exp[] = {1000, 2000, 4000, 8000, 15000, 30000};
     for (unsigned i = 0; i < 6; i++) {
-        CHECK(mira_net_logic_backoff_ms(i) == exp[i]);
+        CHECK(signet_net_logic_backoff_ms(i) == exp[i]);
     }
-    CHECK(mira_net_logic_backoff_ms(6) == 30000);
-    CHECK(mira_net_logic_backoff_ms(100) == 30000);
+    CHECK(signet_net_logic_backoff_ms(6) == 30000);
+    CHECK(signet_net_logic_backoff_ms(100) == 30000);
 }
 
 static void test_recovery_and_setup_timeout(void)
 {
-    mira_recovery_t r;
-    mira_recovery_init(&r, 0);
-    CHECK(!mira_recovery_on_failure(&r, 1000));
-    CHECK(!mira_recovery_on_failure(&r, 60999));
-    CHECK(mira_recovery_on_failure(&r, 61000));
-    CHECK(mira_recovery_on_failure(&r, 70000));
-    mira_recovery_on_progress(&r);
+    signet_recovery_t r;
+    signet_recovery_init(&r, 0);
+    CHECK(!signet_recovery_on_failure(&r, 1000));
+    CHECK(!signet_recovery_on_failure(&r, 60999));
+    CHECK(signet_recovery_on_failure(&r, 61000));
+    CHECK(signet_recovery_on_failure(&r, 70000));
+    signet_recovery_on_progress(&r);
     CHECK(!r.failing);
-    CHECK(!mira_recovery_on_failure(&r, 80000));
-    CHECK(!mira_recovery_on_failure(&r, 139999));
-    CHECK(mira_recovery_on_failure(&r, 140000));
-    CHECK(!mira_recovery_setup_expired(1000, 600999));
-    CHECK(mira_recovery_setup_expired(1000, 601000));
+    CHECK(!signet_recovery_on_failure(&r, 80000));
+    CHECK(!signet_recovery_on_failure(&r, 139999));
+    CHECK(signet_recovery_on_failure(&r, 140000));
+    CHECK(!signet_recovery_setup_expired(1000, 600999));
+    CHECK(signet_recovery_setup_expired(1000, 601000));
     /* Wrap-safe around uint32_t. */
-    CHECK(!mira_recovery_setup_expired(0xFFFFFF00u, 0x00000100u));
-    CHECK(mira_recovery_setup_expired(0xFFFF0000u, (uint32_t)(0xFFFF0000u + 600000u)));
-    CHECK(!mira_recovery_setup_expired(0xFFFF0000u, (uint32_t)(0xFFFF0000u + 599999u)));
+    CHECK(!signet_recovery_setup_expired(0xFFFFFF00u, 0x00000100u));
+    CHECK(signet_recovery_setup_expired(0xFFFF0000u, (uint32_t)(0xFFFF0000u + 600000u)));
+    CHECK(!signet_recovery_setup_expired(0xFFFF0000u, (uint32_t)(0xFFFF0000u + 599999u)));
 }
 
 static void test_boot_button_requires_three_seconds_after_start(void)
 {
-    mira_boot_button_t b;
-    mira_boot_button_init(&b);
-    CHECK(!mira_boot_button_update(&b, 100, false));
-    CHECK(!mira_boot_button_update(&b, 5000, true));
-    CHECK(!mira_boot_button_update(&b, 7999, true));
-    CHECK(mira_boot_button_update(&b, 8000, true));
-    CHECK(!mira_boot_button_update(&b, 9000, true));
-    CHECK(!mira_boot_button_update(&b, 9500, false));
-    CHECK(!mira_boot_button_update(&b, 10000, true));
-    CHECK(!mira_boot_button_update(&b, 12999, true));
-    CHECK(mira_boot_button_update(&b, 13000, true));
+    signet_boot_button_t b;
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update(&b, 100, false));
+    CHECK(!signet_boot_button_update(&b, 5000, true));
+    CHECK(!signet_boot_button_update(&b, 7999, true));
+    CHECK(signet_boot_button_update(&b, 8000, true));
+    CHECK(!signet_boot_button_update(&b, 9000, true));
+    CHECK(!signet_boot_button_update(&b, 9500, false));
+    CHECK(!signet_boot_button_update(&b, 10000, true));
+    CHECK(!signet_boot_button_update(&b, 12999, true));
+    CHECK(signet_boot_button_update(&b, 13000, true));
     /* Holding from the very first call cannot fire before 3 s. */
-    mira_boot_button_init(&b);
-    CHECK(!mira_boot_button_update(&b, 0, true));
-    CHECK(!mira_boot_button_update(&b, 2999, true));
-    CHECK(mira_boot_button_update(&b, 3000, true));
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update(&b, 0, true));
+    CHECK(!signet_boot_button_update(&b, 2999, true));
+    CHECK(signet_boot_button_update(&b, 3000, true));
     /* Wrap-safe long hold. */
-    mira_boot_button_init(&b);
-    CHECK(!mira_boot_button_update(&b, 0xFFFFFF00u, true));
-    CHECK(!mira_boot_button_update(&b, 0x00000010u, true));
-    CHECK(!mira_boot_button_update(&b, 0x00000AB7u, true));
-    CHECK(mira_boot_button_update(&b, 0x00000AB8u, true));
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update(&b, 0xFFFFFF00u, true));
+    CHECK(!signet_boot_button_update(&b, 0x00000010u, true));
+    CHECK(!signet_boot_button_update(&b, 0x00000AB7u, true));
+    CHECK(signet_boot_button_update(&b, 0x00000AB8u, true));
 }
 
 static void test_setup_decision_and_ssid(void)
 {
-    CHECK(mira_boot_should_enter_setup(false));
-    CHECK(!mira_boot_should_enter_setup(true));
+    CHECK(signet_boot_should_enter_setup(false));
+    CHECK(!signet_boot_should_enter_setup(true));
     const uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xAB, 0x12};
     char out[20];
     memset(out, 'x', sizeof out);
-    mira_net_format_setup_ssid(mac, out);
-    CHECK(strcmp(out, "MIRA-ONE-AB12") == 0);
-    CHECK(strlen(out) == 13);
+    signet_net_format_setup_ssid(mac, out);
+    CHECK(strcmp(out, "SIGNET-ONE-AB12") == 0);
+    CHECK(strlen(out) == 15);
     const uint8_t mac2[6] = {0x00, 0x01, 0x02, 0x03, 0x04, 0x0A};
-    mira_net_format_setup_ssid(mac2, out);
-    CHECK(strcmp(out, "MIRA-ONE-040A") == 0);
+    signet_net_format_setup_ssid(mac2, out);
+    CHECK(strcmp(out, "SIGNET-ONE-040A") == 0);
 }
 
 static void test_tailnet_addresses(void)
 {
     const uint8_t v4_ok[][4] = {{100, 64, 0, 1}, {100, 100, 1, 2}, {100, 127, 255, 254}};
     for (size_t i = 0; i < sizeof v4_ok / sizeof v4_ok[0]; i++)
-        CHECK(mira_net_is_tailnet_v4(v4_ok[i]));
+        CHECK(signet_net_is_tailnet_v4(v4_ok[i]));
     const uint8_t v4_no[][4] = {{100, 63, 255, 255}, {100, 128, 0, 1}, {192, 168, 1, 1}, {0, 0, 0, 0}};
     for (size_t i = 0; i < sizeof v4_no / sizeof v4_no[0]; i++)
-        CHECK(!mira_net_is_tailnet_v4(v4_no[i]));
+        CHECK(!signet_net_is_tailnet_v4(v4_no[i]));
     const uint8_t v6_ok[16] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-    CHECK(mira_net_is_tailnet_v6(v6_ok));
+    CHECK(signet_net_is_tailnet_v6(v6_ok));
     const uint8_t v6_no[16] = {0xfd, 0x7a, 0x11, 0x5c, 0xa1, 0xe1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
-    CHECK(!mira_net_is_tailnet_v6(v6_no));
-    CHECK(!mira_net_is_tailnet_v4(NULL));
-    CHECK(!mira_net_is_tailnet_v6(NULL));
+    CHECK(!signet_net_is_tailnet_v6(v6_no));
+    CHECK(!signet_net_is_tailnet_v4(NULL));
+    CHECK(!signet_net_is_tailnet_v6(NULL));
 }
 
 int main(void)

@@ -2,7 +2,7 @@
 """Generate the firmware glyph C header from 32x32 ASCII masks.
 
 Pass `--check` to verify that the committed
-`components/mira_ui/glyphs/mira_glyphs.h` matches the firmware mask sources
+`components/signet_ui/glyphs/signet_glyphs.h` matches the firmware mask sources
 without modifying anything. Host askpass Swift metadata lives in the separate
 `signet-bridge` repository and is not generated or checked here.
 """
@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-MASKS = ROOT / "components" / "mira_ui" / "glyphs" / "masks"
-C_OUT = ROOT / "components" / "mira_ui" / "glyphs" / "mira_glyphs.h"
+MASKS = ROOT / "components" / "signet_ui" / "glyphs" / "masks"
+C_OUT = ROOT / "components" / "signet_ui" / "glyphs" / "signet_glyphs.h"
 
 
 class GenError(Exception):
@@ -57,24 +57,24 @@ def render_c_header(entries: list[tuple[str, list[int]]]) -> str:
         "#include <stdint.h>",
         "#include <stddef.h>",
         "#include <string.h>",
-        "#ifndef MIRA_GLYPH_BYTES",
-        "#define MIRA_GLYPH_BYTES 128",
+        "#ifndef SIGNET_GLYPH_BYTES",
+        "#define SIGNET_GLYPH_BYTES 128",
         "#endif",
         "",
     ]
     for name, data in entries:
-        lines.append(f"static const uint8_t mira_glyph_{name}[MIRA_GLYPH_BYTES] = {{")
+        lines.append(f"static const uint8_t signet_glyph_{name}[SIGNET_GLYPH_BYTES] = {{")
         for i in range(0, len(data), 16):
             lines.append(
                 "    " + ", ".join(f"0x{v:02X}" for v in data[i:i + 16]) + ","
             )
         lines.append("};")
         lines.append("")
-    lines.append("static inline const uint8_t *mira_glyph_find(const char *name)")
+    lines.append("static inline const uint8_t *signet_glyph_find(const char *name)")
     lines.append("{")
     lines.append("    if (name == NULL) return NULL;")
     for name, _ in entries:
-        lines.append(f'    if (strcmp(name, "{name}") == 0) return mira_glyph_{name};')
+        lines.append(f'    if (strcmp(name, "{name}") == 0) return signet_glyph_{name};')
     lines.append("    return NULL;")
     lines.append("}")
     lines.append("")

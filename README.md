@@ -1,6 +1,6 @@
-# MIRA ONE firmware
+# Signet One firmware
 
-ESP-IDF firmware for the MIRA ONE ESP32-S3 enclosure: a custom round GC9A01
+ESP-IDF firmware for the Signet One ESP32-S3 enclosure: a custom round GC9A01
 particle display, NVS configuration, WPA2 setup hotspot with captive HTTP
 portal, Wi-Fi station retry logic, an optional Tailscale/Headscale VPN and an
 ACME HTTPS config UI for the node's MagicDNS name.
@@ -15,13 +15,13 @@ ACME HTTPS config UI for the node's MagicDNS name.
 
 ## Repositories
 
-MIRA ONE is split into four local repositories: `esp32_case` (enclosure and
+Signet One is split into four local repositories: `esp32_case` (enclosure and
 CAD), `esp32_firmware` (this repository), `esp32_site` (static site and
 browser flasher), and `signet-bridge` (standalone host SSH-agent bridge and
 macOS askpass particle UI). The site repository imports `dist/` from this repo
 when building; no built firmware binary is committed there. Host bridge code
-lives only in `signet-bridge/tools/mira_ssh_agent_bridge/` and
-`signet-bridge/tools/mira_askpass/`; firmware tests are self-contained and do
+lives only in `signet-bridge/tools/signet_ssh_agent_bridge/` and
+`signet-bridge/tools/signet_askpass/`; firmware tests are self-contained and do
 not require Rust/cargo or Swift.
 
 ## Requirements and toolchain
@@ -51,6 +51,11 @@ make fw-test               # convenience target for the host tests
 make fw-build              # convenience target for the firmware build
 ```
 
+Kconfig symbols were renamed from `CONFIG_MIRA_*` to `CONFIG_SIGNET_*` in the
+Signet One rebrand. Delete any local ignored `sdkconfig` before building (or
+rename custom overrides in a hand-maintained config) so ESP-IDF regenerates
+defaults under the new symbols; persisted NVS data is unaffected.
+
 Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 -fsanitize=address,undefined`):
 
@@ -58,6 +63,9 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
 - `test_config.c` — validation, JSON, secret redaction, atomic updates,
   schema-2 HTTPS/access fields and defaults.
+- `test_config_nvs.c` — legacy NVS namespace load/save, schema-1 to schema-2
+  migration and corrupt/magic/schema/length rejection without erase.
+- `test_cert_store.c` — legacy certificate NVS namespace/key preservation.
 - `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
   3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
@@ -67,13 +75,13 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
 `idf.py -C . merge-bin`, copies the merged image to
-`dist/mira_one-<version>.bin`, and writes `dist/manifest.json` with
+`dist/signet_one-<version>.bin`, and writes `dist/manifest.json` with
 `chipFamily: ESP32-S3` and a single part at offset `0`. The site repository
 consumes these generated files at build/deploy time; `dist/` is ignored and
 never committed. `version.txt` is currently `0.1.0`.
 
-Build outputs: `build/mira_one.bin` (app), `build/mira_one_merged.bin`
-(bootloader + partition table + app), `build/mira_one.elf`; release flasher
+Build outputs: `build/signet_one.bin` (app), `build/signet_one_merged.bin`
+(bootloader + partition table + app), `build/signet_one.elf`; release flasher
 artifacts are copied to `dist/` (ignored). Flasher args use
 `dio`, 80 MHz, 4 MB flash; bootloader at `0x0`, partition table at `0x8000`,
 app at `0x10000`.
@@ -87,15 +95,15 @@ Default build (VPN + demo + control TLS enabled):
 
 | Metric | Bytes |
 |---|---:|
-| Merged image (`mira_one-0.1.0.bin`) | 1,371,456 |
-| App binary (`mira_one.bin`) | 1,305,920 |
+| Merged image (`signet_one-0.1.0.bin`) | 1,371,456 |
+| App binary (`signet_one.bin`) | 1,305,920 |
 | Flash code | 891,146 |
 | Flash data | 290,112 |
 | DIRAM used (51.23 % of 341,760) | 175,091 (166,669 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
 | `libmicrolink_v6.a` total (from `size-components`) | 108,675 |
 
-VPN-disabled variant (`CONFIG_MIRA_VPN_ENABLED=n`, rebuilt after the NVS
+VPN-disabled variant (`CONFIG_SIGNET_VPN_ENABLED=n`, rebuilt after the NVS
 encryption changes): app binary 998,112 bytes; Flash code 703,162;
 Flash data 170,592; DIRAM 165,331 (48.38 %, 176,429 free). Re-run the command
 if you need exact bytes for a release. Runtime heap/stack consumption of
@@ -106,12 +114,12 @@ hardware.
 
 | Component / path | Purpose |
 |---|---|
-| `components/mira_ui/` | Particle renderer, glyphs, states, ownership, GC9A01 esp_lcd port and public API |
-| `components/mira_config/` | Config validation, JSON, NVS storage (IDF-only `port/mira_config_nvs.c`), secret redaction |
-| `components/mira_net/` | Setup SoftAP/captive DNS/HTTP portal and normal-mode HTTPS portal, tailnet source guard, station Wi-Fi retry/recovery, BOOT watch, network logic |
-| `components/mira_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
-| `components/mira_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
-| `components/mira_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
+| `components/signet_ui/` | Particle renderer, glyphs, states, ownership, GC9A01 esp_lcd port and public API |
+| `components/signet_config/` | Config validation, JSON, NVS storage (IDF-only `port/signet_config_nvs.c`), secret redaction |
+| `components/signet_net/` | Setup SoftAP/captive DNS/HTTP portal and normal-mode HTTPS portal, tailnet source guard, station Wi-Fi retry/recovery, BOOT watch, network logic |
+| `components/signet_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
+| `components/signet_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
+| `components/signet_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
 | `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
 | `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
 | `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-bridge`) |
@@ -120,7 +128,7 @@ hardware.
 
 ## Display and hardware pins
 
-Default display configuration in `components/mira_ui/port/display_pins.h`:
+Default display configuration in `components/signet_ui/port/display_pins.h`:
 SPI2 at 40 MHz, SCL `GPIO12`, MOSI/SDA `GPIO11`, DC `GPIO9`, CS `GPIO10`,
 RST `GPIO8`, VCC 3V3, GND. Rendering uses two 240×16 RGB565 DMA strips (15,360
 bytes total) and 512 particles in Q16.16 fixed point; no full framebuffer or
@@ -131,13 +139,13 @@ UI behaviour: built-in states BOOT, SETUP, WIFI_CONNECTING, WIFI_ERROR, READY,
 VPN_CONNECTING, VPN_ERROR, ONLINE and IDLE. Ownership priority is APP > NETWORK
 > DEMO. Transitions interrupt from the current particle positions/colours and
 never blank or reset the field. The built-in demo can be disabled with
-`CONFIG_MIRA_DEMO_ENABLED=n`.
+`CONFIG_SIGNET_DEMO_ENABLED=n`.
 
 ## Battery quiet mode
 
-After `CONFIG_MIRA_QUIET_GRACE_MS` (default 60,000 ms; `0` disables quiet
+After `CONFIG_SIGNET_QUIET_GRACE_MS` (default 60,000 ms; `0` disables quiet
 mode) with no attached YubiKey, no accepted portal activity, and no OTA/agent
-operation, MIRA ONE enters quiet mode: the display turns off and the station
+operation, Signet One enters quiet mode: the display turns off and the station
 Wi-Fi/VPN/HTTPS stack stops, while USB HID polling stays active. Attaching a
 YubiKey wakes the display and restarts station networking (falling back to
 setup mode on error). Setup mode is excluded and is never put to sleep. BOOT
@@ -151,9 +159,9 @@ the physical quiet/wake cycle have not been verified on hardware.
 
 - Missing/invalid stored Wi-Fi config, 60 s of continuous Wi-Fi/VPN failure, or
   BOOT held 3 s while firmware is already running enters setup mode.
-- Setup starts a WPA2 SoftAP named `MIRA-ONE-XXXX` (last two MAC bytes) and a
+- Setup starts a WPA2 SoftAP named `SIGNET-ONE-XXXX` (last two MAC bytes) and a
   captive DNS + HTTP portal at `http://192.168.4.1`. The AP passphrase is
-  `CONFIG_MIRA_SETUP_AP_PASSPHRASE`, default `miraone-setup`.
+  `CONFIG_SIGNET_SETUP_AP_PASSPHRASE`, default `signetone-setup`.
 - Saving configuration with a pre-authentication key (or VPN disabled) reboots
   into normal operation. In normal mode every save reboots; saving browser-login
   mode sets the setup boot flag so the device reopens the local portal to show
@@ -163,7 +171,7 @@ the physical quiet/wake cycle have not been verified on hardware.
   the server's login link while polling `/api/status` every 2 s. After login
   completes the device reboots into normal mode and closes the AP.
 - If nothing is saved (or browser login does not complete), setup times out
-  after `CONFIG_MIRA_SETUP_TIMEOUT_MS` (default 600,000 ms), closes the AP and
+  after `CONFIG_SIGNET_SETUP_TIMEOUT_MS` (default 600,000 ms), closes the AP and
   reboots to resume retries. If a saved browser-login configuration is still
   waiting after a reboot, hold BOOT for 3 s while running to reopen setup and
   fetch a fresh login link.
@@ -177,8 +185,8 @@ the physical quiet/wake cycle have not been verified on hardware.
 
 Portal API responses never return stored Wi-Fi/VPN secrets and firmware logs
 avoid printing them. The interactive login URL is a temporary credential: it
-is fetched only by `mira_vpn` from MicroLink, returned by `/api/status` while
-the setup portal is active, not logged by MIRA ONE and not stored in the
+is fetched only by `signet_vpn` from MicroLink, returned by `/api/status` while
+the setup portal is active, not logged by Signet One and not stored in the
 configuration blob. Configuration (including any pre-authentication key) is
 stored in NVS with **NVS encryption** enabled so the universal image stays
 flashable over Web Serial. On the first boot with an erased NVS partition, the
@@ -196,7 +204,7 @@ Secure Boot remain out of scope.
 
 ## VPN: Tailscale and Headscale, IPv4/dual-stack/IPv6-only
 
-`mira_vpn` wires the vendored `microlink_v6` component as a local dependency.
+`signet_vpn` wires the vendored `microlink_v6` component as a local dependency.
 Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
 `vpn_control_public_key` (64 hex chars, optional, 32 bytes copied before init),
 `vpn_hostname` (falls back to device hostname).
@@ -205,8 +213,8 @@ Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
   non-interactive registration, or leave it empty to use interactive browser
   login. An empty key is valid with `vpn_enabled: true`; MicroLink registers
   without `AuthKey`, enters `ML_STATE_NEEDS_LOGIN`, and returns an `AuthURL` via
-  `microlink_get_auth_url()`. `mira_vpn` exposes this as
-  `MIRA_VPN_NEEDS_LOGIN` and `mira_vpn_get_login_url()`; the UI keeps showing
+  `microlink_get_auth_url()`. `signet_vpn` exposes this as
+  `SIGNET_VPN_NEEDS_LOGIN` and `signet_vpn_get_login_url()`; the UI keeps showing
   VPN connecting while the portal displays the link.
 - **Headscale web authentication:** Headscale's default interactive
   registration returns a URL to open on a device with internet access. The
@@ -231,8 +239,8 @@ Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
   menuconfig and rebuilding (there is no per-URL port/TLS selector yet).
 - **Tunnel address families:** after the control map, the fork installs IPv4
   and/or IPv6 WireGuard addresses as assigned and peer IPv4/IPv6 allowed IPs
-  for normal peers. `mira_vpn` connects only when at least one tunnel address
-  family is present and exposes `mira_vpn_get_ipv4()`/`mira_vpn_get_ipv6()`;
+  for normal peers. `signet_vpn` connects only when at least one tunnel address
+  family is present and exposes `signet_vpn_get_ipv4()`/`signet_vpn_get_ipv6()`;
   an IPv6-only session reports connected with an IPv6 address.
 - **IPv6-only networks:** control TCP/TLS, DERP TCP/TLS and STUN iterate all
   `AF_UNSPEC` DNS results and try both IPv4/IPv6 candidates, so an A-first
@@ -264,13 +272,14 @@ Configuration schema 2 adds three fields (defaults in parentheses):
   peers and peers with unknown identity are denied while this is enabled. The
   tailnet ACL remains an additional restriction.
 
-`components/mira_cert/` performs ACME DNS-01 using ESP-IDF's mbedTLS,
+`components/signet_cert/` performs ACME DNS-01 using ESP-IDF's mbedTLS,
 `esp_http_client` and cJSON. It defaults to Let's Encrypt
 (`https://acme-v02.api.letsencrypt.org/directory`, overridable with
-`CONFIG_MIRA_CERT_ACME_DIRECTORY`), uses ECDSA P-256 ES256 account/certificate
+`CONFIG_SIGNET_CERT_ACME_DIRECTORY`), uses ECDSA P-256 ES256 account/certificate
 keys, publishes `_acme-challenge.<fqdn>` TXT values through the control-plane
 `POST /machine/set-dns`, stores the PEM certificate chain, private key, account
-key and account URL in NVS namespace `mira_cert`, and renews about 30 days
+key and account URL in the legacy NVS namespace `mira_cert` (preserved for
+existing devices), and renews about 30 days
 before expiry. Headscale must advertise `CertDomains` and support
 `/machine/set-dns` (for example Headscale 0.30+ with certificate/DNS challenge
 provider configuration and MagicDNS), or use Tailscale's `ts.net` certificate
@@ -308,17 +317,39 @@ Patch set highlights:
   strict numeric user-ID equality; ACL filtering still applies.
 - `CONFIG_LWIP_IPV6=y` and control TLS settings are set in `sdkconfig.defaults`.
 
-## Kconfig highlights (`components/mira_net/Kconfig`)
+## Kconfig highlights (`components/signet_net/Kconfig`)
 
-- `CONFIG_MIRA_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`miraone-setup`).
-- `CONFIG_MIRA_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
-- `CONFIG_MIRA_QUIET_GRACE_MS` — quiet-mode idle grace period (60000 ms; `0` disables).
-- `CONFIG_MIRA_VPN_ENABLED` — compile/advertise VPN support (default y).
-- `CONFIG_MIRA_DEMO_ENABLED` — built-in UI demo sequence (default y).
+- `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`signetone-setup`).
+- `CONFIG_SIGNET_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
+- `CONFIG_SIGNET_QUIET_GRACE_MS` — quiet-mode idle grace period (60000 ms; `0` disables).
+- `CONFIG_SIGNET_VPN_ENABLED` — compile/advertise VPN support (default y).
+- `CONFIG_SIGNET_DEMO_ENABLED` — built-in UI demo sequence (default y).
 
-## Kconfig highlights (`components/mira_cert/Kconfig`)
+## Kconfig highlights (`components/signet_cert/Kconfig`)
 
-- `CONFIG_MIRA_CERT_ACME_DIRECTORY` — ACME v2 directory URL (default Let's Encrypt).
+- `CONFIG_SIGNET_CERT_ACME_DIRECTORY` — ACME v2 directory URL (default Let's Encrypt).
+
+## Historical names and compatibility
+
+Current Signet One branding replaces the former working name MIRA / MIRA ONE in
+operational code, UI copy and build outputs. Historical documents under `docs/`
+(including `docs/security-audit-2026-12-22.md`, plans and specs) retain the
+former name for provenance and are intentionally not rewritten.
+
+The following legacy identifiers remain intentionally unchanged for storage,
+live DNS/ACME/SNI and migration compatibility with existing devices:
+
+- Config NVS namespace `mira_cfg` (key `config`, magic `0x4d495241u`), schema 2
+  and schema-1 migration; legacy blobs are never erased on load or OTA.
+- Cert NVS namespace `mira_cert` with keys `cert`, `key`, `domain`, `acct_url`,
+  `acct_dir`, and DRBG personalization literals `mira_cert_pair` /
+  `mira_cert_acme`.
+- Network setup-boot NVS namespace `mira_net`.
+- Default/fallback hostname `mira-one` and live domain/tailnet identifiers such
+  as `mira-one.head.js-head.nan.whka.de`.
+- Firmware accepts both `X-Signet-Request: 1` and legacy
+  `X-MIRA-Request: 1`; `scripts/setup_esp_idf.sh` prefers `SIGNET_IDF_DIR` with
+  legacy `MIRA_IDF_DIR` fallback.
 
 ## Verification status and limits
 

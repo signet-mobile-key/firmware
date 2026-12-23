@@ -1,3 +1,3 @@
 #pragma once
 
-void mira_demo_start(void);
+void signet_demo_start(void);

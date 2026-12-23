@@ -22,10 +22,10 @@ VERSION="$(tr -d '[:space:]' < "$ROOT/version.txt")"
 DIST="$ROOT/dist"
 mkdir -p "$DIST"
 
-MERGED="$ROOT/build/mira_one_merged.bin"
+MERGED="$ROOT/build/signet_one_merged.bin"
 idf.py -C "$ROOT" merge-bin -o "$MERGED"
 
-BIN_NAME="mira_one-${VERSION}.bin"
+BIN_NAME="signet_one-${VERSION}.bin"
 cp "$MERGED" "$DIST/$BIN_NAME"
 
 python3 - "$DIST" "$VERSION" "$BIN_NAME" <<'PY'
@@ -36,7 +36,7 @@ import sys
 out = pathlib.Path(sys.argv[1])
 version, bin_name = sys.argv[2], sys.argv[3]
 manifest = {
-    "name": "MIRA ONE",
+    "name": "Signet One",
     "version": version,
     "new_install_prompt_erase": True,
     "builds": [

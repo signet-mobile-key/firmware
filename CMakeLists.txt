@@ -5,4 +5,4 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Werror")
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Werror")
 
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
-project(mira_one)
+project(signet_one)
