@@ -116,6 +116,13 @@ esp_err_t mira_agent_init(void)
     mira_agent_session_init(&s_session, NULL, NULL, runtime_sha256,
                             runtime_phase, NULL);
     s_initialized = true;
+    if (mira_usb_hid_init()) {
+        s_session.hid = mira_usb_hid_ops();
+        s_session.hid_ctx = mira_usb_hid_ctx();
+        s_hid_ready = true;
+    } else {
+        ESP_LOGW(TAG, "USB HID init failed; will retry on agent request");
+    }
     return ESP_OK;
 }
 

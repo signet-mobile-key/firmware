@@ -6,6 +6,7 @@
 #include "esp_timer.h"
 #include "nvs_flash.h"
 #include "demo.h"
+#include "mira_agent.h"
 #include "mira_config.h"
 #include "mira_net.h"
 #include "mira_ui.h"
@@ -59,6 +60,9 @@ void app_main(void)
 #endif
         }
     }
+
+    err = mira_agent_init();
+    if (err != ESP_OK) ESP_LOGE(TAG, "agent init failed: %s", esp_err_to_name(err));
 
     int64_t boot_us = esp_timer_get_time();
     bool ota_confirmed = false;
