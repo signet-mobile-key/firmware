@@ -71,6 +71,8 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_console_ring.c` — serial console ring wrap/overwrite, incremental
   reads, dropped-byte counts, cap limits, large appends, cursor resync and
   uint32 cursor wrap.
+- `test_led_logic.c` — state/quiet to colour/pattern mapping, blink/pulse/
+  breathe timing and wrap safety, brightness scaling, reserved-GPIO checks.
 - `test_device_web.py` — CLI base/uint32/header parsing, cursor follow/backoff,
   broken-pipe handling and OTA request shape.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
@@ -100,13 +102,13 @@ Default build (VPN + demo + control TLS enabled):
 
 | Metric | Bytes |
 |---|---:|
-| Merged image (`signet_one-0.1.0.bin`) | 1,371,456 |
-| App binary (`signet_one.bin`) | 1,305,920 |
-| Flash code | 891,146 |
-| Flash data | 290,112 |
-| DIRAM used (51.23 % of 341,760) | 175,091 (166,669 free) |
+| Merged image (`signet_one-0.1.0.bin`) | 1,554,336 |
+| App binary (`signet_one.bin`) | 1,423,264 |
+| Flash code | 970,874 |
+| Flash data | 323,644 |
+| DIRAM used (61.77 % of 341,760) | 211,111 (130,649 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
-| `libmicrolink_v6.a` total (from `size-components`) | 108,675 |
+| `libmicrolink_v6.a` archive total (`text + data`) | 161,851 |
 
 VPN-disabled variant (`CONFIG_SIGNET_VPN_ENABLED=n`, rebuilt after the NVS
 encryption changes): app binary 998,112 bytes; Flash code 703,162;
@@ -123,6 +125,7 @@ hardware.
 | `components/signet_config/` | Config validation, JSON, NVS storage (IDF-only `port/signet_config_nvs.c`), secret redaction |
 | `components/signet_net/` | Setup SoftAP/captive DNS/HTTP portal and normal-mode HTTPS portal, tailnet source guard, station Wi-Fi retry/recovery, BOOT watch, network logic |
 | `components/signet_console/` | ESP_LOG vprintf tee, fixed 8 KiB console ring buffer and portable cursor/overwrite logic |
+| `components/signet_led/` | Portable state/quiet to colour/pattern mapping (`core/`) and ESP32-S3 RMT WS2812 status LED port (`src/`) |
 | `components/signet_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
 | `components/signet_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
 | `components/signet_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
@@ -161,6 +164,78 @@ setup mode on error). Setup mode is excluded and is never put to sleep. BOOT
 Limitations: quiet mode is not deep sleep, and ESP32-S3 has no USB wake from
 sleep, so the CPU/USB host task keeps polling. Battery current, timing, and
 the physical quiet/wake cycle have not been verified on hardware.
+
+## Onboard RGB status LED
+
+A single addressable WS2812/WS2812B-style RGB LED is used as an unobtrusive
+status output, tracked from the active UI state (same APP > NETWORK > DEMO
+ownership as the display, via `signet_ui_get_state()`) and the quiet-mode flag.
+The LED task is independent of the display/main loops, runs every 20 ms,
+uses a fixed 3 KiB stack, and does no dynamic allocation after init. On the
+ESP32-S3 it uses one RMT TX channel at 10 MHz with an 80 µs low reset latch
+(no `led_strip` managed dependency). Init runs near the top of `app_main()`
+so boot status is visible during NVS/config init; a missing, disabled or
+reserved/invalid LED pin logs a warning and boot continues.
+
+| State / mode | Colour & pattern |
+|---|---|
+| BOOT | cool white-blue slow pulse (1.6 s) |
+| SETUP (AP portal) | blue breathing (2.8 s) |
+| WIFI_CONNECTING | amber/yellow pulse (1.0 s) |
+| WIFI_ERROR | red blink (250 ms on / 600 ms period) |
+| READY (Wi-Fi up, VPN off/not needed) | green slow breathing (2.4 s) |
+| VPN_CONNECTING | purple pulse (1.2 s) |
+| VPN_ERROR | red blink (250 ms on / 600 ms period) |
+| ONLINE | green steady |
+| IDLE | dim blue-green slow breathing (3.6 s) |
+| AGENT_WAIT_KEY | amber blink (300 ms on / 1.2 s period) |
+| AGENT_WAIT_TOUCH | magenta fast pulse (0.5 s) |
+| AGENT_SIGNED | green steady |
+| AGENT_ERROR | red blink (200 ms on / 0.5 s period) |
+| OTA_UPDATING | cyan fast pulse (0.45 s) |
+| OTA_SUCCESS | green steady |
+| OTA_ERROR | red fast blink (160 ms on / 0.4 s period) |
+| Quiet mode (overrides state) | very slow, very dim blue-green breathing (5 s) |
+| Custom/unknown state | dim white steady |
+
+Configuration is under `menuconfig` → **Signet One RGB status LED**
+(`components/signet_led/Kconfig`):
+
+- `CONFIG_SIGNET_LED_ENABLED` — enable the status LED (default `y`; `n` omits
+  the RMT channel and task).
+- `CONFIG_SIGNET_LED_GPIO` — LED DIN GPIO (default `48`, the common
+  ESP32-S3-DevKitC-1 v1.0 pin; use `38` for v1.1 and most other DevKitC-1
+  revisions, or the pin from your board's silkscreen). The firmware refuses
+  reserved pins and leaves the LED off with a warning: BOOT/strapping
+  (GPIO0/3/45/46), display SPI (GPIO8-12), USB OTG (GPIO19/20), SPI
+  flash/PSRAM (GPIO26-37), JTAG (GPIO39-42) and UART0 console (GPIO43/44).
+  GPIO48 and GPIO38 are allowed; no display, USB, flash or PSRAM pin is
+  reconfigured.
+- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — hard brightness ceiling in percent
+  (default `15`, range 0-100; `0` is off). All patterns are scaled by this
+  cap so the LED stays a status indicator, not a flashlight.
+- `CONFIG_SIGNET_LED_COLOR_ORDER` — `GRB` (default for WS2812/WS2812B), `RGB`,
+  `BRG`, `BGR`, `RBG` or `GBR`.
+
+Override with `idf.py menuconfig` or by adding values to `sdkconfig.defaults`
+/ a local `sdkconfig` (the latter is ignored by git), for example:
+
+```ini
+CONFIG_SIGNET_LED_GPIO=38
+CONFIG_SIGNET_LED_MAX_BRIGHTNESS=10
+CONFIG_SIGNET_LED_ORDER_RGB=y
+```
+
+Hardware check with a ThinkPad webcam: put the board's LED close to the
+webcam in moderate light and open the camera app (or `ffplay /dev/video0`).
+Power up with no saved config to see a white-blue boot pulse followed by slow
+blue setup breathing; hold BOOT for 3 s or save a Wi-Fi config and reboot to
+observe amber connecting then green READY/ONLINE; after the quiet grace period
+the LED should drop to the very dim slow blue-green breath and wake when a
+YubiKey is attached; trigger an OTA or agent operation for cyan/magenta. If
+the LED is dark or colours look swapped, adjust GPIO, colour order, brightness
+or disable it — failures are non-fatal. The GPIO/order/presence assumptions
+have not yet been verified on the physical board.
 
 ## Provisioning and recovery
 
@@ -439,6 +514,13 @@ curl --fail --cacert ca.pem \
 - `CONFIG_SIGNET_QUIET_GRACE_MS` — quiet-mode idle grace period (60000 ms; `0` disables).
 - `CONFIG_SIGNET_VPN_ENABLED` — compile/advertise VPN support (default y).
 - `CONFIG_SIGNET_DEMO_ENABLED` — built-in UI demo sequence (default y).
+
+## Kconfig highlights (`components/signet_led/Kconfig`)
+
+- `CONFIG_SIGNET_LED_ENABLED` — enable onboard RGB status LED (default y).
+- `CONFIG_SIGNET_LED_GPIO` — status LED GPIO (default 48; reserved pins refused).
+- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — brightness ceiling percent (default 15).
+- `CONFIG_SIGNET_LED_COLOR_ORDER` — WS2812 byte order (default GRB).
 
 ## Kconfig highlights (`components/signet_cert/Kconfig`)
 

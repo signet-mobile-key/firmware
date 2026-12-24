@@ -9,6 +9,7 @@
 #include "signet_agent.h"
 #include "signet_config.h"
 #include "signet_console.h"
+#include "signet_led.h"
 #include "signet_net.h"
 #include "signet_quiet_logic.h"
 #include "signet_ui.h"
@@ -28,6 +29,10 @@ void app_main(void)
     signet_console_init();
     ESP_LOGI(TAG, "Signet One 0.1.0");
     ESP_LOGW(TAG, "display pins and GC9A01 orientation are unverified on hardware");
+
+    /* Start the status LED as early as possible so boot progress is visible
+     * during NVS/config init; failures are logged and non-fatal. */
+    (void)signet_led_init();
 
     esp_err_t err = nvs_flash_init();
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -109,10 +114,12 @@ void app_main(void)
             signet_net_portal_busy(), signet_net_setup_active());
         if (action == SIGNET_QUIET_ACTION_SLEEP) {
             ESP_LOGI(TAG, "entering quiet mode");
+            signet_led_set_quiet(true);
             signet_ui_set_display_enabled(false);
             signet_net_stop_station();
         } else if (action == SIGNET_QUIET_ACTION_WAKE) {
             ESP_LOGI(TAG, "YubiKey attached; leaving quiet mode");
+            signet_led_set_quiet(false);
             signet_ui_set_display_enabled(true);
             portal_seen = signet_net_portal_last_activity_ms();
             if (!signet_net_setup_active()) {

@@ -1,0 +1,55 @@
+menu "Signet One RGB status LED"
+
+    config SIGNET_LED_ENABLED
+        bool "Enable onboard RGB status LED"
+        default y
+        help
+            Drive a single addressable WS2812/WS2812B-compatible RGB LED
+            with the portable status pattern engine. Disable for boards
+            without an LED or to omit the RMT driver channel and task.
+
+    config SIGNET_LED_GPIO
+        int "Status LED GPIO"
+        default 48
+        range 0 48
+        depends on SIGNET_LED_ENABLED
+        help
+            GPIO connected to the onboard RGB LED DIN pin. Common values are
+            GPIO48 (ESP32-S3-DevKitC-1 v1.0) and GPIO38 (v1.1). The firmware
+            refuses pins reserved for BOOT/strapping, the GC9A01 display
+            (GPIO8-12), USB OTG (GPIO19/20), SPI flash/PSRAM (GPIO26-37),
+            JTAG (GPIO39-42) and the UART0 console (GPIO43/44).
+
+    config SIGNET_LED_MAX_BRIGHTNESS
+        int "Status LED maximum brightness (percent)"
+        default 15
+        range 0 100
+        depends on SIGNET_LED_ENABLED
+        help
+            Hard ceiling applied to every status pattern. Keep this low so
+            the LED works as an unobtrusive status indicator rather than a
+            flashlight. 0 turns all output off.
+
+    choice SIGNET_LED_COLOR_ORDER
+        prompt "Status LED colour order"
+        default SIGNET_LED_ORDER_GRB
+        depends on SIGNET_LED_ENABLED
+        help
+            Byte order expected by the LED controller. Most WS2812/WS2812B
+            parts use GRB; some clones and SK6812 variants differ.
+
+        config SIGNET_LED_ORDER_GRB
+            bool "GRB (WS2812 default)"
+        config SIGNET_LED_ORDER_RGB
+            bool "RGB"
+        config SIGNET_LED_ORDER_BRG
+            bool "BRG"
+        config SIGNET_LED_ORDER_BGR
+            bool "BGR"
+        config SIGNET_LED_ORDER_RBG
+            bool "RBG"
+        config SIGNET_LED_ORDER_GBR
+            bool "GBR"
+    endchoice
+
+endmenu
