@@ -68,6 +68,9 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_cert_store.c` — legacy certificate NVS namespace/key preservation.
 - `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
   3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
+- `test_console_ring.c` — serial console ring wrap/overwrite, incremental
+  reads, dropped-byte counts, cap limits, large appends, cursor resync and
+  uint32 cursor wrap.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
   family gating and same-user identity policy.
 - `check_v6_source.py` — source audit that the vendored fork keeps the
@@ -117,12 +120,14 @@ hardware.
 | `components/signet_ui/` | Particle renderer, glyphs, states, ownership, GC9A01 esp_lcd port and public API |
 | `components/signet_config/` | Config validation, JSON, NVS storage (IDF-only `port/signet_config_nvs.c`), secret redaction |
 | `components/signet_net/` | Setup SoftAP/captive DNS/HTTP portal and normal-mode HTTPS portal, tailnet source guard, station Wi-Fi retry/recovery, BOOT watch, network logic |
+| `components/signet_console/` | ESP_LOG vprintf tee, fixed 8 KiB console ring buffer and portable cursor/overwrite logic |
 | `components/signet_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
 | `components/signet_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
 | `components/signet_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
 | `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
 | `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
 | `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-bridge`) |
+| `tools/device_web.py` | Stdlib-only status, web serial console follow and OTA CLI for the portal |
 | `host_tests/` | Portable C host tests, stubs and IPv6 source audit |
 | `scripts/` | ESP-IDF bootstrap, env loader, host test runner, build+merge script |
 
@@ -316,6 +321,110 @@ Patch set highlights:
 - Enforce optional same-user filtering on inbound WireGuard packets using
   strict numeric user-ID equality; ACL filtering still applies.
 - `CONFIG_LWIP_IPV6=y` and control TLS settings are set in `sdkconfig.defaults`.
+
+## Web serial console and OTA
+
+Signet One mirrors its `ESP_LOG` output through the device web portal so
+debugging and firmware updates do not require USB-C. Both the normal-mode
+tailnet HTTPS portal and the local setup portal at `http://192.168.4.1/`
+include a **Serial console** section. It shows the live application console,
+pauses and resumes polling, clears the view without losing the cursor, caps
+the browser output at about 56 KiB, polls about every 750 ms only while the
+page is visible and unpaused, and reloads with a notice if the device reboots
+and the cursor moves backwards. The page uses only the existing script/style
+assets (no inline scripts or styles).
+
+### `GET /api/console`
+
+The endpoint is a read-only mirror of the UART0 `ESP_LOG` stream. It is not a
+shell or command input, and UART input is not exposed.
+
+- `GET /api/console` returns all currently retained console data (initial
+  snapshot).
+- `GET /api/console?after=<decimal uint32 cursor>` returns data after the
+  given cursor. The syntax is strict: empty, non-decimal, overflowing or extra
+  query parameters return `400 Bad Request` with a JSON error.
+- Response body: `Content-Type: text/plain; charset=utf-8`, plain log text,
+  bounded by the ring size. Standard portal security headers are included
+  (`Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, CSP, etc.).
+- Response headers are always present as decimal `uint32` values:
+  - `X-Signet-Console-Cursor`: cursor to pass as `after` on the next request.
+  - `X-Signet-Console-Dropped`: bytes overwritten before the returned data.
+
+Cursor and ring semantics:
+
+- The cursor is a monotonic byte counter modulo 2^32 starting at 0 on each
+  boot. The ring retains the newest 8 KiB and overwrites the oldest output.
+- With no `after`, the response is the full retained snapshot, the cursor is
+  the latest device cursor and dropped is 0.
+- With `after` equal to the latest cursor, the body is empty and dropped is 0.
+- With `after` inside the retained window, only the newer bytes are returned.
+- If `after` is older than the retained window, all retained bytes are returned
+  and `X-Signet-Console-Dropped` reports how many bytes between `after` and the
+  retained window were lost.
+- If `after` is ahead of the latest cursor (for example a page or client keeps
+  a cursor from before a device reboot), the endpoint resynchronises by
+  returning the full retained buffer with the current cursor and dropped 0.
+- Cursors wrap modulo 2^32 after 4 GiB of log output.
+
+Access follows the existing portal request guard: setup requests must arrive
+on the setup access point at `192.168.4.1` from the `192.168.4.0/24` subnet;
+normal requests require the tailnet HTTPS portal, and `web_tailnet_only`
+rejects non-tailnet source addresses. Every console poll records portal
+activity, so quiet mode stays awake while a browser page or `--follow` client
+is polling; closing the page, pausing, or stopping the client lets the quiet
+timer resume.
+
+Capture starts at `signet_console_init()`, the first statement in `app_main()`,
+so the application banner and subsequent application/ESP-IDF `ESP_LOG` output
+are included. Bootloader, ROM and earliest IDF startup logs emitted before
+`app_main()` are unavailable, and panic/reset output is not captured. The tee
+formats each log write into a bounded 256-byte stack buffer, so individual
+formatted writes longer than 255 bytes are truncated in the mirror. The ring
+is RAM-only and clears on every boot.
+
+### `tools/device_web.py`
+
+A stdlib-only helper for status, console streaming and OTA over the portal:
+
+```bash
+python3 tools/device_web.py --base https://mira-one.<tailnet> status
+python3 tools/device_web.py --base https://mira-one.<tailnet> --cafile ca.pem status
+python3 tools/device_web.py --base https://mira-one.<tailnet> console
+python3 tools/device_web.py --base https://mira-one.<tailnet> console --after 0
+python3 tools/device_web.py --base https://mira-one.<tailnet> console --follow --interval 0.75
+python3 tools/device_web.py --base http://192.168.4.1 console
+python3 tools/device_web.py --base https://mira-one.<tailnet> --cafile ca.pem ota build/signet_one-0.1.0.bin
+```
+
+`--base` defaults to `http://192.168.4.1` (setup portal). HTTPS uses the
+system trust store by default; `--cafile PATH` selects a private CA bundle and
+TLS verification is never disabled. `console` prints raw log text to stdout,
+warns on stderr about dropped bytes, and updates its cursor from
+`X-Signet-Console-Cursor`. Without `--follow` it prints one snapshot;
+`--follow` keeps polling, retries transient network errors with backoff and
+exits cleanly on Ctrl-C. `ota` sends the exact image bytes as
+`application/octet-stream` with `X-Signet-Request: 1` and the legacy
+`X-MIRA-Request: 1`, then prints the JSON result or error. No secrets are
+logged.
+
+### OTA and `curl`
+
+`POST /api/ota` remains normal-mode tailnet HTTPS only: it is unavailable on
+the setup portal and requires the existing CSRF headers and
+`Content-Type: application/octet-stream` with an exact decimal
+`Content-Length`. A successful upload writes the next OTA slot and reboots
+the device. Example `curl` calls:
+
+```bash
+curl --fail --cacert ca.pem https://mira-one.<tailnet>/api/console
+curl --fail --cacert ca.pem 'https://mira-one.<tailnet>/api/console?after=0'
+curl --fail --cacert ca.pem \
+  -H 'X-Signet-Request: 1' -H 'X-MIRA-Request: 1' \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @build/signet_one-0.1.0.bin \
+  https://mira-one.<tailnet>/api/ota
+```
 
 ## Kconfig highlights (`components/signet_net/Kconfig`)
 

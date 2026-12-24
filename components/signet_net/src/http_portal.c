@@ -15,6 +15,7 @@
 #include "signet_agent.h"
 #include "signet_cert.h"
 #include "signet_config.h"
+#include "signet_console.h"
 #include "signet_net.h"
 #include "signet_net_logic.h"
 #include "signet_ota_logic.h"
@@ -37,6 +38,9 @@ static const char *TAG = "signet_portal";
 static esp_timer_handle_t s_ota_ui_timer;
 static volatile signet_state_id_t s_ota_prior_state = SIGNET_STATE_ONLINE;
 static uint32_t s_last_activity_ms;
+/* Serial console response staging. The httpd handler stack is 10 KB on HTTPS,
+ * and only one portal server is active at a time. */
+static char s_console_body[SIGNET_CONSOLE_RING_SIZE];
 
 static esp_err_t send_json(httpd_req_t *req, const char *status, const char *body);
 static bool load_cfg(signet_config_t *cfg);
@@ -506,6 +510,60 @@ static esp_err_t scan_post(httpd_req_t *req)
     return e;
 }
 
+static bool parse_decimal_u32(const char *s, uint32_t *out)
+{
+    if (!s || s[0] == '\0' || !out) return false;
+    uint32_t v = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t d = (uint32_t)(*p - '0');
+        if (v > (UINT32_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    *out = v;
+    return true;
+}
+
+/* GET /api/console[?after=<cursor>]: read-only mirror of the ESP_LOG ring.
+ * Returns plain log text plus the next cursor and dropped-byte headers. */
+static esp_err_t console_get(httpd_req_t *req)
+{
+    if (!guard_request(req)) return ESP_OK;
+
+    bool has_after = false;
+    uint32_t after = 0;
+    size_t qlen = httpd_req_get_url_query_len(req);
+    if (qlen > 0) {
+        char query[32];
+        if (qlen >= sizeof query ||
+            httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK ||
+            strncmp(query, "after=", 6) != 0 ||
+            !parse_decimal_u32(query + 6, &after)) {
+            return send_error(req, "invalid cursor");
+        }
+        has_after = true;
+    }
+
+    signet_console_read_t snap;
+    signet_console_read(has_after, after, s_console_body, sizeof s_console_body, &snap);
+
+    char cursor_hdr[16];
+    char dropped_hdr[16];
+    int cn = snprintf(cursor_hdr, sizeof cursor_hdr, "%u", (unsigned)snap.next_cursor);
+    int dn = snprintf(dropped_hdr, sizeof dropped_hdr, "%u", (unsigned)snap.dropped);
+    if (cn < 0 || (size_t)cn >= sizeof cursor_hdr ||
+        dn < 0 || (size_t)dn >= sizeof dropped_hdr) {
+        return send_error(req, "console encoding failed");
+    }
+
+    httpd_resp_set_type(req, "text/plain; charset=utf-8");
+    set_security_headers(req);
+    httpd_resp_set_hdr(req, "X-Signet-Console-Cursor", cursor_hdr);
+    httpd_resp_set_hdr(req, "X-Signet-Console-Dropped", dropped_hdr);
+    if (snap.len == 0) return httpd_resp_send(req, NULL, 0);
+    return httpd_resp_send(req, s_console_body, (ssize_t)snap.len);
+}
+
 static bool parse_decimal_size(const char *s, size_t *out)
 {
     if (!s || s[0] == '\0' || !out) return false;
@@ -820,6 +878,7 @@ static esp_err_t register_portal_routes(httpd_handle_t server, bool normal)
         {"/portal.css", HTTP_GET, asset_handler, false},
         {"/portal.js", HTTP_GET, asset_handler, false},
         {"/api/status", HTTP_GET, status_get, false},
+        {"/api/console", HTTP_GET, console_get, false},
         {"/api/config", HTTP_GET, config_get, false},
         {"/api/config", HTTP_POST, config_post, false},
         {"/api/scan", HTTP_POST, scan_post, false},

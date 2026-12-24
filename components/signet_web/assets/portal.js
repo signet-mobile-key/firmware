@@ -8,6 +8,15 @@
   let loginVisible = false;
   let normalMode = false;
   let statusTimer = null;
+  const CONSOLE_MAX_CHARS = 56 * 1024;
+  const CONSOLE_POLL_MS = 750;
+  const consoleEl = $('console-output');
+  const consoleStatus = $('console-status');
+  const consolePause = $('console-pause');
+  let consoleCursor = null;
+  let consolePaused = false;
+  let consoleTimer = null;
+  let consoleInFlight = false;
 
   function say(text, kind) {
     banner.textContent = text;
@@ -179,6 +188,96 @@
       pollInFlight = false;
     }
   }
+  function setConsoleStatus(text) {
+    consoleStatus.textContent = text;
+  }
+  function parseU32(value) {
+    if (typeof value !== 'string' || !/^[0-9]{1,10}$/.test(value)) return null;
+    const n = Number(value);
+    return Number.isSafeInteger(n) && n <= 0xffffffff ? n : null;
+  }
+  function appendConsole(text) {
+    if (!text) return;
+    const nearBottom = consoleEl.scrollHeight - consoleEl.scrollTop - consoleEl.clientHeight < 32;
+    const previousScroll = consoleEl.scrollTop;
+    const combined = consoleEl.textContent + text;
+    if (combined.length > CONSOLE_MAX_CHARS) {
+      let cut = combined.length - CONSOLE_MAX_CHARS;
+      const nl = combined.indexOf('\n', cut);
+      if (nl >= 0 && nl - cut < 1024) cut = nl + 1;
+      consoleEl.textContent = '[earlier console output truncated]\n' + combined.slice(cut);
+    } else {
+      consoleEl.textContent = combined;
+    }
+    if (nearBottom) consoleEl.scrollTop = consoleEl.scrollHeight;
+    else consoleEl.scrollTop = previousScroll;
+  }
+  function applyConsoleResponse(res, text, sentAfter) {
+    const next = parseU32(res.headers.get('X-Signet-Console-Cursor'));
+    if (next === null) {
+      setConsoleStatus('Console response had an invalid cursor; retrying…');
+      return;
+    }
+    const droppedHeader = parseU32(res.headers.get('X-Signet-Console-Dropped'));
+    const dropped = droppedHeader === null ? 0 : droppedHeader;
+    const movedBack = sentAfter !== null && next !== sentAfter &&
+      ((sentAfter - next) >>> 0) < 0x80000000;
+    if (movedBack) {
+      /* Cursor moved backwards: the device rebooted and restarted the ring. */
+      consoleEl.textContent = '';
+      appendConsole('[console reset: device restarted; reloaded retained output]\n');
+      appendConsole(text || '');
+    } else {
+      if (sentAfter !== null && dropped > 0) {
+        appendConsole('\n[console: ' + dropped + ' earlier bytes were overwritten before they could be read]\n');
+      }
+      appendConsole(text || '');
+    }
+    consoleCursor = next;
+    if (consolePaused) setConsoleStatus('Paused. Log lines stay buffered on the device.');
+    else if (document.hidden) setConsoleStatus('Paused while this tab is hidden.');
+    else setConsoleStatus('Live (cursor ' + next + ').');
+  }
+  function consoleCanPoll() {
+    return !consolePaused && !document.hidden;
+  }
+  function stopConsolePolling() {
+    if (consoleTimer) {
+      clearTimeout(consoleTimer);
+      consoleTimer = null;
+    }
+  }
+  function scheduleConsolePoll(delay) {
+    stopConsolePolling();
+    if (!consoleCanPoll()) return;
+    consoleTimer = setTimeout(pollConsole, delay);
+  }
+  async function pollConsole() {
+    consoleTimer = null;
+    if (!consoleCanPoll() || consoleInFlight) return;
+    consoleInFlight = true;
+    const sentAfter = consoleCursor;
+    try {
+      const path = sentAfter === null ? '/api/console' : '/api/console?after=' + sentAfter;
+      const res = await fetch(path, { cache: 'no-store' });
+      if (!res.ok) {
+        let detail = '';
+        try {
+          const err = await res.json();
+          detail = err && err.error ? ': ' + err.error : '';
+        } catch (e) { detail = ''; }
+        setConsoleStatus('Console request failed (' + res.status + ')' + detail + '; retrying…');
+        return;
+      }
+      const text = await res.text();
+      applyConsoleResponse(res, text, sentAfter);
+    } catch (err) {
+      setConsoleStatus('Console unavailable; retrying…');
+    } finally {
+      consoleInFlight = false;
+      if (consoleCanPoll()) scheduleConsolePoll(CONSOLE_POLL_MS);
+    }
+  }
   async function load() {
     busy(true);
     try {
@@ -317,5 +416,30 @@
       busy(false);
     }
   });
+  consolePause.addEventListener('click', () => {
+    consolePaused = !consolePaused;
+    consolePause.textContent = consolePaused ? 'Resume' : 'Pause';
+    if (consolePaused) {
+      stopConsolePolling();
+      setConsoleStatus('Paused. Log lines stay buffered on the device.');
+    } else {
+      setConsoleStatus('Resuming console…');
+      scheduleConsolePoll(0);
+    }
+  });
+  $('console-clear').addEventListener('click', () => {
+    consoleEl.textContent = '';
+    setConsoleStatus('View cleared; console cursor kept.');
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      stopConsolePolling();
+      if (!consolePaused) setConsoleStatus('Paused while this tab is hidden.');
+    } else if (!consolePaused) {
+      setConsoleStatus('Resuming console…');
+      scheduleConsolePoll(0);
+    }
+  });
   load();
+  scheduleConsolePoll(0);
 })();

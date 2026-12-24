@@ -85,6 +85,17 @@
       </div>
     </form>
 
+    <section id="console-panel">
+      <h2>Serial console</h2>
+      <p class="hint">Live application console output from device start. The device keeps a limited ring buffer and overwrites the oldest lines; this page polls only while open and visible. Access follows the current setup access-point or tailnet rules.</p>
+      <pre id="console-output" class="console-output" aria-live="off"></pre>
+      <div class="actions">
+        <button type="button" id="console-pause" class="secondary">Pause</button>
+        <button type="button" id="console-clear" class="secondary">Clear</button>
+      </div>
+      <p id="console-status" class="hint console-status" role="status">Starting console…</p>
+    </section>
+
     <section id="login-panel" hidden>
       <h2>Browser login</h2>
       <p id="login-status" class="hint" role="status"></p>

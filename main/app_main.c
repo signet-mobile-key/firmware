@@ -8,6 +8,7 @@
 #include "demo.h"
 #include "signet_agent.h"
 #include "signet_config.h"
+#include "signet_console.h"
 #include "signet_net.h"
 #include "signet_quiet_logic.h"
 #include "signet_ui.h"
@@ -24,6 +25,7 @@ static uint32_t monotonic_ms(void)
 
 void app_main(void)
 {
+    signet_console_init();
     ESP_LOGI(TAG, "Signet One 0.1.0");
     ESP_LOGW(TAG, "display pins and GC9A01 orientation are unverified on hardware");
 
