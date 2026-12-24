@@ -192,6 +192,34 @@ bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value,
     return true;
 }
 
+bool signet_portal_console_query(const char *query, bool *has_after, uint32_t *after)
+{
+    if (!has_after || !after) return false;
+    *has_after = false;
+    *after = 0;
+    if (!query || query[0] == '\0') return true;
+    if (strncmp(query, "after=", 6) != 0) return false;
+    const char *p = query + 6;
+    if (*p == '\0') return false;
+    uint32_t v = 0;
+    for (; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        uint32_t d = (uint32_t)(*p - '0');
+        if (v > (UINT32_MAX - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    *has_after = true;
+    *after = v;
+    return true;
+}
+
+bool signet_portal_format_u32(uint32_t value, char *out, size_t cap)
+{
+    if (!out || cap == 0) return false;
+    int n = snprintf(out, cap, "%u", (unsigned)value);
+    return n >= 0 && (size_t)n < cap;
+}
+
 bool signet_portal_origin_matches(const char *origin, const char *host, bool https)
 {
     if (!origin || !host) return false;

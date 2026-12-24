@@ -71,6 +71,8 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_console_ring.c` — serial console ring wrap/overwrite, incremental
   reads, dropped-byte counts, cap limits, large appends, cursor resync and
   uint32 cursor wrap.
+- `test_device_web.py` — CLI base/uint32/header parsing, cursor follow/backoff,
+  broken-pipe handling and OTA request shape.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
   family gating and same-user identity policy.
 - `check_v6_source.py` — source audit that the vendored fork keeps the
@@ -330,9 +332,10 @@ tailnet HTTPS portal and the local setup portal at `http://192.168.4.1/`
 include a **Serial console** section. It shows the live application console,
 pauses and resumes polling, clears the view without losing the cursor, caps
 the browser output at about 56 KiB, polls about every 750 ms only while the
-page is visible and unpaused, and reloads with a notice if the device reboots
-and the cursor moves backwards. The page uses only the existing script/style
-assets (no inline scripts or styles).
+page is visible and unpaused, times out stalled requests after about 5 seconds
+(aborting in-flight requests on pause/hide), and reloads with a notice if the
+device reboots and the cursor moves backwards. The page uses only the existing
+script/style assets (no inline scripts or styles).
 
 ### `GET /api/console`
 
@@ -394,7 +397,7 @@ python3 tools/device_web.py --base https://mira-one.<tailnet> console
 python3 tools/device_web.py --base https://mira-one.<tailnet> console --after 0
 python3 tools/device_web.py --base https://mira-one.<tailnet> console --follow --interval 0.75
 python3 tools/device_web.py --base http://192.168.4.1 console
-python3 tools/device_web.py --base https://mira-one.<tailnet> --cafile ca.pem ota build/signet_one-0.1.0.bin
+python3 tools/device_web.py --base https://mira-one.<tailnet> --cafile ca.pem ota build/signet_one.bin
 ```
 
 `--base` defaults to `http://192.168.4.1` (setup portal). HTTPS uses the
@@ -405,8 +408,11 @@ warns on stderr about dropped bytes, and updates its cursor from
 `--follow` keeps polling, retries transient network errors with backoff and
 exits cleanly on Ctrl-C. `ota` sends the exact image bytes as
 `application/octet-stream` with `X-Signet-Request: 1` and the legacy
-`X-MIRA-Request: 1`, then prints the JSON result or error. No secrets are
-logged.
+`X-MIRA-Request: 1`, then prints the JSON result or error. `ota` uploads the
+app image only (`build/signet_one.bin`), not the merged release image
+(`dist/signet_one-<version>.bin` or `build/signet_one_merged.bin`); the merged
+image is only for browser/Web Serial flashing and has the wrong layout for
+`/api/ota`. No secrets are logged.
 
 ### OTA and `curl`
 
@@ -422,7 +428,7 @@ curl --fail --cacert ca.pem 'https://mira-one.<tailnet>/api/console?after=0'
 curl --fail --cacert ca.pem \
   -H 'X-Signet-Request: 1' -H 'X-MIRA-Request: 1' \
   -H 'Content-Type: application/octet-stream' \
-  --data-binary @build/signet_one-0.1.0.bin \
+  --data-binary @build/signet_one.bin \
   https://mira-one.<tailnet>/api/ota
 ```
 

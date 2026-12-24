@@ -42,6 +42,7 @@ for test_src in "${TESTS[@]}"; do
     -fno-omit-frame-pointer "${INCLUDES[@]}" "$test_src" "${SOURCES[@]}" -o "$exe"
   "$exe"
 done
+python3 "$ROOT/host_tests/test_device_web.py"
 python3 "$ROOT/host_tests/check_nvs_security.py"
 python3 "$ROOT/host_tests/check_ui_stack.py"
 python3 "$ROOT/host_tests/check_boot_ui_owner.py"

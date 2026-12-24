@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -33,6 +34,11 @@ bool signet_portal_origin_matches(const char *origin, const char *host, bool htt
  * present guard header must have value "1", and at least one must be present. */
 bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value,
                                       bool has_legacy, const char *legacy_value);
+
+/* Validate the optional /api/console query string (empty or
+ * "after=<decimal uint32>") and format decimal uint32 response headers. */
+bool signet_portal_console_query(const char *query, bool *has_after, uint32_t *after);
+bool signet_portal_format_u32(uint32_t value, char *out, size_t cap);
 
 static inline void signet_portal_secure_zero(void *p, size_t n)
 {

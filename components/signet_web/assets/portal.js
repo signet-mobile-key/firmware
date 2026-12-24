@@ -10,6 +10,7 @@
   let statusTimer = null;
   const CONSOLE_MAX_CHARS = 56 * 1024;
   const CONSOLE_POLL_MS = 750;
+  const CONSOLE_FETCH_TIMEOUT_MS = 5000;
   const consoleEl = $('console-output');
   const consoleStatus = $('console-status');
   const consolePause = $('console-pause');
@@ -17,6 +18,7 @@
   let consolePaused = false;
   let consoleTimer = null;
   let consoleInFlight = false;
+  let consoleController = null;
 
   function say(text, kind) {
     banner.textContent = text;
@@ -247,6 +249,13 @@
       consoleTimer = null;
     }
   }
+  function abortConsoleFetch() {
+    if (consoleController) {
+      const controller = consoleController;
+      consoleController = null;
+      controller.abort();
+    }
+  }
   function scheduleConsolePoll(delay) {
     stopConsolePolling();
     if (!consoleCanPoll()) return;
@@ -254,12 +263,26 @@
   }
   async function pollConsole() {
     consoleTimer = null;
-    if (!consoleCanPoll() || consoleInFlight) return;
+    if (!consoleCanPoll()) return;
+    if (consoleInFlight) {
+      /* A poll is already running; keep a retry timer alive in case its
+       * settlement callback is delayed, while its finally also reschedules. */
+      scheduleConsolePoll(CONSOLE_POLL_MS);
+      return;
+    }
     consoleInFlight = true;
     const sentAfter = consoleCursor;
+    const controller = new AbortController();
+    consoleController = controller;
+    let timedOut = false;
+    const timeoutTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, CONSOLE_FETCH_TIMEOUT_MS);
     try {
       const path = sentAfter === null ? '/api/console' : '/api/console?after=' + sentAfter;
-      const res = await fetch(path, { cache: 'no-store' });
+      const res = await fetch(path, { cache: 'no-store', signal: controller.signal });
+      if (!consoleCanPoll() || controller.signal.aborted) return;
       if (!res.ok) {
         let detail = '';
         try {
@@ -270,10 +293,15 @@
         return;
       }
       const text = await res.text();
+      if (controller.signal.aborted) return;
       applyConsoleResponse(res, text, sentAfter);
     } catch (err) {
-      setConsoleStatus('Console unavailable; retrying…');
+      if (!consoleCanPoll() || (!timedOut && controller.signal.aborted)) return;
+      setConsoleStatus(timedOut ? 'Console request timed out; retrying…'
+        : 'Console unavailable; retrying…');
     } finally {
+      clearTimeout(timeoutTimer);
+      if (consoleController === controller) consoleController = null;
       consoleInFlight = false;
       if (consoleCanPoll()) scheduleConsolePoll(CONSOLE_POLL_MS);
     }
@@ -421,6 +449,7 @@
     consolePause.textContent = consolePaused ? 'Resume' : 'Pause';
     if (consolePaused) {
       stopConsolePolling();
+      abortConsoleFetch();
       setConsoleStatus('Paused. Log lines stay buffered on the device.');
     } else {
       setConsoleStatus('Resuming console…');
@@ -434,6 +463,7 @@
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
       stopConsolePolling();
+      abortConsoleFetch();
       if (!consolePaused) setConsoleStatus('Paused while this tab is hidden.');
     } else if (!consolePaused) {
       setConsoleStatus('Resuming console…');

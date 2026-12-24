@@ -510,20 +510,6 @@ static esp_err_t scan_post(httpd_req_t *req)
     return e;
 }
 
-static bool parse_decimal_u32(const char *s, uint32_t *out)
-{
-    if (!s || s[0] == '\0' || !out) return false;
-    uint32_t v = 0;
-    for (const char *p = s; *p; p++) {
-        if (*p < '0' || *p > '9') return false;
-        uint32_t d = (uint32_t)(*p - '0');
-        if (v > (UINT32_MAX - d) / 10u) return false;
-        v = v * 10u + d;
-    }
-    *out = v;
-    return true;
-}
-
 /* GET /api/console[?after=<cursor>]: read-only mirror of the ESP_LOG ring.
  * Returns plain log text plus the next cursor and dropped-byte headers. */
 static esp_err_t console_get(httpd_req_t *req)
@@ -537,11 +523,9 @@ static esp_err_t console_get(httpd_req_t *req)
         char query[32];
         if (qlen >= sizeof query ||
             httpd_req_get_url_query_str(req, query, sizeof query) != ESP_OK ||
-            strncmp(query, "after=", 6) != 0 ||
-            !parse_decimal_u32(query + 6, &after)) {
+            !signet_portal_console_query(query, &has_after, &after)) {
             return send_error(req, "invalid cursor");
         }
-        has_after = true;
     }
 
     signet_console_read_t snap;
@@ -549,10 +533,8 @@ static esp_err_t console_get(httpd_req_t *req)
 
     char cursor_hdr[16];
     char dropped_hdr[16];
-    int cn = snprintf(cursor_hdr, sizeof cursor_hdr, "%u", (unsigned)snap.next_cursor);
-    int dn = snprintf(dropped_hdr, sizeof dropped_hdr, "%u", (unsigned)snap.dropped);
-    if (cn < 0 || (size_t)cn >= sizeof cursor_hdr ||
-        dn < 0 || (size_t)dn >= sizeof dropped_hdr) {
+    if (!signet_portal_format_u32(snap.next_cursor, cursor_hdr, sizeof cursor_hdr) ||
+        !signet_portal_format_u32(snap.dropped, dropped_hdr, sizeof dropped_hdr)) {
         return send_error(req, "console encoding failed");
     }
 

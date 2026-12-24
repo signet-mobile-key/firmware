@@ -8,6 +8,7 @@ Stdlib only. TLS certificate and hostname verification stay enabled; use
 import argparse
 import json
 import math
+import os
 import ssl
 import sys
 import time
@@ -75,6 +76,40 @@ def do_request(opener, url, method="GET", data=None, headers=None, timeout=GET_T
     return opener.open(req, timeout=timeout)
 
 
+def cursor_moved_backwards(previous, current):
+    if previous is None or current == previous:
+        return False
+    return ((previous - current) & 0xFFFFFFFF) < 0x80000000
+
+
+def next_backoff(delay, interval):
+    return min(max(delay * 2, interval), MAX_BACKOFF)
+
+
+def silence_stdout():
+    """Redirect stdout to /dev/null after the consumer closes the pipe."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        finally:
+            os.close(devnull)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def write_stdout(text):
+    if not text:
+        return True
+    try:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+        return True
+    except BrokenPipeError:
+        silence_stdout()
+        return False
+
+
 def decode_json_text(raw):
     text = raw.decode("utf-8", errors="replace")
     try:
@@ -94,8 +129,14 @@ def describe_http_error(exc):
     return f"{prefix}:\n{detail}" if detail else prefix
 
 
-def print_json_response(raw, stream=sys.stdout):
-    print(decode_json_text(raw), file=stream)
+def print_json_response(raw, stream=None):
+    if stream is None:
+        stream = sys.stdout
+    text = decode_json_text(raw)
+    if stream is sys.stdout:
+        write_stdout(text + "\n")
+    else:
+        print(text, file=stream)
 
 
 def cmd_status(opener, base):
@@ -142,9 +183,8 @@ def cmd_console(opener, base, after):
         print("device_web: console failed: missing or invalid cursor header", file=sys.stderr)
         return 1
     warn_dropped(dropped)
-    if text:
-        sys.stdout.write(text)
-        sys.stdout.flush()
+    if text and not write_stdout(text):
+        return 0
     return 0
 
 
@@ -164,7 +204,7 @@ def cmd_console_follow(opener, base, after, interval):
                 print(f"device_web: console server error: {describe_http_error(exc)}; "
                       f"retrying in {retry_delay:.2f}s", file=sys.stderr)
                 time.sleep(retry_delay)
-                retry_delay = min(max(retry_delay * 2, interval), MAX_BACKOFF)
+                retry_delay = next_backoff(retry_delay, interval)
                 continue
             except ValueError as exc:
                 print(f"device_web: console failed: {exc}", file=sys.stderr)
@@ -173,22 +213,23 @@ def cmd_console_follow(opener, base, after, interval):
                 print(f"device_web: console unavailable: {exc}; "
                       f"retrying in {retry_delay:.2f}s", file=sys.stderr)
                 time.sleep(retry_delay)
-                retry_delay = min(max(retry_delay * 2, interval), MAX_BACKOFF)
+                retry_delay = next_backoff(retry_delay, interval)
                 continue
 
-            if cursor is not None and next_cursor != cursor and \
-                    ((cursor - next_cursor) & 0xFFFFFFFF) < 0x80000000:
+            if cursor_moved_backwards(cursor, next_cursor):
                 print("device_web: warning: console cursor moved backwards; device may have restarted",
                       file=sys.stderr)
             warn_dropped(dropped)
-            if text:
-                sys.stdout.write(text)
-                sys.stdout.flush()
+            if text and not write_stdout(text):
+                return 0
             cursor = next_cursor
             retry_delay = interval
             time.sleep(interval)
     except KeyboardInterrupt:
         return 130
+    except BrokenPipeError:
+        silence_stdout()
+        return 0
 
 
 def cmd_ota(opener, base, image):
@@ -245,8 +286,20 @@ def main(argv=None):
     p_console.add_argument("--interval", type=positive_float, default=DEFAULT_INTERVAL,
                            metavar="SEC", help="follow poll interval (default: %(default)s)")
 
-    p_ota = sub.add_parser("ota", help="POST a firmware image to /api/ota")
-    p_ota.add_argument("image", metavar="IMAGE", help="firmware image file")
+    p_ota = sub.add_parser(
+        "ota",
+        help="POST an app image to /api/ota",
+        description="Upload an ESP-IDF app image to /api/ota.",
+        epilog=("Use the app image only (build/signet_one.bin), not the merged "
+                "release image (dist/signet_one-<version>.bin or "
+                "build/signet_one_merged.bin). The merged image is only for "
+                "browser/Web Serial flashing and has the wrong layout for /api/ota."),
+    )
+    p_ota.add_argument(
+        "image",
+        metavar="IMAGE",
+        help="app image file (build/signet_one.bin), not the merged release image",
+    )
 
     args = parser.parse_args(argv)
     base = normalize_base(args.base)
@@ -258,14 +311,18 @@ def main(argv=None):
         print(f"device_web: cannot load CA file: {exc}", file=sys.stderr)
         return 2
 
-    if args.command == "status":
-        return cmd_status(opener, base)
-    if args.command == "console":
-        if args.follow:
-            return cmd_console_follow(opener, base, args.after, args.interval)
-        return cmd_console(opener, base, args.after)
-    if args.command == "ota":
-        return cmd_ota(opener, base, args.image)
+    try:
+        if args.command == "status":
+            return cmd_status(opener, base)
+        if args.command == "console":
+            if args.follow:
+                return cmd_console_follow(opener, base, args.after, args.interval)
+            return cmd_console(opener, base, args.after)
+        if args.command == "ota":
+            return cmd_ota(opener, base, args.image)
+    except BrokenPipeError:
+        silence_stdout()
+        return 0
     return 2
 
 

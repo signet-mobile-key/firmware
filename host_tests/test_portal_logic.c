@@ -109,6 +109,48 @@ static void test_origin_matches_host(void)
     CHECK(!signet_portal_origin_matches("http://signet.example", "", false));
 }
 
+
+static void test_console_query_and_header_format(void)
+{
+    bool has_after = true;
+    uint32_t after = 99;
+    CHECK(signet_portal_console_query(NULL, &has_after, &after));
+    CHECK(!has_after && after == 0);
+    CHECK(signet_portal_console_query("", &has_after, &after));
+    CHECK(!has_after && after == 0);
+    CHECK(signet_portal_console_query("after=0", &has_after, &after));
+    CHECK(has_after && after == 0);
+    CHECK(signet_portal_console_query("after=00042", &has_after, &after));
+    CHECK(has_after && after == 42);
+    CHECK(signet_portal_console_query("after=4294967295", &has_after, &after));
+    CHECK(has_after && after == UINT32_MAX);
+
+    CHECK(!signet_portal_console_query("after=", &has_after, &after));
+    CHECK(!signet_portal_console_query("after", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=-1", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=+1", &has_after, &after));
+    CHECK(!signet_portal_console_query("after= 1", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=1 ", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=0x10", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=4294967296", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=999999999999999999999", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=1&x=2", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=1&after=2", &has_after, &after));
+    CHECK(!signet_portal_console_query("before=1", &has_after, &after));
+    CHECK(!signet_portal_console_query("after=1", NULL, &after));
+    CHECK(!signet_portal_console_query("after=1", &has_after, NULL));
+
+    char hdr[16];
+    CHECK(signet_portal_format_u32(0, hdr, sizeof hdr));
+    CHECK(strcmp(hdr, "0") == 0);
+    CHECK(signet_portal_format_u32(UINT32_MAX, hdr, sizeof hdr));
+    CHECK(strcmp(hdr, "4294967295") == 0);
+    char short_hdr[4];
+    CHECK(!signet_portal_format_u32(1000, short_hdr, sizeof short_hdr));
+    CHECK(!signet_portal_format_u32(1, hdr, 0));
+    CHECK(!signet_portal_format_u32(1, NULL, sizeof hdr));
+}
+
 int main(void)
 {
     RUN_TEST(test_builder_truncation_fails_without_underflow);
@@ -116,6 +158,7 @@ int main(void)
     RUN_TEST(test_content_type_json);
     RUN_TEST(test_request_guard_accepts_signet_and_legacy_headers);
     RUN_TEST(test_origin_matches_host);
+    RUN_TEST(test_console_query_and_header_format);
     printf("test_portal_logic: all tests passed\n");
     return 0;
 }
