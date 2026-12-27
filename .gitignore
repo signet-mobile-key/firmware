@@ -1,5 +1,6 @@
 # ESP-IDF build outputs and generated configuration
 /build/
+/build-*/
 /sdkconfig
 /sdkconfig.old
 /managed_components/
@@ -7,6 +8,9 @@
 # Host tooling caches
 __pycache__/
 *.pyc
+
+# Local agent working notes and reports
+/.superpowers/
 
 # OS metadata
 .DS_Store

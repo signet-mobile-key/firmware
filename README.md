@@ -15,14 +15,15 @@ ACME HTTPS config UI for the node's MagicDNS name.
 
 ## Repositories
 
-Signet One is split into four local repositories: `esp32_case` (enclosure and
-CAD), `esp32_firmware` (this repository), `esp32_site` (static site and
-browser flasher), and `signet-bridge` (standalone host SSH-agent bridge and
-macOS askpass particle UI). The site repository imports `dist/` from this repo
-when building; no built firmware binary is committed there. Host bridge code
-lives only in `signet-bridge/tools/signet_ssh_agent_bridge/` and
-`signet-bridge/tools/signet_askpass/`; firmware tests are self-contained and do
-not require Rust/cargo or Swift.
+Signet One is split into component repositories: `firmware` (this repository),
+`webpage` (static site and browser flasher), `case` (frozen enclosure and CAD),
+`hardware` (custom PCB and hardware-specific enclosure sources), and
+`signet-companion` (standalone host SSH-agent bridge and macOS askpass particle
+UI). The site repository imports `dist/` from this repo when building; no built
+firmware binary is committed there. Host bridge code lives only in
+`signet-companion/tools/signet_ssh_agent_bridge/` and
+`signet-companion/tools/signet_askpass/`; firmware tests are self-contained and
+do not require Rust/cargo or Swift.
 
 ## Requirements and toolchain
 
@@ -46,10 +47,27 @@ Run from this repository root:
 
 ```bash
 bash scripts/fw_test.sh    # host C tests with ASan/UBSan + NVS config audit
+python3 host_tests/check_v6_source.py  # vendored MicroLink source audit
 bash scripts/fw_build.sh   # IDF build + merge-bin + dist/ manifest for the site repo
 make fw-test               # convenience target for the host tests
 make fw-build              # convenience target for the firmware build
 ```
+
+### Continuous integration and dependency updates
+
+`.github/workflows/ci.yml` runs on pushes to `main` and `repo-structure/**`,
+pull requests, and manual dispatch.
+It runs the host test suite, the vendored MicroLink source audit, and a check
+that no generated artifacts or ESP-IDF build outputs are tracked. It does not
+install ESP-IDF or build a firmware image, so the full ESP-IDF v5.5.7 build is
+still verified locally with `bash scripts/fw_build.sh`.
+
+`.github/dependabot.yml` enables weekly Dependabot updates for GitHub Actions
+and for pip manifests. The current Python tests and tools use only the standard
+library, so no `requirements.txt` is tracked yet. ESP-IDF itself (pinned in
+`scripts/setup_esp_idf.sh` and `dependencies.lock`) and the ESP-IDF Component
+Manager entries in `idf_component.yml` / `dependencies.lock` are reviewed and
+updated manually rather than by Dependabot.
 
 Kconfig symbols were renamed from `CONFIG_MIRA_*` to `CONFIG_SIGNET_*` in the
 Signet One rebrand. Delete any local ignored `sdkconfig` before building (or
@@ -131,7 +149,7 @@ hardware.
 | `components/signet_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
 | `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
 | `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
-| `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-bridge`) |
+| `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-companion`) |
 | `tools/device_web.py` | Stdlib-only status, web serial console follow and OTA CLI for the portal |
 | `host_tests/` | Portable C host tests, stubs and IPv6 source audit |
 | `scripts/` | ESP-IDF bootstrap, env loader, host test runner, build+merge script |

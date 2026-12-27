@@ -4,7 +4,7 @@
 Pass `--check` to verify that the committed
 `components/signet_ui/glyphs/signet_glyphs.h` matches the firmware mask sources
 without modifying anything. Host askpass Swift metadata lives in the separate
-`signet-bridge` repository and is not generated or checked here.
+`signet-companion` repository and is not generated or checked here.
 """
 from __future__ import annotations
 

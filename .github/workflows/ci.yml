@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "repo-structure/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-checks:
+    name: Host tests and source audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Run host tests
+        run: bash scripts/fw_test.sh
+
+      - name: Run vendored MicroLink source audit
+        run: python3 host_tests/check_v6_source.py
+
+      - name: Reject tracked firmware build artifacts
+        run: |
+          set -euo pipefail
+          tracked="$(git ls-files)"
+          bad_ext="$(printf '%s\n' "$tracked" | grep -Ei '\.(bin|elf|map|a|o|so|zip|tar|gz|png|jpe?g|webp|mp4|webm|pdf|stl|3mf)$' || true)"
+          bad_dir="$(printf '%s\n' "$tracked" | grep -E '(^|/)(build|build-[^/]*|dist|managed_components)/|(^|/)sdkconfig($|\.old$)' || true)"
+          if [ -n "$bad_ext" ] || [ -n "$bad_dir" ]; then
+            echo "Tracked build artifacts or generated files detected:" >&2
+            [ -z "$bad_ext" ] || printf '%s\n' "$bad_ext" >&2
+            [ -z "$bad_dir" ] || printf '%s\n' "$bad_dir" >&2
+            exit 1
+          fi
