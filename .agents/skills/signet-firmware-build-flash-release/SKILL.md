@@ -1,0 +1,76 @@
+---
+name: signet-firmware-build-flash-release
+description: Use when installing ESP-IDF, building the Signet One firmware image/manifest, flashing ESP32-S3 over USB-Serial/JTAG, or preparing and verifying a tagged firmware release.
+---
+
+# Build, flash, and release firmware
+
+## Overview
+
+Pinned toolchain: ESP-IDF **v5.5.7**, target ESP32-S3, 4 MB flash, no-PSRAM
+build. `scripts/fw_build.sh` emits the merged browser-flash image and site
+manifest under ignored `dist/`. Releases are tag-driven and public.
+
+## Build workflow
+
+```bash
+bash scripts/setup_esp_idf.sh   # installs v5.5.7 + esp32s3 tools; idempotent
+make fw-test                    # host tests/audits must pass first
+make fw-build                   # build + merge-bin + dist/manifest.json
+```
+
+Verify `version.txt` matches the output:
+- `dist/signet_one-<version>.bin` (merged image, flash offset 0)
+- `dist/manifest.json` names that exact file, offset `0`, `chipFamily`
+  `ESP32-S3`, `name` `Signet One`.
+
+Do not commit `build/`, `dist/`, `sdkconfig`, `managed_components/`, or
+machine-specific `scripts/idf_env.sh`/paths.
+
+## Flashing safety (ESP32-S3 Signet One)
+
+- Board uses internal USB-Serial/JTAG (`303a:1001`, `/dev/ttyACM*`), not USB-UART
+  bridge. Identify port by `/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_*`
+  because `/dev/ttyACM0/1` can renumber.
+- Downloader/reset via esptool USB flags, typically:
+  `esptool --port <port> --before usb-reset --after hard-reset chip-id`
+  (v4: `--before usb_reset --after hard_reset chip_id`). In containers without
+  USB descriptors pass `--before usb-reset` explicitly.
+- Return to firmware with a reset pulse: DTR false/idle, RTS asserted ~0.2 s,
+  RTS released, wait ~0.2 s for re-enumeration. If stuck in download mode use
+  `--after watchdog-reset`.
+- Do not use classic UART DTR/RTS timing, require button timing, or blame user
+  button presses. Documented BOOT recovery hold is 8 s if ever needed.
+- Use normal generated bootloader/partition/app images for esptool; the merged
+  `dist/signet_one-<version>.bin` is for Web Serial/browser flashing at offset
+  `0`, not for writing at `0x10000`.
+
+## Release workflow
+
+1. Confirm clean commit, `make fw-test` passes, version/tag match
+   (`version.txt` `0.1.0` ↔ tag `v0.1.0`), and any intended changes are on the
+   published branch.
+2. Owner-coordinated tag (do not push unless explicitly asked):
+
+   ```bash
+   git tag -a v0.1.0 -m "Firmware v0.1.0"
+   git push origin v0.1.0
+   ```
+
+3. Workflow `.github/workflows/release.yml` runs tags `v*` or manual dispatch:
+   checks tag/commit, runs host tests + MicroLink audit, installs ESP-IDF
+   v5.5.7, runs `scripts/fw_build.sh`, verifies manifest/bin, and publishes
+   public release assets `manifest.json` and `signet_one-0.1.0.bin` using
+   built-in `GITHUB_TOKEN` (no custom secret).
+4. Confirm release assets exist before website deploy; website
+   `config/releases.json` pins the tag/assets and must be updated together for
+   a version bump.
+5. Validate workflow edits with YAML parsing and `bash -n` on shell blocks.
+
+## Guardrails
+
+- Never commit release binaries/manifests or secrets.
+- Never claim physical hardware, radio, display, security, or browser flashing
+  verification without actual results.
+- Repository uses SHA-256 Git objects and `actions/checkout@v6`; never push old
+  backup refs/rewrite history.
