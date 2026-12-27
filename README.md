@@ -69,6 +69,40 @@ library, so no `requirements.txt` is tracked yet. ESP-IDF itself (pinned in
 Manager entries in `idf_component.yml` / `dependencies.lock` are reviewed and
 updated manually rather than by Dependabot.
 
+### Firmware releases
+
+`.github/workflows/release.yml` runs on pushes of tags matching `v*` and on
+manual `workflow_dispatch`. It validates that the tag matches `version.txt`
+(`v<version>`, currently `v0.1.0`), runs the host tests and vendored MicroLink
+source audit, installs ESP-IDF v5.5.7 through `scripts/setup_esp_idf.sh`, and
+builds with `scripts/fw_build.sh`. It then verifies `dist/manifest.json` names
+`signet_one-<version>.bin` at offset `0` for `ESP32-S3` and publishes a GitHub
+Release with exactly these two assets:
+
+- `manifest.json`
+- `signet_one-<version>.bin` (for `version.txt` `0.1.0`,
+  `signet_one-0.1.0.bin`)
+
+These names match the website's pinned `config/releases.json` entry
+(`v0.1.0`). For a manual dispatch, the workflow derives the release tag from
+`version.txt` and targets the dispatched commit (creating the tag if needed).
+
+Release preparation requires the project owner to create the private
+`signet-mobile-key/firmware` repository and enable GitHub Actions. The workflow
+declares `permissions: contents: write` and uses the automatic `GITHUB_TOKEN`
+to create or update the release, so no firmware-repository secret is required.
+Release steps after merging to `main`:
+
+1. Confirm `version.txt` contains the release version and update the website's
+   `config/releases.json` pin when the version changes.
+2. Push the matching tag, for example `git tag v0.1.0 && git push origin v0.1.0`,
+   or run the `Release firmware` workflow manually from the Actions UI.
+3. Confirm both release assets are attached and downloadable by the website
+   workflow, which needs a project-owner-created fine-grained read-only
+   contents token stored as `SIGNET_RELEASE_TOKEN` in the website repository.
+
+Build outputs remain ignored in `dist/` and are never committed.
+
 Kconfig symbols were renamed from `CONFIG_MIRA_*` to `CONFIG_SIGNET_*` in the
 Signet One rebrand. Delete any local ignored `sdkconfig` before building (or
 rename custom overrides in a hand-maintained config) so ESP-IDF regenerates
