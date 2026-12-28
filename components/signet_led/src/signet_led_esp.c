@@ -38,7 +38,7 @@ static rmt_encoder_handle_t s_encoder;
 static rmt_symbol_word_t s_frame[LED_SYMBOLS];
 static bool s_started;
 static bool s_tx_error_logged;
-static uint8_t s_max_brightness;
+static volatile uint8_t s_max_brightness;
 #endif
 
 static volatile bool s_quiet;
@@ -94,9 +94,11 @@ static void led_task(void *arg)
     for (;;) {
         uint32_t now_ms = (uint32_t)(esp_timer_get_time() / 1000LL);
         bool quiet = __atomic_load_n(&s_quiet, __ATOMIC_ACQUIRE);
+        uint8_t max_brightness =
+            __atomic_load_n(&s_max_brightness, __ATOMIC_ACQUIRE);
         signet_state_id_t state = signet_ui_get_state();
         uint8_t rgb[3];
-        signet_led_render_state(state, quiet, now_ms, s_max_brightness, rgb);
+        signet_led_render_state(state, quiet, now_ms, max_brightness, rgb);
 
         if (!have_last || rgb[0] != last[0] || rgb[1] != last[1] ||
             rgb[2] != last[2]) {
@@ -132,8 +134,10 @@ esp_err_t signet_led_init(void)
     if (s_started)
         return ESP_OK;
 
-    s_max_brightness =
-        signet_led_brightness_from_percent(CONFIG_SIGNET_LED_MAX_BRIGHTNESS);
+    __atomic_store_n(
+        &s_max_brightness,
+        signet_led_brightness_from_percent(CONFIG_SIGNET_LED_MAX_BRIGHTNESS),
+        __ATOMIC_RELEASE);
 
     if (!signet_led_gpio_safe(CONFIG_SIGNET_LED_GPIO)) {
         ESP_LOGW(TAG, "GPIO%d is reserved or invalid for the status LED; disabled",
@@ -202,4 +206,17 @@ void signet_led_set_quiet(bool quiet)
 bool signet_led_is_quiet(void)
 {
     return __atomic_load_n(&s_quiet, __ATOMIC_ACQUIRE);
+}
+
+void signet_led_set_brightness_percent(unsigned percent)
+{
+#if CONFIG_SIGNET_LED_ENABLED
+    if (percent > 100u)
+        percent = 100u;
+    __atomic_store_n(&s_max_brightness,
+                     signet_led_brightness_from_percent(percent),
+                     __ATOMIC_RELEASE);
+#else
+    (void)percent;
+#endif
 }

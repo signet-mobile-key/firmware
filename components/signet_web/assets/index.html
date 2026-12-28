@@ -7,20 +7,30 @@
   <link rel="stylesheet" href="/portal.css">
 </head>
 <body>
-  <main>
-    <header>
-      <div class="eye" aria-hidden="true"></div>
-      <div>
+  <header class="site-header">
+    <div class="header-inner wrap">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
         <h1>Signet One</h1>
-        <p class="sub"><span id="mode-label">Local setup</span> · firmware <span id="version">…</span></p>
       </div>
-    </header>
+      <div class="header-tools">
+        <p class="sub"><span id="mode-label">Local setup</span> · firmware <span id="version">…</span></p>
+        <nav class="header-nav" aria-label="Primary">
+          <a href="/api">API playground</a>
+        </nav>
+      </div>
+    </div>
+  </header>
 
+  <main class="wrap">
     <div id="banner" class="banner" role="status">Loading…</div>
     <p id="setup-notice" class="notice">This access point uses the public default passphrase until you have configured the device. Only connect from a trusted place. The AP and page close after saving a pre-authentication configuration, after a browser login completes, or after 10 minutes without saving.</p>
 
-    <section id="node-panel">
-      <h2>Node</h2>
+    <section id="node-panel" class="card">
+      <div class="panel-head">
+        <h2>Node</h2>
+        <span class="eyebrow">Identity</span>
+      </div>
       <p class="hint">Full Headscale / Tailscale MagicDNS hostname</p>
       <p id="node-fqdn" class="hostname">Not available yet</p>
       <p id="cert-status" class="hint"></p>
@@ -28,8 +38,11 @@
     </section>
 
     <form id="form" autocomplete="off">
-      <section>
-        <h2>Wi-Fi <small>priority order</small></h2>
+      <section class="card">
+        <div class="panel-head">
+          <h2>Wi-Fi <small>priority order</small></h2>
+          <span class="eyebrow">Network</span>
+        </div>
         <div class="row wifi-row">
           <p class="hint wifi-intro">Networks are tried from top to bottom. Passwords are never shown again after saving; leave a saved password blank to keep it.</p>
           <div class="wifi-actions">
@@ -44,8 +57,11 @@
         <input id="hostname" name="hostname" maxlength="32" pattern="[A-Za-z0-9-]+" required>
       </section>
 
-      <section>
-        <h2>VPN <small>optional</small></h2>
+      <section class="card">
+        <div class="panel-head">
+          <h2>VPN <small>optional</small></h2>
+          <span class="eyebrow">Connectivity</span>
+        </div>
         <label class="check"><input id="vpn_enabled" name="vpn_enabled" type="checkbox"> Enable Tailscale / Headscale</label>
         <label for="vpn_type">Server type</label>
         <select id="vpn_type" name="vpn_type">
@@ -71,8 +87,11 @@
         <p class="hint">Dual-stack and IPv4-only servers work normally. IPv6-only Headscale control, DERP and tunnel are supported; direct IPv6 peer paths fall back to DERP.</p>
       </section>
 
-      <section>
-        <h2>HTTPS &amp; access</h2>
+      <section class="card">
+        <div class="panel-head">
+          <h2>HTTPS &amp; access</h2>
+          <span class="eyebrow">Security</span>
+        </div>
         <label class="check"><input id="web_https" name="web_https" type="checkbox"> Request HTTPS certificate and serve the config UI over HTTPS</label>
         <p class="hint">Requests an ACME DNS-01 certificate for the node's MagicDNS name. The control server must advertise <code>CertDomains</code> and support <code>/machine/set-dns</code> (Headscale 0.30+ with <code>dns.certificates.enabled</code> and <code>dns.challenge.provider</code>, or Tailscale <code>ts.net</code>). The certificate and private key are stored unencrypted in flash and are reused later by the application. If this is off, the normal-mode config UI is not served over HTTPS.</p>
         <label class="check"><input id="web_tailnet_only" name="web_tailnet_only" type="checkbox"> Only expose web interface to tailnet</label>
@@ -81,14 +100,41 @@
         <p class="hint">Enforced on inbound IPv4 and IPv6 tailnet packets before the tailnet ACL; the ACL still applies. Tagged peers and peers with unknown identity are denied while this is on.</p>
       </section>
 
+      <section class="card" id="display-panel">
+        <div class="panel-head">
+          <h2>Device &amp; display</h2>
+          <span class="eyebrow">Presentation</span>
+        </div>
+        <div class="field">
+          <div class="field-head">
+            <label for="led_brightness">Status LED brightness</label>
+            <span class="value-readout"><output id="led_brightness_value" for="led_brightness">15</output><span aria-hidden="true">%</span></span>
+          </div>
+          <input id="led_brightness" name="led_brightness" type="range" min="0" max="100" step="1" value="15">
+          <p class="hint">Scales every status LED pattern. 0 turns the LED output off.</p>
+        </div>
+
+        <label class="check" for="quiet_enabled"><input id="quiet_enabled" name="quiet_enabled" type="checkbox" checked> Enable display quiet mode</label>
+        <p class="hint">Quiet turns off only the display after inactivity; Wi-Fi, VPN, and the HTTPS portal stay online. USB activity, portal use, or setup wake the display.</p>
+
+        <div id="quiet-grace-field" class="field quiet-grace">
+          <label for="quiet_grace_seconds">Quiet grace period <small>seconds of inactivity</small></label>
+          <input id="quiet_grace_seconds" name="quiet_grace_seconds" type="number" min="5" max="86400" step="1" value="60" inputmode="numeric">
+          <p class="hint">Allowed range 5–86400 seconds. Disabled while quiet mode is off.</p>
+        </div>
+      </section>
+
       <div class="actions">
         <button type="submit" id="save">Save configuration</button>
         <button type="button" id="reboot" class="secondary">Reboot without saving</button>
       </div>
     </form>
 
-    <section id="console-panel">
-      <h2>Serial console</h2>
+    <section id="console-panel" class="card">
+      <div class="panel-head">
+        <h2>Serial console</h2>
+        <span class="eyebrow">Diagnostics</span>
+      </div>
       <p class="hint">Live application console output from device start. The device keeps a limited ring buffer and overwrites the oldest lines; this page polls only while open and visible. Access follows the current setup access-point or tailnet rules.</p>
       <pre id="console-output" class="console-output" aria-live="off"></pre>
       <div class="actions">
@@ -98,8 +144,11 @@
       <p id="console-status" class="hint console-status" role="status">Starting console…</p>
     </section>
 
-    <section id="login-panel" hidden>
-      <h2>Browser login</h2>
+    <section id="login-panel" class="card" hidden>
+      <div class="panel-head">
+        <h2>Browser login</h2>
+        <span class="eyebrow">Action required</span>
+      </div>
       <p id="login-status" class="hint" role="status"></p>
       <p id="login-url-row" class="login-url" hidden><a id="login-link" target="_blank" rel="noopener"></a></p>
       <div class="actions">

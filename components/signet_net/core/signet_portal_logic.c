@@ -183,13 +183,9 @@ static void trim_bounds(const char *s, size_t *start, size_t *end)
     *end = e;
 }
 
-bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value,
-                                      bool has_legacy, const char *legacy_value)
+bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value)
 {
-    if (!has_signet && !has_legacy) return false;
-    if (has_signet && (!signet_value || strcmp(signet_value, "1") != 0)) return false;
-    if (has_legacy && (!legacy_value || strcmp(legacy_value, "1") != 0)) return false;
-    return true;
+    return has_signet && signet_value && strcmp(signet_value, "1") == 0;
 }
 
 bool signet_portal_console_query(const char *query, bool *has_after, uint32_t *after)

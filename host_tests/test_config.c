@@ -20,12 +20,16 @@ static void test_defaults_and_basic_validation(void)
     signet_config_t c;
     char err[96];
     signet_config_defaults(&c);
+    CHECK(SIGNET_CFG_SCHEMA_VERSION == 4);
     CHECK(c.schema_version == SIGNET_CFG_SCHEMA_VERSION);
-    CHECK(c.schema_version == 3);
+    CHECK(c.schema_version == 4);
     CHECK(c.wifi_count == 0);
     CHECK(strcmp(c.hostname, "mira-one") == 0);
     CHECK(!c.vpn_enabled);
     CHECK(c.web_https && c.web_tailnet_only && !c.same_user_only);
+    CHECK(c.led_brightness == 15);
+    CHECK(c.quiet_enabled == true);
+    CHECK(c.quiet_grace_seconds == 60);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID); /* no network */
 
     set_valid(&c);
@@ -47,6 +51,84 @@ static void test_defaults_and_basic_validation(void)
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
     memset(c.wifi_networks[0].ssid, 'a', 33);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_RANGE);
+}
+
+static void test_display_settings_validation(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+    CHECK(c.led_brightness == 15);
+    CHECK(c.quiet_enabled == true);
+    CHECK(c.quiet_grace_seconds == 60);
+
+    c.led_brightness = 0;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.led_brightness = 100;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.led_brightness = 101;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+
+    set_valid(&c);
+    c.quiet_enabled = false;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.quiet_grace_seconds = 5;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.quiet_grace_seconds = 4;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    c.quiet_grace_seconds = 86400;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.quiet_grace_seconds = 86401;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+}
+
+static void test_display_settings_json_partial_and_public(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+
+    const char *j_schema = "{\"schema_version\":4}";
+    CHECK(signet_config_apply_json(&c, j_schema, strlen(j_schema), err, sizeof err) == SIGNET_CFG_OK);
+
+    const char *j_led = "{\"led_brightness\":42}";
+    CHECK(signet_config_apply_json(&c, j_led, strlen(j_led), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.led_brightness == 42);
+    CHECK(c.quiet_enabled == true);
+    CHECK(c.quiet_grace_seconds == 60);
+
+    const char *j_quiet = "{\"quiet_enabled\":false}";
+    CHECK(signet_config_apply_json(&c, j_quiet, strlen(j_quiet), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.led_brightness == 42);
+    CHECK(c.quiet_enabled == false);
+    CHECK(c.quiet_grace_seconds == 60);
+
+    const char *j_grace = "{\"quiet_grace_seconds\":300}";
+    CHECK(signet_config_apply_json(&c, j_grace, strlen(j_grace), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.led_brightness == 42);
+    CHECK(c.quiet_enabled == false);
+    CHECK(c.quiet_grace_seconds == 300);
+
+    char out[2048];
+    size_t n = signet_config_public_json(&c, out, sizeof out);
+    CHECK(n > 0 && n < sizeof out);
+    CHECK(strstr(out, "\"schema_version\":4") != NULL);
+    CHECK(strstr(out, "\"led_brightness\":42") != NULL);
+    CHECK(strstr(out, "\"quiet_enabled\":false") != NULL);
+    CHECK(strstr(out, "\"quiet_grace_seconds\":300") != NULL);
+
+    const char *j_bounds =
+        "{\"led_brightness\":100,\"quiet_enabled\":true,\"quiet_grace_seconds\":86400}";
+    CHECK(signet_config_apply_json(&c, j_bounds, strlen(j_bounds), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.led_brightness == 100);
+    CHECK(c.quiet_enabled == true);
+    CHECK(c.quiet_grace_seconds == 86400);
+    const char *j_bounds_low =
+        "{\"led_brightness\":0,\"quiet_enabled\":false,\"quiet_grace_seconds\":5}";
+    CHECK(signet_config_apply_json(&c, j_bounds_low, strlen(j_bounds_low), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.led_brightness == 0);
+    CHECK(c.quiet_enabled == false);
+    CHECK(c.quiet_grace_seconds == 5);
 }
 
 static void test_multi_network_security_modes(void)
@@ -195,6 +277,28 @@ static void test_malformed_and_invalid_json_leave_config_unchanged(void)
         "{\"wifi_networks\":[{\"ssid\":\"HomeNet\",\"security\":\"wep\"}]}",
         "{\"wifi_networks\":[{\"ssid\":\"NewNet\",\"security\":\"wpa2-psk\",\"password\":\"\"}]}",
         "{\"schema_version\":2}",
+        "{\"schema_version\":3}",
+        "{\"led_brightness\":-1}",
+        "{\"led_brightness\":101}",
+        "{\"led_brightness\":\"50\"}",
+        "{\"led_brightness\":50.5}",
+        "{\"led_brightness\":true}",
+        "{\"led_brightness\":015}",
+        "{\"led_brightness\":00}",
+        "{\"quiet_enabled\":0}",
+        "{\"quiet_enabled\":\"true\"}",
+        "{\"quiet_enabled\":null}",
+        "{\"quiet_grace_seconds\":4}",
+        "{\"quiet_grace_seconds\":86401}",
+        "{\"quiet_grace_seconds\":-1}",
+        "{\"quiet_grace_seconds\":\"60\"}",
+        "{\"quiet_grace_seconds\":60.0}",
+        "{\"quiet_grace_seconds\":4294967296}",
+        "{\"quiet_grace_seconds\":999999999999999999999999999}",
+        "{\"quiet_grace_seconds\":060}",
+        "{\"hostname\":\"changed\",\"led_brightness\":101}",
+        "{\"hostname\":\"changed\",\"quiet_enabled\":1}",
+        "{\"hostname\":\"changed\",\"quiet_grace_seconds\":60.0}",
     };
     for (size_t i = 0; i < sizeof bad_json / sizeof bad_json[0]; i++) {
         if (strcmp(bad_json[i], "{\"unknown_field\":123}") == 0) {
@@ -325,7 +429,7 @@ static void test_public_json_never_contains_secrets(void)
     strcpy(c.vpn_hostname, "signet-one-vpn");
     size_t n = signet_config_public_json(&c, out, sizeof out);
     CHECK(n > 0 && n < sizeof out);
-    CHECK(strstr(out, "\"schema_version\":3") != NULL);
+    CHECK(strstr(out, "\"schema_version\":4") != NULL);
     CHECK(strstr(out, "HomeNet") != NULL);
     CHECK(strstr(out, "wifi_networks") != NULL);
     CHECK(strstr(out, "\"security\":\"wpa3-enterprise\"") != NULL);
@@ -340,6 +444,9 @@ static void test_public_json_never_contains_secrets(void)
     CHECK(strstr(out, "\"web_https\":true") != NULL);
     CHECK(strstr(out, "\"web_tailnet_only\":true") != NULL);
     CHECK(strstr(out, "\"same_user_only\":false") != NULL);
+    CHECK(strstr(out, "\"led_brightness\":15") != NULL);
+    CHECK(strstr(out, "\"quiet_enabled\":true") != NULL);
+    CHECK(strstr(out, "\"quiet_grace_seconds\":60") != NULL);
     CHECK(strstr(out, "TOPSECRETWIFI") == NULL);
     CHECK(strstr(out, "TOPSECRETEAP") == NULL);
     CHECK(strstr(out, "TOPSECRETKEY") == NULL);
@@ -355,6 +462,8 @@ static void test_public_json_never_contains_secrets(void)
 int main(void)
 {
     test_defaults_and_basic_validation();
+    test_display_settings_validation();
+    test_display_settings_json_partial_and_public();
     test_multi_network_security_modes();
     test_hostname_rules();
     test_url_and_vpn_rules();

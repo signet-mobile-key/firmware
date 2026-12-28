@@ -14,7 +14,8 @@ static bool same_appearance(const signet_ui_state_desc_t *a,
            a->palette[0] == b->palette[0] &&
            a->palette[1] == b->palette[1] &&
            a->palette[2] == b->palette[2] &&
-           a->motion == b->motion;
+           a->motion == b->motion &&
+           a->color_mode == b->color_mode;
 }
 
 static void test_builtin_catalog(void)
@@ -199,6 +200,7 @@ static void test_custom_descriptor_copy_and_fallback(void)
     TEST_ASSERT(active->palette[0] == 0x1111);
     TEST_ASSERT(active->glyph == signet_glyph_spark);
     TEST_ASSERT(active->motion == SIGNET_MOTION_GLYPH);
+    TEST_ASSERT(active->color_mode == SIGNET_UI_COLOR_STATIC);
 
     signet_ui_state_desc_t noglyph = custom;
     noglyph.glyph = NULL;
@@ -215,6 +217,57 @@ static void test_custom_descriptor_copy_and_fallback(void)
         TEST_ASSERT(buf[i] != 0xBEEF);
 }
 
+static void test_owner_color_mode_change_repaints(void)
+{
+    signet_ui_owner_t o;
+    signet_ui_owner_init(&o, 11);
+    signet_ui_state_desc_t desc = {
+        .id = SIGNET_STATE_CUSTOM + 2,
+        .name = "COLOR_CUSTOM",
+        .glyph = signet_glyph_spark,
+        .palette = {0x07E0, 0x07FF, 0xA81F},
+        .bg = 0x0421,
+        .motion = SIGNET_MOTION_GLYPH,
+        .transition_ms = 300,
+        .particle_count = 64,
+        .color_mode = SIGNET_UI_COLOR_STATIC,
+    };
+    TEST_ASSERT(signet_ui_owner_set_app(&o, &desc, 0));
+    TEST_ASSERT(signet_ui_owner_active_desc(&o)->color_mode == SIGNET_UI_COLOR_STATIC);
+    TEST_ASSERT(o.core.desc.color_mode == SIGNET_UI_COLOR_STATIC);
+
+    desc.color_mode = SIGNET_UI_COLOR_FLOW;
+    TEST_ASSERT(signet_ui_owner_set_app(&o, &desc, 400));
+    TEST_ASSERT(signet_ui_owner_active_desc(&o)->color_mode == SIGNET_UI_COLOR_FLOW);
+    TEST_ASSERT(o.core.desc.color_mode == SIGNET_UI_COLOR_FLOW);
+
+    /* Re-applying the identical descriptor remains a no-op. */
+    TEST_ASSERT(!signet_ui_owner_set_app(&o, &desc, 500));
+}
+
+static void test_owner_progress_update_preserves_particle_prefix(void)
+{
+    signet_ui_owner_t o;
+    signet_ui_owner_init(&o, 33);
+    signet_ui_state_desc_t progress =
+        *signet_ui_builtin_state(SIGNET_STATE_OTA_UPDATING);
+    progress.particle_count = 64;
+    TEST_ASSERT(signet_ui_owner_set_network(&o, &progress, 100));
+    signet_ui_owner_step(&o, 350);
+    uint32_t start = o.core.transition_start_ms;
+    uint32_t end = o.core.transition_end_ms;
+    signet_particle_t before[SIGNET_UI_MAX_PARTICLES];
+    memcpy(before, o.core.p, 64 * sizeof(before[0]));
+
+    progress.particle_count = 80;
+    TEST_ASSERT(signet_ui_owner_set_network(&o, &progress, 400));
+    TEST_ASSERT(signet_ui_owner_active_desc(&o)->particle_count == 80);
+    TEST_ASSERT(o.core.particle_count == 80);
+    TEST_ASSERT(o.core.transition_start_ms == start);
+    TEST_ASSERT(o.core.transition_end_ms == end);
+    TEST_ASSERT(memcmp(o.core.p, before, 64 * sizeof(before[0])) == 0);
+}
+
 int main(void)
 {
     RUN_TEST(test_builtin_catalog);
@@ -223,5 +276,7 @@ int main(void)
     RUN_TEST(test_owner_priority_and_latest_wins);
     RUN_TEST(test_system_boot_api_does_not_mask_system_updates);
     RUN_TEST(test_custom_descriptor_copy_and_fallback);
+    RUN_TEST(test_owner_color_mode_change_repaints);
+    RUN_TEST(test_owner_progress_update_preserves_particle_prefix);
     return 0;
 }

@@ -44,8 +44,8 @@ static const char *TAG = "signet_cert";
 
 static long civil_to_epoch(int year, int mon, int day, int hour, int min, int sec);
 
-/* Legacy certificate NVS namespace/keys are defined in signet_cert_store.c and
- * preserved unchanged for existing devices. */
+/* Preserved certificate NVS namespace/keys are defined in signet_cert_store.c
+ * and remain unchanged for existing devices. */
 #define CERT_MAX 8192
 #define KEY_MAX 1024
 #define DOMAIN_MAX 128
@@ -368,7 +368,7 @@ static bool cert_key_matches(const char *cert_pem, size_t cert_len,
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&drbg);
     bool match = false;
-    /* Legacy DRBG personalization literal; preserve stable RNG behavior. */
+    /* Preserved DRBG personalization literal; keep RNG behavior stable. */
     static const char pers[] = "mira_cert_pair";
     if (mbedtls_ctr_drbg_seed(&drbg, mbedtls_entropy_func, &entropy,
                               (const unsigned char *)pers, sizeof pers - 1) == 0 &&
@@ -510,7 +510,7 @@ static void acme_ctx_init(acme_ctx_t *a)
     mbedtls_pk_init(&a->cert_key);
     mbedtls_entropy_init(&a->entropy);
     mbedtls_ctr_drbg_init(&a->drbg);
-    /* Legacy DRBG personalization literal; preserve stable RNG behavior. */
+    /* Preserved DRBG personalization literal; keep RNG behavior stable. */
     const char *pers = "mira_cert_acme";
     if (mbedtls_ctr_drbg_seed(&a->drbg, mbedtls_entropy_func, &a->entropy,
                               (const unsigned char *)pers, strlen(pers)) != 0) {

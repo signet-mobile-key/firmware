@@ -76,15 +76,10 @@ static bool get_header(httpd_req_t *req, const char *name, char *out, size_t cap
 static bool require_post_headers(httpd_req_t *req)
 {
     char signet_token[8] = {0};
-    char legacy_token[8] = {0};
     bool has_signet = get_header(req, "X-Signet-Request", signet_token,
                                  sizeof signet_token) ||
                       httpd_req_get_hdr_value_len(req, "X-Signet-Request") > 0;
-    bool has_legacy = get_header(req, "X-MIRA-Request", legacy_token,
-                                 sizeof legacy_token) ||
-                      httpd_req_get_hdr_value_len(req, "X-MIRA-Request") > 0;
-    if (!signet_portal_request_headers_ok(has_signet, signet_token,
-                                          has_legacy, legacy_token)) {
+    if (!signet_portal_request_headers_ok(has_signet, signet_token)) {
         return false;
     }
     size_t olen = httpd_req_get_hdr_value_len(req, "Origin");

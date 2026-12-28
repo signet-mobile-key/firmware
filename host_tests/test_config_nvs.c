@@ -7,10 +7,10 @@
 #include "nvs_mock.h"
 #include "test_util.h"
 
-/* Legacy persisted storage identity; must stay byte-for-byte compatible. */
-#define LEGACY_CFG_NAMESPACE "mira_cfg"
-#define LEGACY_CFG_KEY "config"
-#define LEGACY_CFG_MAGIC 0x4d495241u /* "MIRA" */
+/* Stored persistence identity; must stay byte-for-byte compatible. */
+#define STORED_CFG_NAMESPACE "mira_cfg"
+#define STORED_CFG_KEY "config"
+#define STORED_CFG_MAGIC 0x4d495241u /* "MIRA" */
 
 /* Mirrors the schema-1 layout in port/signet_config_nvs.c. */
 typedef struct {
@@ -23,7 +23,7 @@ typedef struct {
     char vpn_control_url[SIGNET_VPN_URL_MAX + 1];
     char vpn_control_public_key[SIGNET_VPN_PUBKEY_MAX + 1];
     char vpn_hostname[SIGNET_VPN_HOSTNAME_MAX + 1];
-} legacy_cfg_v1_t;
+} stored_cfg_v1_t;
 
 /* Mirrors the schema-2 layout in port/signet_config_nvs.c. */
 typedef struct {
@@ -39,7 +39,23 @@ typedef struct {
     bool web_https;
     bool web_tailnet_only;
     bool same_user_only;
-} legacy_cfg_v2_t;
+} stored_cfg_v2_t;
+
+/* Mirrors the schema-3 layout in port/signet_config_nvs.c. */
+typedef struct {
+    uint16_t schema_version;
+    uint8_t wifi_count;
+    signet_wifi_network_t wifi_networks[SIGNET_WIFI_MAX_NETWORKS];
+    char hostname[SIGNET_HOSTNAME_MAX + 1];
+    bool vpn_enabled;
+    char vpn_auth_key[SIGNET_VPN_KEY_MAX + 1];
+    char vpn_control_url[SIGNET_VPN_URL_MAX + 1];
+    char vpn_control_public_key[SIGNET_VPN_PUBKEY_MAX + 1];
+    char vpn_hostname[SIGNET_VPN_HOSTNAME_MAX + 1];
+    bool web_https;
+    bool web_tailnet_only;
+    bool same_user_only;
+} stored_cfg_v3_t;
 
 typedef struct {
     uint32_t magic;
@@ -47,23 +63,31 @@ typedef struct {
     uint16_t payload_size;
     signet_config_t cfg;
     uint32_t checksum;
-} legacy_blob_t;
+} stored_blob_t;
 
 typedef struct {
     uint32_t magic;
     uint16_t schema;
     uint16_t payload_size;
-    legacy_cfg_v2_t cfg;
+    stored_cfg_v2_t cfg;
     uint32_t checksum;
-} legacy_blob_v2_t;
+} stored_blob_v2_t;
 
 typedef struct {
     uint32_t magic;
     uint16_t schema;
     uint16_t payload_size;
-    legacy_cfg_v1_t cfg;
+    stored_cfg_v1_t cfg;
     uint32_t checksum;
-} legacy_blob_v1_t;
+} stored_blob_v1_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t schema;
+    uint16_t payload_size;
+    stored_cfg_v3_t cfg;
+    uint32_t checksum;
+} stored_blob_v3_t;
 
 static uint32_t blob_checksum(const void *blob, size_t size)
 {
@@ -79,25 +103,27 @@ static uint32_t blob_checksum(const void *blob, size_t size)
 
 static void make_valid_config(signet_config_t *cfg)
 {
-    memset(cfg, 0, sizeof *cfg);
-    cfg->schema_version = SIGNET_CFG_SCHEMA_VERSION;
+    signet_config_defaults(cfg);
     cfg->wifi_count = 2;
-    strcpy(cfg->wifi_networks[0].ssid, "LegacyNet");
+    strcpy(cfg->wifi_networks[0].ssid, "StoredNet");
     cfg->wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
-    strcpy(cfg->wifi_networks[0].password, "legacy-pass-123");
+    strcpy(cfg->wifi_networks[0].password, "stored-pass-123");
     strcpy(cfg->wifi_networks[1].ssid, "40C3");
     cfg->wifi_networks[1].security = SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
     strcpy(cfg->wifi_networks[1].identity, "40C3");
     strcpy(cfg->wifi_networks[1].password, "40C3");
     strcpy(cfg->hostname, "mira-one");
     cfg->vpn_enabled = true;
-    strcpy(cfg->vpn_auth_key, "hskey-auth-legacy");
+    strcpy(cfg->vpn_auth_key, "hskey-auth-stored");
     strcpy(cfg->vpn_control_url, "https://headscale.example");
     strcpy(cfg->vpn_control_public_key, "mkey:0123456789abcdef");
     strcpy(cfg->vpn_hostname, "signet-vpn");
     cfg->web_https = true;
     cfg->web_tailnet_only = true;
     cfg->same_user_only = true;
+    cfg->led_brightness = 15;
+    cfg->quiet_enabled = true;
+    cfg->quiet_grace_seconds = 60;
 }
 
 static void check_config_equal(const signet_config_t *a, const signet_config_t *b)
@@ -119,25 +145,29 @@ static void check_config_equal(const signet_config_t *a, const signet_config_t *
     CHECK(a->web_https == b->web_https);
     CHECK(a->web_tailnet_only == b->web_tailnet_only);
     CHECK(a->same_user_only == b->same_user_only);
+    CHECK(a->led_brightness == b->led_brightness);
+    CHECK(a->quiet_enabled == b->quiet_enabled);
+    CHECK(a->quiet_grace_seconds == b->quiet_grace_seconds);
 }
 
-static void test_schema3_loads_from_legacy_namespace_without_erase(void)
+static void test_schema4_loads_from_stored_namespace_without_erase(void)
 {
     nvs_mock_reset();
     signet_config_t cfg;
     make_valid_config(&cfg);
-    legacy_blob_t blob;
+    stored_blob_t blob;
     memset(&blob, 0, sizeof blob);
-    blob.magic = LEGACY_CFG_MAGIC;
+    blob.magic = STORED_CFG_MAGIC;
     blob.schema = SIGNET_CFG_SCHEMA_VERSION;
     blob.payload_size = sizeof(signet_config_t);
     blob.cfg = cfg;
     blob.checksum = blob_checksum(&blob, sizeof blob);
-    CHECK(nvs_mock_set_blob(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY, &blob, sizeof blob));
+    CHECK(blob.schema == 4);
+    CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, &blob, sizeof blob));
 
     uint8_t before[sizeof blob];
     size_t before_len = sizeof before;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  before, &before_len));
     CHECK(before_len == sizeof blob);
 
@@ -146,25 +176,141 @@ static void test_schema3_loads_from_legacy_namespace_without_erase(void)
     CHECK(signet_config_nvs_load(&out) == ESP_OK);
     check_config_equal(&out, &cfg);
     CHECK(nvs_mock_erase_calls() == 0);
-    CHECK(nvs_mock_has(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY));
+    CHECK(nvs_mock_has(STORED_CFG_NAMESPACE, STORED_CFG_KEY));
     CHECK(!nvs_mock_has_namespace("signet_cfg"));
 
     uint8_t after[sizeof blob];
     size_t after_len = sizeof after;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  after, &after_len));
     CHECK(after_len == before_len);
     CHECK(memcmp(before, after, before_len) == 0);
 }
 
-static void test_schema2_migrates_to_schema3_in_legacy_namespace(void)
+static void test_schema3_blob_migrates_to_schema4_defaults(void)
 {
     nvs_mock_reset();
-    legacy_blob_v2_t old;
+    stored_blob_v3_t old;
     memset(&old, 0, sizeof old);
-    old.magic = LEGACY_CFG_MAGIC;
+    old.magic = STORED_CFG_MAGIC;
+    old.schema = 3;
+    old.payload_size = sizeof(stored_cfg_v3_t);
+    old.cfg.schema_version = 3;
+    old.cfg.wifi_count = 2;
+    strcpy(old.cfg.wifi_networks[0].ssid, "StoredNet");
+    old.cfg.wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
+    strcpy(old.cfg.wifi_networks[0].password, "stored-pass-123");
+    strcpy(old.cfg.wifi_networks[1].ssid, "40C3");
+    old.cfg.wifi_networks[1].security = SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+    strcpy(old.cfg.wifi_networks[1].identity, "40C3");
+    strcpy(old.cfg.wifi_networks[1].password, "40C3");
+    strcpy(old.cfg.hostname, "signet-stored");
+    old.cfg.vpn_enabled = true;
+    strcpy(old.cfg.vpn_auth_key, "hskey-auth-stored");
+    strcpy(old.cfg.vpn_control_url, "https://stored-headscale.example");
+    strcpy(old.cfg.vpn_control_public_key, "mkey:stored0123456789");
+    strcpy(old.cfg.vpn_hostname, "stored-vpn");
+    old.cfg.web_https = false;
+    old.cfg.web_tailnet_only = true;
+    old.cfg.same_user_only = true;
+    old.checksum = blob_checksum(&old, sizeof old);
+    CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, &old, sizeof old));
+
+    signet_config_t got;
+    memset(&got, 0, sizeof got);
+    CHECK(signet_config_nvs_load(&got) == ESP_OK);
+    CHECK(got.schema_version == 4);
+    CHECK(got.wifi_count == 2);
+    CHECK(strcmp(got.wifi_networks[0].ssid, "StoredNet") == 0);
+    CHECK(strcmp(got.wifi_networks[0].password, "stored-pass-123") == 0);
+    CHECK(got.wifi_networks[0].security == SIGNET_WIFI_SECURITY_WPA2_PSK);
+    CHECK(strcmp(got.wifi_networks[1].ssid, "40C3") == 0);
+    CHECK(strcmp(got.wifi_networks[1].identity, "40C3") == 0);
+    CHECK(strcmp(got.wifi_networks[1].password, "40C3") == 0);
+    CHECK(got.wifi_networks[1].security == SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE);
+    CHECK(strcmp(got.hostname, "signet-stored") == 0);
+    CHECK(got.vpn_enabled);
+    CHECK(strcmp(got.vpn_auth_key, "hskey-auth-stored") == 0);
+    CHECK(strcmp(got.vpn_control_url, "https://stored-headscale.example") == 0);
+    CHECK(strcmp(got.vpn_control_public_key, "mkey:stored0123456789") == 0);
+    CHECK(strcmp(got.vpn_hostname, "stored-vpn") == 0);
+    CHECK(!got.web_https);
+    CHECK(got.web_tailnet_only);
+    CHECK(got.same_user_only);
+    CHECK(got.led_brightness == 15);
+    CHECK(got.quiet_enabled == true);
+    CHECK(got.quiet_grace_seconds == 60);
+    CHECK(nvs_mock_erase_calls() == 0);
+
+    signet_config_t expected;
+    signet_config_defaults(&expected);
+    expected.wifi_count = old.cfg.wifi_count;
+    memcpy(expected.wifi_networks, old.cfg.wifi_networks, sizeof expected.wifi_networks);
+    memcpy(expected.hostname, old.cfg.hostname, sizeof expected.hostname);
+    expected.vpn_enabled = old.cfg.vpn_enabled;
+    memcpy(expected.vpn_auth_key, old.cfg.vpn_auth_key, sizeof expected.vpn_auth_key);
+    memcpy(expected.vpn_control_url, old.cfg.vpn_control_url, sizeof expected.vpn_control_url);
+    memcpy(expected.vpn_control_public_key, old.cfg.vpn_control_public_key,
+           sizeof expected.vpn_control_public_key);
+    memcpy(expected.vpn_hostname, old.cfg.vpn_hostname, sizeof expected.vpn_hostname);
+    expected.web_https = old.cfg.web_https;
+    expected.web_tailnet_only = old.cfg.web_tailnet_only;
+    expected.same_user_only = old.cfg.same_user_only;
+    check_config_equal(&got, &expected);
+
+    stored_blob_t saved;
+    size_t saved_len = sizeof saved;
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
+                                 &saved, &saved_len));
+    CHECK(saved_len == sizeof saved);
+    CHECK(saved.magic == STORED_CFG_MAGIC);
+    CHECK(saved.schema == 4);
+    CHECK(saved.payload_size == sizeof(signet_config_t));
+    CHECK(saved.checksum == blob_checksum(&saved, sizeof saved));
+    check_config_equal(&saved.cfg, &got);
+
+    CHECK(!nvs_mock_has_namespace("signet_cfg"));
+    signet_config_t reloaded;
+    memset(&reloaded, 0, sizeof reloaded);
+    CHECK(signet_config_nvs_load(&reloaded) == ESP_OK);
+    check_config_equal(&reloaded, &got);
+}
+
+static void test_schema4_roundtrip(void)
+{
+    nvs_mock_reset();
+    signet_config_t cfg;
+    make_valid_config(&cfg);
+    cfg.led_brightness = 0;
+    cfg.quiet_enabled = false;
+    cfg.quiet_grace_seconds = 86400;
+    CHECK(signet_config_nvs_save(&cfg) == ESP_OK);
+
+    signet_config_t got;
+    memset(&got, 0, sizeof got);
+    CHECK(signet_config_nvs_load(&got) == ESP_OK);
+    check_config_equal(&got, &cfg);
+    CHECK(got.led_brightness == 0);
+    CHECK(!got.quiet_enabled);
+    CHECK(got.quiet_grace_seconds == 86400);
+
+    cfg.led_brightness = 100;
+    cfg.quiet_enabled = true;
+    cfg.quiet_grace_seconds = 5;
+    CHECK(signet_config_nvs_save(&cfg) == ESP_OK);
+    memset(&got, 0, sizeof got);
+    CHECK(signet_config_nvs_load(&got) == ESP_OK);
+    check_config_equal(&got, &cfg);
+}
+
+static void test_schema2_migrates_to_schema4_in_stored_namespace(void)
+{
+    nvs_mock_reset();
+    stored_blob_v2_t old;
+    memset(&old, 0, sizeof old);
+    old.magic = STORED_CFG_MAGIC;
     old.schema = 2;
-    old.payload_size = sizeof(legacy_cfg_v2_t);
+    old.payload_size = sizeof(stored_cfg_v2_t);
     old.cfg.schema_version = 2;
     strcpy(old.cfg.wifi_ssid, "OfficeNet");
     strcpy(old.cfg.wifi_password, "office-secret");
@@ -178,7 +324,7 @@ static void test_schema2_migrates_to_schema3_in_legacy_namespace(void)
     old.cfg.web_tailnet_only = false;
     old.cfg.same_user_only = true;
     old.checksum = blob_checksum(&old, sizeof old);
-    CHECK(nvs_mock_set_blob(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY, &old, sizeof old));
+    CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, &old, sizeof old));
 
     signet_config_t got;
     memset(&got, 0, sizeof got);
@@ -195,14 +341,17 @@ static void test_schema2_migrates_to_schema3_in_legacy_namespace(void)
     CHECK(got.web_https);
     CHECK(!got.web_tailnet_only);
     CHECK(got.same_user_only);
+    CHECK(got.led_brightness == 15);
+    CHECK(got.quiet_enabled == true);
+    CHECK(got.quiet_grace_seconds == 60);
     CHECK(nvs_mock_erase_calls() == 0);
 
-    legacy_blob_t saved;
+    stored_blob_t saved;
     size_t saved_len = sizeof saved;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  &saved, &saved_len));
     CHECK(saved_len == sizeof saved);
-    CHECK(saved.magic == LEGACY_CFG_MAGIC);
+    CHECK(saved.magic == STORED_CFG_MAGIC);
     CHECK(saved.schema == SIGNET_CFG_SCHEMA_VERSION);
     CHECK(saved.payload_size == sizeof(signet_config_t));
     CHECK(saved.checksum == blob_checksum(&saved, sizeof saved));
@@ -215,14 +364,14 @@ static void test_schema2_migrates_to_schema3_in_legacy_namespace(void)
     check_config_equal(&reloaded, &got);
 }
 
-static void test_schema1_migrates_to_schema3_in_legacy_namespace(void)
+static void test_schema1_migrates_to_schema4_in_stored_namespace(void)
 {
     nvs_mock_reset();
-    legacy_blob_v1_t old;
+    stored_blob_v1_t old;
     memset(&old, 0, sizeof old);
-    old.magic = LEGACY_CFG_MAGIC;
+    old.magic = STORED_CFG_MAGIC;
     old.schema = 1;
-    old.payload_size = sizeof(legacy_cfg_v1_t);
+    old.payload_size = sizeof(stored_cfg_v1_t);
     old.cfg.schema_version = 1;
     strcpy(old.cfg.wifi_ssid, "OldNet");
     strcpy(old.cfg.wifi_password, "old-secret-pass");
@@ -233,7 +382,7 @@ static void test_schema1_migrates_to_schema3_in_legacy_namespace(void)
     strcpy(old.cfg.vpn_control_public_key, "mkey:oldkey");
     strcpy(old.cfg.vpn_hostname, "old-vpn");
     old.checksum = blob_checksum(&old, sizeof old);
-    CHECK(nvs_mock_set_blob(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY, &old, sizeof old));
+    CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, &old, sizeof old));
 
     signet_config_t got;
     memset(&got, 0, sizeof got);
@@ -252,14 +401,17 @@ static void test_schema1_migrates_to_schema3_in_legacy_namespace(void)
     CHECK(got.web_https);
     CHECK(got.web_tailnet_only);
     CHECK(!got.same_user_only);
+    CHECK(got.led_brightness == 15);
+    CHECK(got.quiet_enabled == true);
+    CHECK(got.quiet_grace_seconds == 60);
     CHECK(nvs_mock_erase_calls() == 0);
 
-    legacy_blob_t saved;
+    stored_blob_t saved;
     size_t saved_len = sizeof saved;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  &saved, &saved_len));
     CHECK(saved_len == sizeof saved);
-    CHECK(saved.magic == LEGACY_CFG_MAGIC);
+    CHECK(saved.magic == STORED_CFG_MAGIC);
     CHECK(saved.schema == SIGNET_CFG_SCHEMA_VERSION);
     CHECK(saved.payload_size == sizeof(signet_config_t));
     CHECK(saved.checksum == blob_checksum(&saved, sizeof saved));
@@ -275,10 +427,10 @@ static void test_schema1_migrates_to_schema3_in_legacy_namespace(void)
 static void expect_rejected_without_erase(const void *data, size_t len)
 {
     nvs_mock_reset();
-    CHECK(nvs_mock_set_blob(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY, data, len));
-    uint8_t before[sizeof(legacy_blob_t) + 8];
+    CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, data, len));
+    uint8_t before[sizeof(stored_blob_t) + 8];
     size_t before_len = sizeof before;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  before, &before_len));
     CHECK(before_len == len);
 
@@ -286,10 +438,10 @@ static void expect_rejected_without_erase(const void *data, size_t len)
     memset(&out, 0x5a, sizeof out);
     CHECK(signet_config_nvs_load(&out) != ESP_OK);
     CHECK(nvs_mock_erase_calls() == 0);
-    CHECK(nvs_mock_has(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY));
-    uint8_t after[sizeof(legacy_blob_t) + 8];
+    CHECK(nvs_mock_has(STORED_CFG_NAMESPACE, STORED_CFG_KEY));
+    uint8_t after[sizeof(stored_blob_t) + 8];
     size_t after_len = sizeof after;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  after, &after_len));
     CHECK(after_len == before_len);
     CHECK(memcmp(before, after, before_len) == 0);
@@ -299,21 +451,21 @@ static void test_corrupt_blobs_rejected_without_erase(void)
 {
     signet_config_t cfg;
     make_valid_config(&cfg);
-    legacy_blob_t good;
+    stored_blob_t good;
     memset(&good, 0, sizeof good);
-    good.magic = LEGACY_CFG_MAGIC;
+    good.magic = STORED_CFG_MAGIC;
     good.schema = SIGNET_CFG_SCHEMA_VERSION;
     good.payload_size = sizeof(signet_config_t);
     good.cfg = cfg;
     good.checksum = blob_checksum(&good, sizeof good);
 
-    legacy_blob_t bad = good;
+    stored_blob_t bad = good;
     bad.magic ^= 1u;
     bad.checksum = blob_checksum(&bad, sizeof bad);
     expect_rejected_without_erase(&bad, sizeof bad);
 
     bad = good;
-    bad.schema = 4;
+    bad.schema = 5;
     bad.checksum = blob_checksum(&bad, sizeof bad);
     expect_rejected_without_erase(&bad, sizeof bad);
 
@@ -334,17 +486,17 @@ static void test_corrupt_blobs_rejected_without_erase(void)
     expect_rejected_without_erase(&good, sizeof good - 4);
     expect_rejected_without_erase(&good, 4);
 
-    uint8_t oversized[sizeof(legacy_blob_t) + 4];
+    uint8_t oversized[sizeof(stored_blob_t) + 4];
     memcpy(oversized, &good, sizeof good);
     memset(oversized + sizeof good, 0xaa, 4);
     expect_rejected_without_erase(oversized, sizeof oversized);
 
     /* A schema-2 blob with a bad checksum must not be migrated/accepted. */
-    legacy_blob_v2_t old2;
+    stored_blob_v2_t old2;
     memset(&old2, 0, sizeof old2);
-    old2.magic = LEGACY_CFG_MAGIC;
+    old2.magic = STORED_CFG_MAGIC;
     old2.schema = 2;
-    old2.payload_size = sizeof(legacy_cfg_v2_t);
+    old2.payload_size = sizeof(stored_cfg_v2_t);
     old2.cfg.schema_version = 2;
     strcpy(old2.cfg.wifi_ssid, "OfficeNet");
     strcpy(old2.cfg.wifi_password, "office-secret");
@@ -352,25 +504,41 @@ static void test_corrupt_blobs_rejected_without_erase(void)
     old2.checksum = blob_checksum(&old2, sizeof old2);
     old2.checksum ^= 1u;
     expect_rejected_without_erase(&old2, sizeof old2);
+
+    /* A schema-3 blob with a bad checksum must not be migrated/accepted. */
+    stored_blob_v3_t old3;
+    memset(&old3, 0, sizeof old3);
+    old3.magic = STORED_CFG_MAGIC;
+    old3.schema = 3;
+    old3.payload_size = sizeof(stored_cfg_v3_t);
+    old3.cfg.schema_version = 3;
+    old3.cfg.wifi_count = 1;
+    strcpy(old3.cfg.wifi_networks[0].ssid, "StoredNet");
+    old3.cfg.wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
+    strcpy(old3.cfg.wifi_networks[0].password, "stored-pass-123");
+    strcpy(old3.cfg.hostname, "signet-stored");
+    old3.checksum = blob_checksum(&old3, sizeof old3);
+    old3.checksum ^= 1u;
+    expect_rejected_without_erase(&old3, sizeof old3);
 }
 
-static void test_save_uses_legacy_namespace_and_validates(void)
+static void test_save_uses_stored_namespace_and_validates(void)
 {
     nvs_mock_reset();
     signet_config_t cfg;
     make_valid_config(&cfg);
     CHECK(signet_config_nvs_save(&cfg) == ESP_OK);
-    CHECK(nvs_mock_has_namespace(LEGACY_CFG_NAMESPACE));
-    CHECK(nvs_mock_has(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY));
+    CHECK(nvs_mock_has_namespace(STORED_CFG_NAMESPACE));
+    CHECK(nvs_mock_has(STORED_CFG_NAMESPACE, STORED_CFG_KEY));
     CHECK(!nvs_mock_has_namespace("signet_cfg"));
     CHECK(nvs_mock_erase_calls() == 0);
 
-    legacy_blob_t saved;
+    stored_blob_t saved;
     size_t saved_len = sizeof saved;
-    CHECK(nvs_mock_get_blob_copy(LEGACY_CFG_NAMESPACE, LEGACY_CFG_KEY,
+    CHECK(nvs_mock_get_blob_copy(STORED_CFG_NAMESPACE, STORED_CFG_KEY,
                                  &saved, &saved_len));
     CHECK(saved_len == sizeof saved);
-    CHECK(saved.magic == LEGACY_CFG_MAGIC);
+    CHECK(saved.magic == STORED_CFG_MAGIC);
     CHECK(saved.schema == SIGNET_CFG_SCHEMA_VERSION);
     CHECK(saved.checksum == blob_checksum(&saved, sizeof saved));
     signet_config_t got;
@@ -380,15 +548,23 @@ static void test_save_uses_legacy_namespace_and_validates(void)
     signet_config_t invalid = cfg;
     invalid.wifi_count = 0;
     CHECK(signet_config_nvs_save(&invalid) != ESP_OK);
+    invalid = cfg;
+    invalid.led_brightness = 101;
+    CHECK(signet_config_nvs_save(&invalid) != ESP_OK);
+    invalid = cfg;
+    invalid.quiet_grace_seconds = 4;
+    CHECK(signet_config_nvs_save(&invalid) != ESP_OK);
 }
 
 int main(void)
 {
-    RUN_TEST(test_schema3_loads_from_legacy_namespace_without_erase);
-    RUN_TEST(test_schema2_migrates_to_schema3_in_legacy_namespace);
-    RUN_TEST(test_schema1_migrates_to_schema3_in_legacy_namespace);
+    RUN_TEST(test_schema4_loads_from_stored_namespace_without_erase);
+    RUN_TEST(test_schema3_blob_migrates_to_schema4_defaults);
+    RUN_TEST(test_schema4_roundtrip);
+    RUN_TEST(test_schema2_migrates_to_schema4_in_stored_namespace);
+    RUN_TEST(test_schema1_migrates_to_schema4_in_stored_namespace);
     RUN_TEST(test_corrupt_blobs_rejected_without_erase);
-    RUN_TEST(test_save_uses_legacy_namespace_and_validates);
+    RUN_TEST(test_save_uses_stored_namespace_and_validates);
     printf("test_config_nvs: all tests passed\n");
     return 0;
 }

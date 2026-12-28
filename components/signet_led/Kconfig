@@ -26,8 +26,10 @@ menu "Signet One RGB status LED"
         range 0 100
         depends on SIGNET_LED_ENABLED
         help
-            Hard ceiling applied to every status pattern. Keep this low so
-            the LED works as an unobtrusive status indicator rather than a
+            Pre-config boot fallback brightness ceiling in percent. After
+            configuration load, CONFIG_SIGNET_LED_MAX_BRIGHTNESS is
+            overridden by the schema-v4 led_brightness setting. Keep this low
+            so the LED works as an unobtrusive status indicator rather than a
             flashlight. 0 turns all output off.
 
     choice SIGNET_LED_COLOR_ORDER

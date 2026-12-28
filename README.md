@@ -27,7 +27,7 @@ not require Rust/cargo or Swift.
 ## Requirements and toolchain
 
 - ESP32-S3 SuperMini assumed configuration: 4 MB flash, ~400 KB SRAM, no PSRAM,
-  single factory app partition (`partitions.csv`).
+  dual OTA app slots (`partitions.csv`).
 - ESP-IDF **v5.5.7** (pinned by `scripts/setup_esp_idf.sh` /
   `scripts/idf_env.sh`), CMake + Ninja.
 - First-time toolchain install:
@@ -51,10 +51,10 @@ make fw-test               # convenience target for the host tests
 make fw-build              # convenience target for the firmware build
 ```
 
-Kconfig symbols were renamed from `CONFIG_MIRA_*` to `CONFIG_SIGNET_*` in the
-Signet One rebrand. Delete any local ignored `sdkconfig` before building (or
-rename custom overrides in a hand-maintained config) so ESP-IDF regenerates
-defaults under the new symbols; persisted NVS data is unaffected.
+Use the current `CONFIG_SIGNET_*` Kconfig symbols. Delete any local ignored
+`sdkconfig` before building (or rename custom overrides in a hand-maintained
+config) so ESP-IDF regenerates defaults under the current symbols; persisted
+NVS data is unaffected.
 
 Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 -fsanitize=address,undefined`):
@@ -62,10 +62,12 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_ui_core.c` — fixed-point particles, glyph sampling, strip renderer.
 - `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
 - `test_config.c` — validation, JSON, secret redaction, atomic updates,
-  schema-3 multi-SSID/HTTPS/access fields and defaults.
-- `test_config_nvs.c` — legacy NVS namespace load/save, schema-1/2 to
-  schema-3 migration and corrupt/magic/schema/length rejection without erase.
-- `test_cert_store.c` — legacy certificate NVS namespace/key preservation.
+  schema-4 display settings, multi-SSID/HTTPS/access fields and defaults.
+- `test_config_nvs.c` — preserved NVS namespace load/save, schema-1/2/3 to
+  schema-4 migration and corrupt/magic/schema/length rejection without erase.
+- `test_cert_store.c` — preserved certificate NVS namespace/key preservation.
+- `test_portal_logic.c` — bounded JSON writer, canonical `X-Signet-Request: 1`
+  request guard and Origin matching.
 - `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
   3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
 - `test_console_ring.c` — serial console ring wrap/overwrite, incremental
@@ -73,16 +75,25 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
   uint32 cursor wrap.
 - `test_led_logic.c` — state/quiet to colour/pattern mapping, blink/pulse/
   breathe timing and wrap safety, brightness scaling, reserved-GPIO checks.
-- `test_device_web.py` — CLI base/uint32/header parsing, cursor follow/backoff,
-  broken-pipe handling and OTA request shape.
+- `test_device_web.py` — CLI base/uint32/header parsing, canonical
+  `X-Signet-Request: 1` OTA request shape, cursor follow/backoff and broken-pipe
+  handling.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
   family gating and same-user identity policy.
 - `check_v6_source.py` — source audit that the vendored fork keeps the
   dual-stack/IPv6-only patches and both address families.
 - `check_net_source.py` — source audit that station Wi-Fi disables modem
   power save (`WIFI_PS_NONE`).
-- `check_api_docs.py` — OpenAPI 3.1 spec/`x-signet-guide` validation, UI asset
-  safety checks (self-hosted/no inline/no external), and embedded docs
+- `check_settings_source.py` — schema-v4 runtime LED brightness and
+  config-driven quiet-duration wiring audit.
+- `check_portal_ui.py` — portal markup/light-theme tokens and Device & display
+  control wiring audit (compact settings payload, quiet-field busy handling,
+  canonical request header, safe DOM APIs).
+- `check_identity_source.py` — active shipped/API-facing source audit for
+  retired identity wording while asserting preserved `mira_cfg`/`mira_cert`/
+  `mira_net` storage identifiers and the config magic stay intact.
+- `check_api_docs.py` — OpenAPI 3.1 schema-4/`x-signet-guide` validation, UI
+  asset safety checks (self-hosted/no inline/no external), and embedded docs
   route/guard/JSON-404 assertions.
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
@@ -99,11 +110,12 @@ artifacts are copied to `dist/` (ignored). Flasher args use
 `ota_data_initial` at `0x10000`, app at `0x20000`.
 
 Partition layout (`partitions.csv`): NVS `0x9000`/24 KB, PHY init
-`0xf000`/4 KB, factory app `0x10000`/`0x3f0000` (4 MB total).
+`0xf000`/4 KB, `otadata` `0x10000`/8 KB, `ota_0` at `0x20000` and `ota_1` at
+`0x210000`, each `0x1f0000` bytes (2,031,616 bytes; 4 MB total).
 
 ### Measured build sizes
 
-Default build (VPN + demo + control TLS enabled):
+Earlier pre-schema-4 default build (VPN + demo + control TLS enabled; the merged/section sizes below are from that baseline and were not remeasured in Task 6):
 
 | Metric | Bytes |
 |---|---:|
@@ -114,6 +126,8 @@ Default build (VPN + demo + control TLS enabled):
 | DIRAM used (61.77 % of 341,760) | 211,111 (130,649 free) |
 | IRAM used (100 % of 16,384) | 16,384 |
 | `libmicrolink_v6.a` archive total (`text + data`) | 161,851 |
+
+Final Task 6 schema-4 production app binary (`build/signet_one.bin`): **1,627,344 bytes** (`0x18d4d0`), 20% free in the `0x1f0000` app slot; SHA-256 prefix `572618c4ed2b`.
 
 VPN-disabled variant (`CONFIG_SIGNET_VPN_ENABLED=n`, rebuilt after the NVS
 encryption changes): app binary 998,112 bytes; Flash code 703,162;
@@ -158,15 +172,19 @@ never blank or reset the field. The built-in demo can be disabled with
 
 ## Battery quiet mode
 
-After `CONFIG_SIGNET_QUIET_GRACE_MS` (default 60,000 ms; `0` disables quiet
-mode) with no attached YubiKey, no accepted portal activity, and no OTA/agent
-operation, Signet One enters quiet mode: the display turns off while the
-station Wi-Fi/VPN/HTTPS stack stays online so HTTP/Tailscale debugging and OTA
-remain reachable. USB HID polling stays active. Attaching a YubiKey, accepted
-portal activity, or an OTA/agent operation wakes the display without
-restarting the network stack. Setup mode is excluded and is never put to
-sleep. BOOT 3 s recovery remains available while quiet (it restarts into setup
-mode).
+Quiet mode is controlled by the persisted schema-4 fields `quiet_enabled`
+(default `true`) and `quiet_grace_seconds` (default `60`, range `5..86400`
+seconds), editable in the portal's **Device & display** section. When quiet
+mode is enabled and no YubiKey is attached, no portal activity has been
+accepted, and no OTA/agent operation is running for `quiet_grace_seconds`,
+Signet One enters quiet mode: the display turns off while the station
+Wi-Fi/VPN/HTTPS stack stays online so HTTP/Tailscale debugging and OTA remain
+reachable. USB HID polling stays active. Attaching a YubiKey, accepted portal
+activity, or an OTA/agent operation wakes the display without restarting the
+network stack. Setup mode is excluded and is never put to sleep. BOOT 3 s
+recovery remains available while quiet (it restarts into setup mode).
+Disabling `quiet_enabled` keeps the display on and disables quiet transitions;
+a zero grace sentinel has the same effect.
 
 Limitations: quiet mode is not deep sleep, and ESP32-S3 has no USB wake from
 sleep, so the CPU/USB host task keeps polling and the Wi-Fi/VPN stack remains
@@ -219,9 +237,11 @@ Configuration is under `menuconfig` → **Signet One RGB status LED**
   flash/PSRAM (GPIO26-37), JTAG (GPIO39-42) and UART0 console (GPIO43/44).
   GPIO48 and GPIO38 are allowed; no display, USB, flash or PSRAM pin is
   reconfigured.
-- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — hard brightness ceiling in percent
-  (default `15`, range 0-100; `0` is off). All patterns are scaled by this
-  cap so the LED stays a status indicator, not a flashlight.
+- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — pre-config boot fallback brightness
+  ceiling in percent (default `15`, range 0-100; `0` is off). After
+  configuration load, the persisted schema-v4 `led_brightness` setting
+  overrides it. All patterns are scaled by this cap so the LED stays a status
+  indicator, not a flashlight.
 - `CONFIG_SIGNET_LED_COLOR_ORDER` — `GRB` (default for WS2812/WS2812B), `RGB`,
   `BRG`, `BGR`, `RBG` or `GBR`.
 
@@ -244,6 +264,31 @@ YubiKey is attached; trigger an OTA or agent operation for cyan/magenta. If
 the LED is dark or colours look swapped, adjust GPIO, colour order, brightness
 or disable it — failures are non-fatal. The GPIO/order/presence assumptions
 have not yet been verified on the physical board.
+
+## Configuration schema 4 and portal controls
+
+Configuration schema 4 adds three persisted device/display settings to the
+existing configuration blob:
+
+- `led_brightness` — integer `0..100` percent, default `15` (`0` turns LED
+  output off). Applied at boot after NVS load and replaces
+  `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` as the runtime brightness cap.
+- `quiet_enabled` — boolean, default `true`. False keeps the display on and
+  disables quiet transitions.
+- `quiet_grace_seconds` — integer `5..86400` seconds, default `60`. Inactivity
+  grace before display-only quiet mode starts while networking stays online.
+
+The embedded portal exposes these controls in a **Device & display** section:
+a brightness range slider with synchronized numeric value, a quiet-mode
+checkbox with explanation, and a quiet grace-seconds field that is
+disabled/dimmed while quiet mode is off (its submitted value is preserved).
+`GET /api/config` returns the values and `POST /api/config` accepts partial
+updates; invalid types, unsupported `schema_version`, or out-of-range
+values reject the update atomically without changing live configuration.
+Existing schema-1/2/3 NVS blobs migrate to schema 4 without erasing storage and
+keep Wi-Fi, VPN, HTTPS, and hostname fields while receiving the new defaults.
+All state-changing portal and API requests require the canonical
+`X-Signet-Request: 1` header; no other request-guard header is accepted.
 
 ## Provisioning and recovery
 
@@ -349,7 +394,8 @@ Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
 
 ## HTTPS certificate, MagicDNS FQDN and access controls
 
-Configuration schema 2 adds three fields (defaults in parentheses):
+Configuration schema 4 includes these HTTPS/access fields (introduced in
+schema 2; defaults in parentheses):
 
 - `web_https` (true) — request an ACME certificate for the node's Headscale /
   Tailscale MagicDNS name and serve the normal config UI over HTTPS.
@@ -368,7 +414,7 @@ Configuration schema 2 adds three fields (defaults in parentheses):
 `CONFIG_SIGNET_CERT_ACME_DIRECTORY`), uses ECDSA P-256 ES256 account/certificate
 keys, publishes `_acme-challenge.<fqdn>` TXT values through the control-plane
 `POST /machine/set-dns`, stores the PEM certificate chain, private key, account
-key and account URL in the legacy NVS namespace `mira_cert` (preserved for
+key and account URL in the preserved NVS namespace `mira_cert` (unchanged for
 existing devices), and renews about 30 days
 before expiry. Headscale must advertise `CertDomains` and support
 `/machine/set-dns` (for example Headscale 0.30+ with certificate/DNS challenge
@@ -490,8 +536,8 @@ warns on stderr about dropped bytes, and updates its cursor from
 `X-Signet-Console-Cursor`. Without `--follow` it prints one snapshot;
 `--follow` keeps polling, retries transient network errors with backoff and
 exits cleanly on Ctrl-C. `ota` sends the exact image bytes as
-`application/octet-stream` with `X-Signet-Request: 1` and the legacy
-`X-MIRA-Request: 1`, then prints the JSON result or error. `ota` uploads the
+`application/octet-stream` with `X-Signet-Request: 1`, then prints the JSON
+result or error. `ota` uploads the
 app image only (`build/signet_one.bin`), not the merged release image
 (`dist/signet_one-<version>.bin` or `build/signet_one_merged.bin`); the merged
 image is only for browser/Web Serial flashing and has the wrong layout for
@@ -509,7 +555,7 @@ the device. Example `curl` calls:
 curl --fail --cacert ca.pem https://mira-one.<tailnet>/api/console
 curl --fail --cacert ca.pem 'https://mira-one.<tailnet>/api/console?after=0'
 curl --fail --cacert ca.pem \
-  -H 'X-Signet-Request: 1' -H 'X-MIRA-Request: 1' \
+  -H 'X-Signet-Request: 1' \
   -H 'Content-Type: application/octet-stream' \
   --data-binary @build/signet_one.bin \
   https://mira-one.<tailnet>/api/ota
@@ -529,9 +575,9 @@ from assets embedded in `components/signet_web/`:
   `/api/*` endpoints (status, console, config GET/POST, scan, reboot, OTA, and
   agent request) with schemas, examples, access notes, and redacted/placeholder
   values. It also carries the `x-signet-guide` integration guide (base URLs,
-  guards/headers/Origin rules, configuration schema v3 and secret handling,
-  console cursor polling, OTA uploads, agent requests, `tools/device_web.py`,
-  and playground usage).
+  canonical `X-Signet-Request: 1` guards/Origin rules, configuration schema 4
+  with display settings and secret handling, console cursor polling, OTA
+  uploads, agent requests, `tools/device_web.py`, and playground usage).
 - `GET /api/docs.css` — self-hosted stylesheet (`text/css; charset=utf-8`).
 - `GET /api/docs.js` — self-hosted vanilla JavaScript viewer/playground
   (`application/javascript; charset=utf-8`). Spec and guide text is rendered
@@ -555,7 +601,6 @@ rather than exercised in a live browser in this environment.
 
 - `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`signetone-setup`).
 - `CONFIG_SIGNET_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
-- `CONFIG_SIGNET_QUIET_GRACE_MS` — quiet-mode idle grace period (60000 ms; `0` disables).
 - `CONFIG_SIGNET_VPN_ENABLED` — compile/advertise VPN support (default y).
 - `CONFIG_SIGNET_DEMO_ENABLED` — built-in UI demo sequence (default y).
 
@@ -563,34 +608,35 @@ rather than exercised in a live browser in this environment.
 
 - `CONFIG_SIGNET_LED_ENABLED` — enable onboard RGB status LED (default y).
 - `CONFIG_SIGNET_LED_GPIO` — status LED GPIO (default 48; reserved pins refused).
-- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — brightness ceiling percent (default 15).
+- `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — pre-config boot fallback brightness
+  percent (default 15); schema-v4 `led_brightness` overrides it at runtime.
 - `CONFIG_SIGNET_LED_COLOR_ORDER` — WS2812 byte order (default GRB).
 
 ## Kconfig highlights (`components/signet_cert/Kconfig`)
 
 - `CONFIG_SIGNET_CERT_ACME_DIRECTORY` — ACME v2 directory URL (default Let's Encrypt).
 
-## Historical names and compatibility
+## Preserved deployment identifiers
 
-Current Signet One branding replaces the former working name MIRA / MIRA ONE in
-operational code, UI copy and build outputs. Historical documents under `docs/`
-(including `docs/security-audit-2026-12-22.md`, plans and specs) retain the
-former name for provenance and are intentionally not rewritten.
+Some stored and deployment identifiers keep the `mira` prefix so existing
+devices retain configuration, certificates, ACME metadata, and DNS identity
+across OTA. They are preserved storage/deployment identifiers, not API aliases:
 
-The following legacy identifiers remain intentionally unchanged for storage,
-live DNS/ACME/SNI and migration compatibility with existing devices:
-
-- Config NVS namespace `mira_cfg` (key `config`, magic `0x4d495241u`), schema 2
-  and schema-1 migration; legacy blobs are never erased on load or OTA.
+- Config NVS namespace `mira_cfg` (key `config`, magic `0x4d495241u`), with
+  schema-1/schema-2/schema-3 migration; stored blobs are never erased on load or
+  OTA.
 - Cert NVS namespace `mira_cert` with keys `cert`, `key`, `domain`, `acct_url`,
   `acct_dir`, and DRBG personalization literals `mira_cert_pair` /
   `mira_cert_acme`.
 - Network setup-boot NVS namespace `mira_net`.
 - Default/fallback hostname `mira-one` and live domain/tailnet identifiers such
   as `mira-one.head.js-head.nan.whka.de`.
-- Firmware accepts both `X-Signet-Request: 1` and legacy
-  `X-MIRA-Request: 1`; `scripts/setup_esp_idf.sh` prefers `SIGNET_IDF_DIR` with
-  legacy `MIRA_IDF_DIR` fallback.
+
+Mutating portal/API requests accept only `X-Signet-Request: 1` with the exact
+value `1`; `scripts/setup_esp_idf.sh` uses `SIGNET_IDF_DIR` (default
+`$HOME/.local/esp-idf-v5.5.7`). Historical documents under `docs/` retain older
+project names for provenance, while active code, API docs, tools, scripts, and
+README use current Signet One naming.
 
 ## Verification status and limits
 
@@ -604,7 +650,9 @@ path, APSTA setup+station coexistence, stable interactive login probe and
 Tailscale `AuthURL` surfaced through `/api/status`, including logout/re-login
 pending follow-up without crashes. Config schema-2 fields and migration,
 tailnet source checks, same-user policy and ACME/HTTPS compilation are covered
-by host tests/builds only.
+by host tests/builds only. Schema-4 display settings, schema-3 to schema-4 NVS
+migration, canonical request-header enforcement, the refreshed portal controls,
+and identity/API-doc audits are covered by host tests and static checks.
 
 Done in the browser-login follow-up: config/Kconfig validation and JSON
 `null` clearing are host-tested, the portal JS/HTML status flow is implemented,

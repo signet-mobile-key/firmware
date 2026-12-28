@@ -26,6 +26,11 @@ signet_quiet_action_t signet_quiet_step(signet_quiet_state_t *st, uint32_t now_m
                                     bool portal_busy, bool setup_active);
 bool signet_quiet_is_quiet(const signet_quiet_state_t *st);
 
+/* Convert persisted quiet settings to the millisecond grace period used by
+ * signet_quiet_step(). Disabled quiet mode (or a zero grace) yields 0, which
+ * disables quiet transitions. */
+uint32_t signet_quiet_grace_ms(bool quiet_enabled, uint32_t quiet_grace_seconds);
+
 #ifdef __cplusplus
 }
 #endif

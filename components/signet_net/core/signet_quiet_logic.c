@@ -50,3 +50,12 @@ bool signet_quiet_is_quiet(const signet_quiet_state_t *st)
 {
     return st != NULL && st->quiet;
 }
+
+uint32_t signet_quiet_grace_ms(bool quiet_enabled, uint32_t quiet_grace_seconds)
+{
+    if (!quiet_enabled)
+        return 0u;
+    if (quiet_grace_seconds > UINT32_MAX / 1000u)
+        return UINT32_MAX;
+    return quiet_grace_seconds * 1000u;
+}

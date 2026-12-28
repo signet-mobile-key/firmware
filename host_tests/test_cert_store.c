@@ -1,4 +1,4 @@
-/* Host tests for legacy certificate NVS store preservation. */
+/* Host tests for preserved certificate NVS store. */
 #include <stdio.h>
 #include <string.h>
 
@@ -6,7 +6,7 @@
 #include "nvs_mock.h"
 #include "test_util.h"
 
-static void test_namespace_is_legacy_literal(void)
+static void test_namespace_is_preserved_literal(void)
 {
     CHECK(strcmp(signet_cert_store_namespace(), "mira_cert") == 0);
     CHECK(strcmp(SIGNET_CERT_NVS_NAMESPACE, "mira_cert") == 0);
@@ -78,7 +78,7 @@ static void test_missing_identity_does_not_erase(void)
     CHECK(nvs_mock_has("mira_cert", "acct_url"));
 }
 
-static void test_saves_remain_in_legacy_namespace(void)
+static void test_saves_remain_in_preserved_namespace(void)
 {
     nvs_mock_reset();
     CHECK(signet_cert_store_save_str("domain", "node.example.com"));
@@ -94,10 +94,10 @@ static void test_saves_remain_in_legacy_namespace(void)
 
 int main(void)
 {
-    RUN_TEST(test_namespace_is_legacy_literal);
+    RUN_TEST(test_namespace_is_preserved_literal);
     RUN_TEST(test_load_preserves_stored_cert_key_and_account_fields);
     RUN_TEST(test_missing_identity_does_not_erase);
-    RUN_TEST(test_saves_remain_in_legacy_namespace);
+    RUN_TEST(test_saves_remain_in_preserved_namespace);
     printf("test_cert_store: all tests passed\n");
     return 0;
 }

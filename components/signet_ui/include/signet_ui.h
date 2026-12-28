@@ -46,6 +46,11 @@ typedef enum {
     SIGNET_MOTION_BEACON
 } signet_motion_t;
 
+typedef enum {
+    SIGNET_UI_COLOR_STATIC = 0,
+    SIGNET_UI_COLOR_FLOW
+} signet_ui_color_mode_t;
+
 typedef struct {
     uint32_t id;
     char name[24];
@@ -55,6 +60,7 @@ typedef struct {
     signet_motion_t motion;
     uint16_t transition_ms;
     uint16_t particle_count;
+    signet_ui_color_mode_t color_mode;
 } signet_ui_state_desc_t;
 
 const signet_ui_state_desc_t *signet_ui_builtin_state(signet_state_id_t id);

@@ -34,6 +34,7 @@ static bool descs_equal(const signet_ui_state_desc_t *a, const signet_ui_state_d
     return a->id == b->id && a->glyph == b->glyph && a->bg == b->bg &&
            a->motion == b->motion && a->transition_ms == b->transition_ms &&
            a->particle_count == b->particle_count &&
+           a->color_mode == b->color_mode &&
            a->palette[0] == b->palette[0] && a->palette[1] == b->palette[1] &&
            a->palette[2] == b->palette[2] && strncmp(a->name, b->name, sizeof(a->name)) == 0;
 }

@@ -29,11 +29,9 @@ bool signet_jbuf_append_fmt(signet_jbuf_t *jb, const char *fmt, ...);
 bool signet_portal_content_type_json(const char *ct);
 bool signet_portal_origin_matches(const char *origin, const char *host, bool https);
 
-/* Validate the custom request guard headers. Both the canonical
- * X-Signet-Request header and legacy X-MIRA-Request are accepted; any
- * present guard header must have value "1", and at least one must be present. */
-bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value,
-                                      bool has_legacy, const char *legacy_value);
+/* Validate the canonical custom request guard: X-Signet-Request must be
+ * present with the exact value "1". */
+bool signet_portal_request_headers_ok(bool has_signet, const char *signet_value);
 
 /* Validate the optional /api/console query string (empty or
  * "after=<decimal uint32>") and format decimal uint32 response headers. */

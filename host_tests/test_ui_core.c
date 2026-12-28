@@ -88,6 +88,278 @@ static void test_strip_clips_particles_and_fills_background(void)
     CHECK(sizeof(signet_ui_core_t) <= 32768);
 }
 
+static uint16_t expected_background(uint16_t bg, int x, int y)
+{
+    uint32_t br = (bg >> 11) & 0x1F, bgc = (bg >> 5) & 0x3F, bb = bg & 0x1F;
+    const int cx = SIGNET_UI_WIDTH / 2, cy = SIGNET_UI_HEIGHT / 2;
+    int dx = x - cx;
+    int dy = y - cy;
+    int d2 = dx * dx + dy * dy;
+    int vign = (d2 > 95 * 95) ? -((d2 - 95 * 95) / 600) : 0;
+    int r = (int)br + (vign > -4 ? vign / 3 : -1);
+    int g = (int)bgc + (vign > -8 ? vign / 2 : -1);
+    int b = (int)bb + (vign > -4 ? vign / 3 : -1);
+    if (r < 0) r = 0;
+    if (r > 31) r = 31;
+    if (g < 0) g = 0;
+    if (g > 63) g = 63;
+    if (b < 0) b = 0;
+    if (b > 31) b = 31;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static void test_online_declares_flow_and_builtin_states_are_static(void)
+{
+    for (int id = SIGNET_STATE_BOOT; id <= SIGNET_STATE_LAST_BUILTIN; id++) {
+        const signet_ui_state_desc_t *d = signet_ui_builtin_state((signet_state_id_t)id);
+        TEST_ASSERT(d != NULL);
+        if (id == SIGNET_STATE_ONLINE)
+            TEST_ASSERT(d->color_mode == SIGNET_UI_COLOR_FLOW);
+        else
+            TEST_ASSERT(d->color_mode == SIGNET_UI_COLOR_STATIC);
+    }
+    TEST_ASSERT(signet_ui_builtin_state(SIGNET_STATE_BOOT)->color_mode == SIGNET_UI_COLOR_STATIC);
+    TEST_ASSERT(signet_ui_builtin_state(SIGNET_STATE_IDLE)->color_mode == SIGNET_UI_COLOR_STATIC);
+    TEST_ASSERT(signet_ui_builtin_state(SIGNET_STATE_READY)->color_mode == SIGNET_UI_COLOR_STATIC);
+
+    const signet_ui_state_desc_t *online = signet_ui_builtin_state(SIGNET_STATE_ONLINE);
+    const signet_ui_state_desc_t *vpn_connecting =
+        signet_ui_builtin_state(SIGNET_STATE_VPN_CONNECTING);
+    TEST_ASSERT(online->color_mode == SIGNET_UI_COLOR_FLOW);
+    TEST_ASSERT(online->palette[0] == 0x07E0);
+    TEST_ASSERT(online->palette[1] == 0x07FF);
+    TEST_ASSERT(online->palette[2] == 0xA81F);
+    TEST_ASSERT(online->bg == 0x0841);
+    TEST_ASSERT(online->bg == vpn_connecting->bg);
+    const uint8_t *online_mask = signet_glyph_find("online");
+    TEST_ASSERT(online_mask != NULL);
+    TEST_ASSERT(online->glyph != NULL);
+    TEST_ASSERT(memcmp(online->glyph, online_mask, SIGNET_GLYPH_BYTES) == 0);
+    TEST_ASSERT(memcmp(online->glyph, signet_glyph_cloud, SIGNET_GLYPH_BYTES) != 0);
+    TEST_ASSERT(online->motion == SIGNET_MOTION_GLYPH);
+}
+
+static void test_online_particle_colors_flow_deterministically(void)
+{
+    static uint16_t fb_a[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    static uint16_t fb_b[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    signet_ui_core_t a, b;
+    signet_ui_core_init(&a, 0x13579BDFu);
+    signet_ui_core_init(&b, 0x13579BDFu);
+    const signet_ui_state_desc_t *online = signet_ui_builtin_state(SIGNET_STATE_ONLINE);
+    TEST_ASSERT(online != NULL);
+    TEST_ASSERT(signet_ui_core_apply_state(&a, online, 0));
+    TEST_ASSERT(signet_ui_core_apply_state(&b, online, 0));
+
+    const uint32_t times[] = {0, 1000, 2000, 3000};
+    uint16_t colors_at_zero[SIGNET_UI_MAX_PARTICLES];
+    size_t count = 0;
+    bool changed = false;
+    unsigned distinct = 0;
+    for (size_t ti = 0; ti < sizeof(times) / sizeof(times[0]); ti++) {
+        signet_ui_core_step(&a, times[ti]);
+        signet_ui_core_step(&b, times[ti]);
+        size_t na = 0, nb = 0;
+        const signet_particle_t *pa = signet_ui_core_particles(&a, &na);
+        const signet_particle_t *pb = signet_ui_core_particles(&b, &nb);
+        TEST_ASSERT(pa != NULL && pb != NULL);
+        TEST_ASSERT(na == nb && na > 0);
+        count = na;
+        for (size_t i = 0; i < na; i++)
+            TEST_ASSERT(pa[i].color == pb[i].color);
+        for (size_t i = 0; i < SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT; i++) {
+            fb_a[i] = 0xBEEF;
+            fb_b[i] = 0xBEEF;
+        }
+        render_frame(&a, fb_a);
+        render_frame(&b, fb_b);
+        TEST_ASSERT(memcmp(fb_a, fb_b, sizeof(fb_a)) == 0);
+
+        if (ti == 0) {
+            for (size_t i = 0; i < count; i++)
+                colors_at_zero[i] = pa[i].color;
+        } else if (ti == 1) {
+            for (size_t i = 0; i < count; i++) {
+                if (pa[i].color != colors_at_zero[i]) changed = true;
+            }
+        }
+        if (ti == sizeof(times) / sizeof(times[0]) - 1) {
+            for (size_t i = 0; i < count; i++) {
+                TEST_ASSERT(pa[i].color != online->bg);
+                bool seen = false;
+                for (size_t j = 0; j < i; j++) {
+                    if (pa[j].color == pa[i].color) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) distinct++;
+            }
+        }
+    }
+    TEST_ASSERT(changed);
+    TEST_ASSERT(distinct >= 2);
+}
+
+static void test_online_background_remains_static(void)
+{
+    static uint16_t fb_t0[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    static uint16_t fb_t1500[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    static uint16_t bg_frame[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    const signet_ui_state_desc_t *online = signet_ui_builtin_state(SIGNET_STATE_ONLINE);
+    TEST_ASSERT(online != NULL);
+
+    signet_ui_core_t core, empty;
+    signet_ui_core_init(&core, 0x2468ACE0u);
+    TEST_ASSERT(signet_ui_core_apply_state(&core, online, 0));
+    empty = core;
+    empty.particle_count = 0;
+
+    const int corners[][2] = {
+        {0, 0}, {SIGNET_UI_WIDTH - 1, 0},
+        {0, SIGNET_UI_HEIGHT - 1}, {SIGNET_UI_WIDTH - 1, SIGNET_UI_HEIGHT - 1}
+    };
+    signet_ui_core_step(&core, 0);
+    render_frame(&core, fb_t0);
+    signet_ui_core_step(&core, 1500);
+    render_frame(&core, fb_t1500);
+    for (size_t i = 0; i < sizeof(corners) / sizeof(corners[0]); i++) {
+        int x = corners[i][0], y = corners[i][1];
+        uint16_t expected = expected_background(online->bg, x, y);
+        size_t idx = (size_t)y * SIGNET_UI_WIDTH + (size_t)x;
+        TEST_ASSERT(fb_t0[idx] == expected);
+        TEST_ASSERT(fb_t1500[idx] == expected);
+        TEST_ASSERT(fb_t0[idx] == fb_t1500[idx]);
+    }
+
+    render_frame(&empty, bg_frame);
+    for (int y = 0; y < SIGNET_UI_HEIGHT; y++) {
+        for (int x = 0; x < SIGNET_UI_WIDTH; x++) {
+            size_t idx = (size_t)y * SIGNET_UI_WIDTH + (size_t)x;
+            TEST_ASSERT(bg_frame[idx] == expected_background(online->bg, x, y));
+        }
+    }
+    signet_ui_core_step(&empty, 1500);
+    static uint16_t bg_later[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    render_frame(&empty, bg_later);
+    TEST_ASSERT(memcmp(bg_frame, bg_later, sizeof(bg_frame)) == 0);
+}
+
+static void test_static_state_particles_do_not_flow(void)
+{
+    const signet_state_id_t states[] = {SIGNET_STATE_IDLE, SIGNET_STATE_READY};
+    for (size_t si = 0; si < sizeof(states) / sizeof(states[0]); si++) {
+        const signet_ui_state_desc_t *desc = signet_ui_builtin_state(states[si]);
+        TEST_ASSERT(desc != NULL);
+        TEST_ASSERT(desc->color_mode == SIGNET_UI_COLOR_STATIC);
+
+        signet_ui_core_t core;
+        signet_ui_core_init(&core, 0x0BADF00Du);
+        TEST_ASSERT(signet_ui_core_apply_state(&core, desc, 0));
+        signet_ui_core_step(&core, 1500);
+        size_t count = 0;
+        const signet_particle_t *p = signet_ui_core_particles(&core, &count);
+        TEST_ASSERT(p != NULL && count > 0);
+        uint16_t steady[SIGNET_UI_MAX_PARTICLES];
+        for (size_t i = 0; i < count; i++) {
+            TEST_ASSERT(p[i].color == desc->palette[i % 3]);
+            steady[i] = p[i].color;
+        }
+        const uint32_t later[] = {2500, 3500};
+        for (size_t ti = 0; ti < sizeof(later) / sizeof(later[0]); ti++) {
+            signet_ui_core_step(&core, later[ti]);
+            p = signet_ui_core_particles(&core, &count);
+            for (size_t i = 0; i < count; i++) {
+                TEST_ASSERT(p[i].color == steady[i]);
+                TEST_ASSERT(p[i].color == desc->palette[i % 3]);
+            }
+        }
+    }
+}
+
+static void test_particle_count_update_preserves_prefix_and_transition(void)
+{
+    signet_ui_core_t core;
+    signet_ui_core_init(&core, 0x12345678u);
+    signet_ui_state_desc_t base = *signet_ui_builtin_state(SIGNET_STATE_OTA_UPDATING);
+    base.particle_count = 64;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &base, 1000));
+    uint32_t start = core.transition_start_ms;
+    uint32_t end = core.transition_end_ms;
+    signet_ui_core_step(&core, 1250);
+    TEST_ASSERT(core.particle_count == 64);
+
+    signet_particle_t before[SIGNET_UI_MAX_PARTICLES];
+    memcpy(before, core.p, 64 * sizeof(before[0]));
+
+    /* OTA progress grows particle_count mid-transition. Existing particles
+     * and the transition timeline must stay untouched. */
+    signet_ui_state_desc_t grow = base;
+    grow.particle_count = 80;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &grow, 1300));
+    TEST_ASSERT(core.particle_count == 80);
+    TEST_ASSERT(core.transition_start_ms == start);
+    TEST_ASSERT(core.transition_end_ms == end);
+    TEST_ASSERT(memcmp(core.p, before, 64 * sizeof(before[0])) == 0);
+    for (size_t i = 64; i < core.particle_count; i++) {
+        TEST_ASSERT(core.p[i].x >= 0 && core.p[i].x <= SIGNET_UI_WIDTH * 65536);
+        TEST_ASSERT(core.p[i].y >= 0 && core.p[i].y <= SIGNET_UI_HEIGHT * 65536);
+        TEST_ASSERT(core.p[i].color == base.palette[i % 3]);
+    }
+
+    /* Further updates after the transition ends also avoid restarting it. */
+    signet_ui_core_step(&core, 3000);
+    memcpy(before, core.p, 80 * sizeof(before[0]));
+    signet_ui_state_desc_t more = base;
+    more.particle_count = 96;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &more, 3100));
+    TEST_ASSERT(core.particle_count == 96);
+    TEST_ASSERT(core.transition_start_ms == start);
+    TEST_ASSERT(core.transition_end_ms == end);
+    TEST_ASSERT(memcmp(core.p, before, 80 * sizeof(before[0])) == 0);
+
+    /* Shrinking keeps the remaining prefix too. */
+    signet_ui_state_desc_t shrink = base;
+    shrink.particle_count = 72;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &shrink, 3200));
+    TEST_ASSERT(core.particle_count == 72);
+    TEST_ASSERT(core.transition_start_ms == start);
+    TEST_ASSERT(core.transition_end_ms == end);
+    TEST_ASSERT(memcmp(core.p, before, 72 * sizeof(before[0])) == 0);
+}
+
+static void test_beacon_fills_center_without_shrinking_extent(void)
+{
+    signet_ui_core_t core;
+    signet_ui_core_init(&core, 0x12345678u);
+    TEST_ASSERT(signet_ui_core_apply_state(&core,
+                                            signet_ui_builtin_state(SIGNET_STATE_SETUP), 0));
+    const int64_t cx = (int64_t)(SIGNET_UI_WIDTH / 2) << 16;
+    const int64_t cy = (int64_t)(SIGNET_UI_HEIGHT / 2) << 16;
+    const int64_t near2 = (2LL << 16) * (2LL << 16);
+    const int64_t outer2 = (78LL << 16) * (78LL << 16);
+
+    for (uint32_t now = 33; now <= 4000; now += 33) {
+        signet_ui_core_step(&core, now);
+        if (now < 2000) continue; /* steady state after transition */
+        size_t count = 0;
+        const signet_particle_t *p = signet_ui_core_particles(&core, &count);
+        TEST_ASSERT(p != NULL && count > 0);
+        int64_t nearest = INT64_MAX, farthest = 0;
+        for (size_t i = 0; i < count; i++) {
+            int64_t dx = (int64_t)p[i].x - cx;
+            int64_t dy = (int64_t)p[i].y - cy;
+            int64_t d2 = dx * dx + dy * dy;
+            if (d2 < nearest) nearest = d2;
+            if (d2 > farthest) farthest = d2;
+        }
+        /* BEACON is a continuous spiral beacon: it must keep the center
+         * covered (no square/round hole) while still reaching the outer ring. */
+        TEST_ASSERT(nearest <= near2);
+        TEST_ASSERT(farthest >= outer2);
+    }
+}
+
 static void test_glyph_sampling_bounded_deterministic(void)
 {
     uint8_t empty[SIGNET_GLYPH_BYTES] = {0};
@@ -122,6 +394,12 @@ int main(void)
     puts("test_ui_core");
     RUN_TEST(test_frame_render_is_bounded_and_deterministic);
     RUN_TEST(test_strip_clips_particles_and_fills_background);
+    RUN_TEST(test_online_declares_flow_and_builtin_states_are_static);
+    RUN_TEST(test_online_particle_colors_flow_deterministically);
+    RUN_TEST(test_online_background_remains_static);
+    RUN_TEST(test_static_state_particles_do_not_flow);
+    RUN_TEST(test_particle_count_update_preserves_prefix_and_transition);
+    RUN_TEST(test_beacon_fills_center_without_shrinking_extent);
     RUN_TEST(test_glyph_sampling_bounded_deterministic);
     puts("OK");
     return 0;
