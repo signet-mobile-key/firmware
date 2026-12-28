@@ -14,6 +14,19 @@ def test_patched_vpn_sources_do_not_require_ipv4():
     wg = _read("src/ml_wg_mgr.c")
     assert "100.64.0.1" not in wg, "ml_wg_mgr.c still has the IPv4-only temporary address"
     assert "if (!v6fwd_active(ml) || !p->has_ip6" not in wg, "IPv6 peer route is gated on router mode"
+    assert "#ifdef CONFIG_ML_ROUTER_IPV6\n    if (!ml->has_vpn_ip6 || !p->has_ip6" not in wg, (
+        "IPv6 peer WireGuard allowed-IP sync is gated on router mode"
+    )
+    assert "static void wg_peer_sync_ip6" in wg
+    assert "#if LWIP_IPV6\n    if (p->wg_peer_index < 0 || !ml->wg_netif) return;" in wg, (
+        "IPv6 peer WireGuard allowed-IP sync must compile whenever LWIP_IPV6 is enabled"
+    )
+    assert "ml_addr_usable_v6(p->vpn_ip6)" in wg, (
+        "IPv6 peer allowed-IP sync must reject unusable addresses"
+    )
+    assert "wireguardif_remove_allowed_ip(" in wg, (
+        "IPv6 peer allowed-IP sync must remove stale addresses"
+    )
     assert "if (ml->vpn_ip == 0 && !ml->has_vpn_ip6)" in wg, "WG init must reject an empty address set"
     assert "ctx.ip6 = ml->has_vpn_ip6" in wg, "WG netif does not install IPv6 for normal peers"
     assert "if (v6) {\n            ml_filter_set_local6" in wg, "IPv6 filter is not enabled for normal peers"

@@ -24,6 +24,7 @@
 #include "lwip/netif.h"
 #include "lwip/pbuf.h"
 #include "lwip/ip4_addr.h"
+#include "lwip/ip6_addr.h"
 #include "lwip/ip_addr.h"
 #include "lwip/ip.h"
 #include "lwip/tcpip.h"
@@ -50,8 +51,12 @@ static const char *TAG = "ml_wg_mgr";
 /* Forward declarations */
 static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx);
 static void disco_ping_round(microlink_t *ml, int peer_idx, bool force);
-static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip);
-static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip);
+static void wg_mgr_send_cmm_addr(microlink_t *ml, uint32_t peer_vpn_ip,
+                                  const uint8_t peer_vpn_ip6[16], bool has_ip6);
+static esp_err_t wg_mgr_trigger_handshake_addr(microlink_t *ml, uint32_t dest_vpn_ip,
+                                               const uint8_t dest_vpn_ip6[16], bool has_ip6);
+static int find_peer_by_addr(microlink_t *ml, uint32_t vpn_ip,
+                             const uint8_t vpn_ip6[16], bool has_ip6);
 
 /* DISCO message types */
 #define DISCO_MSG_PING          0x01
@@ -358,6 +363,31 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
 #endif
 #if LWIP_IPV6
     if (ctx->ip6) {
+        /* lwIP's IPv6 input path (and specifically ESP-IDF's default
+         * lwip_hook_ip6_input()) requires slot 0 - the link-local slot - to
+         * hold a non-ANY address. With only our global tailnet address
+         * installed, every inbound IPv6 packet on this netif was silently
+         * eaten by the default hook before ip6_input() or TCP ever saw it.
+         * The tunnel is point-to-point and does not run NDP, but it still
+         * needs a link-local address in slot 0. Derive a deterministic
+         * fe80::/64 address from the tailnet address's interface identifier. */
+        ip6_addr_t ll;
+        memset(&ll, 0, sizeof(ll));
+        ll.addr[0] = PP_HTONL(0xfe800000UL);
+        ll.addr[1] = 0;
+        memcpy(&ll.addr[2], &ctx->ip6addr[8], 8);
+        s8_t ll_idx = -1;
+        err_t ll_err = netif_add_ip6_address(ctx->netif, &ll, &ll_idx);
+        if (ll_err == ERR_OK && ll_idx >= 0) {
+            /* Direct state write: see the comment below about avoiding
+             * ESP-IDF's nd6 netif callback. DAD is unnecessary on the
+             * tunnel. */
+            ctx->netif->ip6_addr_state[ll_idx] = IP6_ADDR_PREFERRED;
+        } else {
+            ESP_LOGW("ml_wg_mgr", "WG netif link-local IPv6 add failed rc=%d idx=%d",
+                     (int)ll_err, (int)ll_idx);
+        }
+
         /* Our tailnet IPv6 address, usable at once (no DAD over a point-to-
          * point tunnel): lwIP then routes the tailnet /64 into the tunnel,
          * and NAT66 maps peers' IPv6 to the LAN address. */
@@ -365,7 +395,8 @@ static void wg_netif_bring_up_in_tcpip(void *arg) {
         memset(&a, 0, sizeof(a));
         memcpy(a.addr, ctx->ip6addr, 16);
         s8_t i = -1;
-        if (netif_add_ip6_address(ctx->netif, &a, &i) == ERR_OK && i >= 0) {
+        err_t add6_err = netif_add_ip6_address(ctx->netif, &a, &i);
+        if (add6_err == ERR_OK && i >= 0) {
             /* Set the state directly: netif_ip6_addr_set_state() runs the
              * netif callbacks, and ESP-IDF's (esp_netif_internal_nd6_cb)
              * takes netif->state for an esp_netif_t, which on this netif is
@@ -528,11 +559,35 @@ static bool v6fwd_active(const microlink_t *ml) {
 }
 #endif
 
-/* Add the peer's tailnet IPv6 /128 to its WireGuard peer (exit node only),
- * so its IPv6 passes the inner-source check and replies find it. */
+/* Add the peer's tailnet IPv6 /128 to its WireGuard peer, so its IPv6 passes
+ * the inner-source check and outbound/replies find it. This is needed for
+ * ordinary IPv6-only tailnet peers, not just subnet-router/exit-node mode. */
 static void wg_peer_sync_ip6(microlink_t *ml, ml_peer_t *p) {
-#ifdef CONFIG_ML_ROUTER_IPV6
-    if (!ml->has_vpn_ip6 || !p->has_ip6 || p->ip6_installed || p->wg_peer_index < 0 || !ml->wg_netif) return;
+#if LWIP_IPV6
+    if (p->wg_peer_index < 0 || !ml->wg_netif) return;
+
+    bool want = ml->has_vpn_ip6 && p->has_ip6 && ml_addr_usable_v6(p->vpn_ip6);
+    bool changed = want && p->ip6_installed &&
+                   memcmp(p->ip6_installed_addr, p->vpn_ip6, 16) != 0;
+
+    /* Remove a stale /128 when the peer's IPv6 changed or disappeared. This
+     * keeps the allowed-IP slot from being exhausted by address churn and
+     * stops the old address from passing the inner-source check. */
+    if (p->ip6_installed && (!want || changed)) {
+        ip_addr_t old_ip, old_mask;
+        memset(&old_ip, 0, sizeof(old_ip));
+        memset(&old_mask, 0, sizeof(old_mask));
+        IP_SET_TYPE_VAL(old_ip, IPADDR_TYPE_V6);
+        IP_SET_TYPE_VAL(old_mask, IPADDR_TYPE_V6);
+        memcpy(ip_2_ip6(&old_ip)->addr, p->ip6_installed_addr, 16);
+        memset(ip_2_ip6(&old_mask)->addr, 0xFF, 16);
+        wireguardif_remove_allowed_ip((struct netif *)ml->wg_netif,
+                                      (u8_t)p->wg_peer_index, &old_ip, &old_mask);
+        p->ip6_installed = false;
+        memset(p->ip6_installed_addr, 0, sizeof(p->ip6_installed_addr));
+    }
+    if (!want || p->ip6_installed) return;
+
     ip_addr_t ip, mask;
     memset(&ip, 0, sizeof(ip));
     memset(&mask, 0, sizeof(mask));
@@ -542,6 +597,8 @@ static void wg_peer_sync_ip6(microlink_t *ml, ml_peer_t *p) {
     memset(ip_2_ip6(&mask)->addr, 0xFF, 16);
     if (wireguardif_add_allowed_ip((struct netif *)ml->wg_netif, (u8_t)p->wg_peer_index, &ip, &mask) == ERR_OK) {
         p->ip6_installed = true;
+        memcpy(p->ip6_installed_addr, p->vpn_ip6, 16);
+        ESP_LOGI(TAG, "Added IPv6 /128 allowed IP for peer %s", p->hostname);
     } else {
         ESP_LOGW(TAG, "Could not add the IPv6 address of %s to its WireGuard peer", p->hostname);
     }
@@ -813,9 +870,27 @@ static int find_peer_by_key(microlink_t *ml, const uint8_t *pubkey) {
 }
 
 static int find_peer_by_ip(microlink_t *ml, uint32_t vpn_ip) {
+    if (vpn_ip == 0) return -1;
     for (int i = 0; i < ml->peer_count; i++) {
         if (ml->peers[i].active && ml->peers[i].vpn_ip == vpn_ip) {
             return i;
+        }
+    }
+    return -1;
+}
+
+static int find_peer_by_addr(microlink_t *ml, uint32_t vpn_ip,
+                             const uint8_t vpn_ip6[16], bool has_ip6) {
+    if (vpn_ip != 0) {
+        int idx = find_peer_by_ip(ml, vpn_ip);
+        if (idx >= 0) return idx;
+    }
+    if (has_ip6 && vpn_ip6) {
+        for (int i = 0; i < ml->peer_count; i++) {
+            if (ml->peers[i].active && ml->peers[i].has_ip6 &&
+                memcmp(ml->peers[i].vpn_ip6, vpn_ip6, 16) == 0) {
+                return i;
+            }
         }
     }
     return -1;
@@ -854,7 +929,11 @@ static bool merge_endpoints(ml_peer_t *p, const ml_peer_update_t *update) {
         uint64_t preserved_last_ping = 0;
         bool found = false;
         for (int j = 0; j < old_count && j < ML_MAX_ENDPOINTS; j++) {
-            if (old[j].ip == update->endpoints[i].ip && old[j].port == update->endpoints[i].port) {
+            if (old[j].is_ipv6 == update->endpoints[i].is_ipv6 &&
+                (update->endpoints[i].is_ipv6
+                     ? memcmp(old[j].ip6, update->endpoints[i].ip6, 16) == 0
+                     : old[j].ip == update->endpoints[i].ip) &&
+                old[j].port == update->endpoints[i].port) {
                 preserved_last_ping = old[j].last_ping_ms;
                 found = true;
                 break;
@@ -862,6 +941,10 @@ static bool merge_endpoints(ml_peer_t *p, const ml_peer_update_t *update) {
         }
         if (!found) changed = true;
         p->endpoints[i].ip = update->endpoints[i].ip;
+        if (update->endpoints[i].is_ipv6)
+            memcpy(p->endpoints[i].ip6, update->endpoints[i].ip6, 16);
+        else
+            memset(p->endpoints[i].ip6, 0, sizeof(p->endpoints[i].ip6));
         p->endpoints[i].port = update->endpoints[i].port;
         p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
         p->endpoints[i].last_ping_ms = preserved_last_ping;
@@ -874,7 +957,8 @@ static void remove_peer_idx(microlink_t *ml, int idx);
 static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     /* Peer allowlist filter: don't waste WG slots on non-allowed peers.
      * Still process updates for existing peers (they may become allowed later). */
-    if (!ml_config_peer_is_allowed(ml->config_httpd, update->vpn_ip)) {
+    if (!ml_config_peer_addr_is_allowed(ml->config_httpd, update->vpn_ip,
+                                        update->vpn_ip6, update->has_ip6)) {
         return -1;  /* Silently skip — peer not in allowlist */
     }
 
@@ -887,7 +971,16 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
          * (the netif didn't exist) and must take the full add below, or
          * every handshake from them fails with "peer not found". */
         bool installed = (e->wg_peer_index >= 0) || (ml->wg_netif == NULL);
-        if (installed && (update->vpn_ip == 0 || e->vpn_ip == update->vpn_ip)) {
+        bool same_addr;
+        if (update->addresses_valid) {
+            same_addr = e->vpn_ip == update->vpn_ip &&
+                        e->has_ip6 == update->has_ip6 &&
+                        (!update->has_ip6 ||
+                         memcmp(e->vpn_ip6, update->vpn_ip6, 16) == 0);
+        } else {
+            same_addr = (update->vpn_ip == 0 || e->vpn_ip == update->vpn_ip);
+        }
+        if (installed && same_addr) {
             /* Metadata refresh of a known peer: keep its WireGuard session,
              * validated direct path and per-endpoint ping history. (Re-adding
              * here used to reset all DISCO state on every PeersChanged.) */
@@ -911,9 +1004,11 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             }
             if (update->online_valid) e->online = update->online;
             if (update->has_ip6 && (!e->has_ip6 || memcmp(e->vpn_ip6, update->vpn_ip6, 16) != 0)) {
+                /* Keep ip6_installed/addr so wg_peer_sync_ip6 removes the
+                 * stale /128 before installing the new one. */
                 memcpy(e->vpn_ip6, update->vpn_ip6, 16);
                 e->has_ip6 = true;
-                e->ip6_installed = false;
+                persist = true;
             }
             wg_peer_sync_ip6(ml, e);
             if (merge_endpoints(e, update)) persist = true;
@@ -921,10 +1016,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
             ESP_LOGD(TAG, "Refreshed peer %s (idx=%d)", e->hostname, idx);
             return idx;
         }
-        /* VPN IP changed: the WireGuard allowed-IP must follow, so drop the
-         * WG peer and fall through to a full re-add below. */
+        /* VPN address changed: the WireGuard allowed-IPs must follow, so
+         * drop the WG peer and fall through to a full re-add below. */
         if (installed) {
-            ESP_LOGI(TAG, "Peer %s changed VPN IP, re-installing", update->hostname);
+            ESP_LOGI(TAG, "Peer %s changed its VPN address, re-installing", update->hostname);
         }
         if (e->wg_peer_index >= 0 && ml->wg_netif) {
             wireguardif_remove_peer((struct netif *)ml->wg_netif, (u8_t)e->wg_peer_index);
@@ -970,8 +1065,18 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
                 }
             }
             if (evict_idx >= 0) {
-                char evict_ip[16];
-                microlink_ip_to_str(ml->peers[evict_idx].vpn_ip, evict_ip);
+                char evict_ip[46];
+                if (ml->peers[evict_idx].vpn_ip != 0) {
+                    char v4[16];
+                    microlink_ip_to_str(ml->peers[evict_idx].vpn_ip, v4);
+                    strlcpy(evict_ip, v4, sizeof(evict_ip));
+                } else if (ml->peers[evict_idx].has_ip6) {
+                    ip6_addr_t a6;
+                    memcpy(a6.addr, ml->peers[evict_idx].vpn_ip6, 16);
+                    ip6addr_ntoa_r(&a6, evict_ip, sizeof(evict_ip));
+                } else {
+                    strlcpy(evict_ip, "none", sizeof(evict_ip));
+                }
                 ESP_LOGW(TAG, "Evicting LRU peer %s (%s) for priority peer %s",
                          ml->peers[evict_idx].hostname, evict_ip, update->hostname);
                 /* Full removal like every other path: WireGuard peer, NVS
@@ -1022,8 +1127,13 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->netmap_gen = update->netmap_gen;
     p->vpn_ip = update->vpn_ip;
     p->has_ip6 = update->has_ip6;
-    if (update->has_ip6) memcpy(p->vpn_ip6, update->vpn_ip6, 16);
+    if (update->has_ip6) {
+        memcpy(p->vpn_ip6, update->vpn_ip6, 16);
+    } else {
+        memset(p->vpn_ip6, 0, sizeof(p->vpn_ip6));
+    }
     p->ip6_installed = false;
+    memset(p->ip6_installed_addr, 0, sizeof(p->ip6_installed_addr));
     memcpy(p->public_key, update->public_key, 32);
     memcpy(p->disco_key, update->disco_key, 32);
     strncpy(p->hostname, update->hostname, sizeof(p->hostname) - 1);
@@ -1038,6 +1148,10 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->endpoint_count = update->endpoint_count;
     for (int i = 0; i < update->endpoint_count && i < ML_MAX_ENDPOINTS; i++) {
         p->endpoints[i].ip = update->endpoints[i].ip;
+        if (update->endpoints[i].is_ipv6)
+            memcpy(p->endpoints[i].ip6, update->endpoints[i].ip6, 16);
+        else
+            memset(p->endpoints[i].ip6, 0, sizeof(p->endpoints[i].ip6));
         p->endpoints[i].port = update->endpoints[i].port;
         p->endpoints[i].is_ipv6 = update->endpoints[i].is_ipv6;
         p->endpoints[i].last_ping_ms = 0;
@@ -1058,8 +1172,18 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
     p->wg_peer_index = -1;
     p->last_hs_kick_ms = 0;
 
-    char ip_str[16];
-    microlink_ip_to_str(update->vpn_ip, ip_str);
+    char ip_str[46];
+    if (update->vpn_ip != 0) {
+        char ip4_str[16];
+        microlink_ip_to_str(update->vpn_ip, ip4_str);
+        strlcpy(ip_str, ip4_str, sizeof(ip_str));
+    } else if (update->has_ip6) {
+        ip6_addr_t a6;
+        memcpy(a6.addr, update->vpn_ip6, 16);
+        ip6addr_ntoa_r(&a6, ip_str, sizeof(ip_str));
+    } else {
+        strlcpy(ip_str, "none", sizeof(ip_str));
+    }
     ESP_LOGI(TAG, "Peer added: %s (%s) idx=%d endpoints=%d derp=%d key=%02x%02x%02x%02x%02x%02x%02x%02x",
              p->hostname, ip_str, idx, p->endpoint_count, p->derp_region,
              p->public_key[0], p->public_key[1], p->public_key[2], p->public_key[3],
@@ -1086,12 +1210,29 @@ static int add_peer(microlink_t *ml, const ml_peer_update_t *update) {
          * 2. Inbound validation: checks decrypted packet SOURCE IP matches
          *    peer's allowed_source_ips (wireguardif.c:507)
          * Must be set to the PEER's VPN IP for both to work correctly. */
-        uint8_t ip_a = (p->vpn_ip >> 24) & 0xFF;
-        uint8_t ip_b = (p->vpn_ip >> 16) & 0xFF;
-        uint8_t ip_c = (p->vpn_ip >> 8) & 0xFF;
-        uint8_t ip_d = p->vpn_ip & 0xFF;
-        IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, ip_a, ip_b, ip_c, ip_d);
-        IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
+        /* Use the shared allowlist policy helper to decide which addresses
+         * to install. IPv6-only peers have no IPv4 /32 at all (leaving the
+         * wireguardif_peer fields any), avoiding a bogus 0.0.0.0/32; their
+         * /128 is added after the WG peer exists by wg_peer_sync_ip6(). */
+        char v4_text[16] = {0};
+        char v6_text[64] = {0};
+        if (p->vpn_ip != 0) microlink_ip_to_str(p->vpn_ip, v4_text);
+        if (p->has_ip6) {
+            ip6_addr_t a6;
+            memcpy(a6.addr, p->vpn_ip6, 16);
+            ip6addr_ntoa_r(&a6, v6_text, sizeof(v6_text));
+        }
+        char allowed[4][64];
+        size_t n_allowed = ml_peer_allowed_ips(p->vpn_ip != 0 ? v4_text : NULL,
+                                               (p->has_ip6 && v6_text[0]) ? v6_text : NULL,
+                                               allowed, 4);
+        for (size_t ai = 0; ai < n_allowed; ai++) {
+            if (strchr(allowed[ai], ':')) continue;
+            unsigned a = 0, b = 0, c = 0, d = 0;
+            if (sscanf(allowed[ai], "%u.%u.%u.%u", &a, &b, &c, &d) != 4) continue;
+            IP4_ADDR(&wg_peer.allowed_ip.u_addr.ip4, a, b, c, d);
+            IP4_ADDR(&wg_peer.allowed_mask.u_addr.ip4, 255, 255, 255, 255);
+        }
 
         /* Leave the endpoint BLANK: data output goes via DERP until DISCO
          * validates a direct path (Tailscale semantics). Pre-installing
@@ -1243,9 +1384,13 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
     ml_peer_t *p = &ml->peers[idx];
 
     if (update->user_valid) { p->user_id = update->user_id; p->user_valid = true; }
-    if (update->key_valid && memcmp(p->public_key, update->public_key, 32) != 0) {
-        /* Node key rotated: the WireGuard peer must be re-created under the
-         * new key (the old key must stop being accepted). */
+
+    bool key_rotated = update->key_valid &&
+                       memcmp(p->public_key, update->public_key, 32) != 0;
+    bool v4_changed = update->addresses_valid && update->vpn_ip != p->vpn_ip;
+    if (key_rotated || v4_changed) {
+        /* Node key rotated or IPv4 changed: the WireGuard peer must be
+         * re-created (old key rejected / new IPv4 /32 installed). */
         ml_peer_update_t *re = ml_psram_calloc(1, sizeof(ml_peer_update_t));
         if (!re) return;
         re->action = ML_PEER_ADD;
@@ -1253,12 +1398,21 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
         re->user_id = p->user_id;
         re->user_valid = p->user_valid;
         re->netmap_gen = p->netmap_gen;
-        re->vpn_ip = p->vpn_ip;
-        memcpy(re->public_key, update->public_key, 32);
+        re->vpn_ip = update->addresses_valid ? update->vpn_ip : p->vpn_ip;
+        re->addresses_valid = true;
+        if (update->addresses_valid) {
+            re->has_ip6 = update->has_ip6;
+            if (update->has_ip6) memcpy(re->vpn_ip6, update->vpn_ip6, 16);
+        } else {
+            re->has_ip6 = p->has_ip6;
+            if (p->has_ip6) memcpy(re->vpn_ip6, p->vpn_ip6, 16);
+        }
+        memcpy(re->public_key, key_rotated ? update->public_key : p->public_key, 32);
         re->key_valid = true;
         memcpy(re->disco_key, update->disco_valid ? update->disco_key : p->disco_key, 32);
         re->disco_valid = true;
-        strlcpy(re->hostname, p->hostname, sizeof(re->hostname));
+        strlcpy(re->hostname, update->hostname[0] ? update->hostname : p->hostname,
+                sizeof(re->hostname));
         re->derp_region = update->derp_region > 0 ? update->derp_region : p->derp_region;
         re->online = update->online_valid ? update->online : p->online;
         re->online_valid = true;
@@ -1268,12 +1422,33 @@ static void patch_peer(microlink_t *ml, const ml_peer_update_t *update) {
             re->endpoints[i].ip = src_eps ? src_eps->endpoints[i].ip : p->endpoints[i].ip;
             re->endpoints[i].port = src_eps ? src_eps->endpoints[i].port : p->endpoints[i].port;
             re->endpoints[i].is_ipv6 = src_eps ? src_eps->endpoints[i].is_ipv6 : p->endpoints[i].is_ipv6;
+            if (re->endpoints[i].is_ipv6) {
+                memcpy(re->endpoints[i].ip6,
+                       src_eps ? src_eps->endpoints[i].ip6 : p->endpoints[i].ip6, 16);
+            }
         }
-        ESP_LOGI(TAG, "Peer %s rotated its node key, re-installing", p->hostname);
+        ESP_LOGI(TAG, "Peer %s %s, re-installing", p->hostname,
+                 key_rotated ? "rotated its node key" : "changed IPv4 address");
         remove_peer_idx(ml, idx);
         add_peer(ml, re);
         free(re);
         return;
+    }
+
+    if (update->addresses_valid) {
+        bool v6_changed = update->has_ip6 != p->has_ip6 ||
+                          (update->has_ip6 &&
+                           memcmp(update->vpn_ip6, p->vpn_ip6, 16) != 0);
+        if (v6_changed) {
+            if (update->has_ip6) {
+                memcpy(p->vpn_ip6, update->vpn_ip6, 16);
+                p->has_ip6 = true;
+            } else {
+                memset(p->vpn_ip6, 0, sizeof(p->vpn_ip6));
+                p->has_ip6 = false;
+            }
+            wg_peer_sync_ip6(ml, p);
+        }
     }
 
     if (update->disco_valid && memcmp(p->disco_key, update->disco_key, 32) != 0) {
@@ -1328,8 +1503,10 @@ static void process_peer_updates(microlink_t *ml) {
             sweep_stale_peers(ml, update->netmap_gen);
             break;
         case ML_PEER_REQ_HANDSHAKE:
-            wg_mgr_trigger_handshake(ml, update->vpn_ip);
-            wg_mgr_send_cmm(ml, update->vpn_ip);
+            wg_mgr_trigger_handshake_addr(ml, update->vpn_ip, update->vpn_ip6,
+                                          update->has_ip6);
+            wg_mgr_send_cmm_addr(ml, update->vpn_ip, update->vpn_ip6,
+                                 update->has_ip6);
             break;
         case ML_PEER_REQ_CMM_ALL:
             /* (Re)start from the first slot; cmm_sweep_step() paces it. */
@@ -1370,7 +1547,8 @@ static void cmm_sweep_step(microlink_t *ml) {
     ml->cmm_sweep_last_ms = now;
 }
 
-esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
+esp_err_t ml_wg_mgr_post_request_addr(microlink_t *ml, int action, uint32_t vpn_ip,
+                                      const uint8_t vpn_ip6[16], bool has_ip6) {
     if (!ml || !ml->peer_update_queue) return ESP_ERR_INVALID_STATE;
     if (action != ML_PEER_REQ_HANDSHAKE && action != ML_PEER_REQ_CMM_ALL) {
         return ESP_ERR_INVALID_ARG;
@@ -1379,6 +1557,8 @@ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
     if (!req) return ESP_ERR_NO_MEM;
     req->action = action;
     req->vpn_ip = vpn_ip;
+    req->has_ip6 = has_ip6 && vpn_ip6 != NULL;
+    if (req->has_ip6) memcpy(req->vpn_ip6, vpn_ip6, 16);
     /* Never block the caller: a full queue means wg_mgr is already busy
      * applying a large MapResponse, and the request is only a nudge. */
     if (xQueueSend(ml->peer_update_queue, &req, 0) != pdTRUE) {
@@ -1387,6 +1567,10 @@ esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
     }
     ml_wg_mgr_wake(ml);
     return ESP_OK;
+}
+
+esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip) {
+    return ml_wg_mgr_post_request_addr(ml, action, vpn_ip, NULL, false);
 }
 
 /* ============================================================================
@@ -2301,9 +2485,10 @@ static void disco_send_call_me_maybe(microlink_t *ml, int peer_idx) {
 
 /* CallMeMaybe to one peer, for ML_PEER_REQ_HANDSHAKE (wg_mgr task only).
  * Skip on cellular: our endpoints are behind CGNAT and unreachable. */
-static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
+static void wg_mgr_send_cmm_addr(microlink_t *ml, uint32_t peer_vpn_ip,
+                                  const uint8_t peer_vpn_ip6[16], bool has_ip6) {
     if (ml_at_socket_is_ready()) return;  /* cellular: CMM useless */
-    int idx = find_peer_by_ip(ml, peer_vpn_ip);
+    int idx = find_peer_by_addr(ml, peer_vpn_ip, peer_vpn_ip6, has_ip6);
     if (idx >= 0) {
         disco_send_call_me_maybe(ml, idx);
     }
@@ -2325,10 +2510,11 @@ static void wg_mgr_send_cmm(microlink_t *ml, uint32_t peer_vpn_ip) {
  *
  * The direct handshake arrives at the peer's magicsock UDP socket, wakes
  * the lazy peer, and wireguard-go processes the init and responds. */
-static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip) {
+static esp_err_t wg_mgr_trigger_handshake_addr(microlink_t *ml, uint32_t dest_vpn_ip,
+                                               const uint8_t dest_vpn_ip6[16], bool has_ip6) {
     if (!ml || !ml->wg_netif) return ESP_ERR_INVALID_STATE;
 
-    int idx = find_peer_by_ip(ml, dest_vpn_ip);
+    int idx = find_peer_by_addr(ml, dest_vpn_ip, dest_vpn_ip6, has_ip6);
     if (idx < 0) return ESP_ERR_NOT_FOUND;
 
     ml_peer_t *p = &ml->peers[idx];
@@ -2375,14 +2561,34 @@ static esp_err_t wg_mgr_trigger_handshake(microlink_t *ml, uint32_t dest_vpn_ip)
 static void wg_publish_session_state(microlink_t *ml) {
     struct netif *netif = (struct netif *)ml->wg_netif;
     for (int i = 0; i < ML_MAX_PEERS; i++) {
-        uint32_t up_ip = 0;
+        bool up = false;
         const ml_peer_t *p = &ml->peers[i];
         if (netif && i < ml->peer_count && p->active && p->wg_peer_index >= 0 &&
             wireguardif_peer_is_up(netif, (u8_t)p->wg_peer_index, NULL, NULL) == ERR_OK) {
-            up_ip = p->vpn_ip;
+            up = true;
         }
-        if (__atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_RELAXED) != up_ip) {
-            __atomic_store_n(&ml->wg_session_up_ip[i], up_ip, __ATOMIC_RELEASE);
+        uint32_t up_v4 = up ? p->vpn_ip : 0;
+        bool have_v6 = up && p->has_ip6;
+        uint8_t up_v6[16];
+        memset(up_v6, 0, sizeof(up_v6));
+        if (have_v6) memcpy(up_v6, p->vpn_ip6, 16);
+
+        uint8_t was_valid = __atomic_load_n(&ml->wg_session_up_valid[i], __ATOMIC_ACQUIRE);
+        bool same = was_valid && up &&
+                    __atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_RELAXED) == up_v4 &&
+                    (have_v6
+                         ? memcmp(ml->wg_session_up_ip6[i], up_v6, 16) == 0
+                         : ml->wg_session_up_ip6[i][0] == 0 &&
+                           ml->wg_session_up_ip6[i][15] == 0);
+        if (same) continue;
+        if (!up && !was_valid) continue;
+
+        /* Clear valid first, update the snapshot, then republish it. */
+        __atomic_store_n(&ml->wg_session_up_valid[i], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&ml->wg_session_up_ip[i], up_v4, __ATOMIC_RELAXED);
+        memcpy(ml->wg_session_up_ip6[i], up_v6, 16);
+        if (up && (up_v4 != 0 || have_v6)) {
+            __atomic_store_n(&ml->wg_session_up_valid[i], 1, __ATOMIC_RELEASE);
         }
     }
 }
@@ -2390,10 +2596,28 @@ static void wg_publish_session_state(microlink_t *ml) {
 bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip) {
     if (!ml || vpn_ip == 0) return false;
     for (int i = 0; i < ML_MAX_PEERS; i++) {
-        if (__atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_ACQUIRE) == vpn_ip) {
+        if (__atomic_load_n(&ml->wg_session_up_valid[i], __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&ml->wg_session_up_ip[i], __ATOMIC_ACQUIRE) == vpn_ip) {
             return true;
         }
     }
+    return false;
+}
+
+bool ml_wg_mgr_peer_is_up_ip6(microlink_t *ml, const uint8_t vpn_ip6[16]) {
+    if (!ml || !vpn_ip6) return false;
+    for (int i = 0; i < ML_MAX_PEERS; i++) {
+        if (!__atomic_load_n(&ml->wg_session_up_valid[i], __ATOMIC_ACQUIRE)) continue;
+        if (memcmp(ml->wg_session_up_ip6[i], vpn_ip6, 16) == 0) return true;
+    }
+    return false;
+}
+
+bool ml_wg_mgr_peer_is_up_addr(microlink_t *ml, uint32_t vpn_ip,
+                               const uint8_t vpn_ip6[16], bool has_ip6) {
+    if (!ml) return false;
+    if (vpn_ip != 0 && ml_wg_mgr_peer_is_up(ml, vpn_ip)) return true;
+    if (has_ip6 && vpn_ip6 && ml_wg_mgr_peer_is_up_ip6(ml, vpn_ip6)) return true;
     return false;
 }
 
@@ -2436,8 +2660,8 @@ static void disco_periodic_probes(microlink_t *ml) {
 
         /* Peer allowlist filter: check early so we can skip expensive work.
          * Inbound DISCO pings from any peer are still answered (don't break remote). */
-        bool peer_allowed = ml_config_peer_is_allowed(
-            ml->config_httpd, p->vpn_ip);
+        bool peer_allowed = ml_config_peer_addr_is_allowed(
+            ml->config_httpd, p->vpn_ip, p->vpn_ip6, p->has_ip6);
 
         /* Check if direct path trust has expired (always runs, not throttled) */
         if (p->has_direct_path && now > p->trust_until_ms) {
@@ -2690,7 +2914,9 @@ void ml_wg_mgr_task(void *arg) {
     /* Shutdown WireGuard interface */
     wg_teardown_interface(ml);
     for (int i = 0; i < ML_MAX_PEERS; i++) {
+        __atomic_store_n(&ml->wg_session_up_valid[i], 0, __ATOMIC_RELEASE);
         __atomic_store_n(&ml->wg_session_up_ip[i], 0, __ATOMIC_RELEASE);
+        memset(ml->wg_session_up_ip6[i], 0, 16);
     }
     /* wg_mgr is the only DISCO user: drop the cached shared keys and the
      * cache's copy of our disco private key, which would otherwise outlive

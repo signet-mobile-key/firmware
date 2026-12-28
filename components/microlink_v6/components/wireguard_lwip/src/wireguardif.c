@@ -575,6 +575,33 @@ err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index, const ip_
 	return ok ? ERR_OK : ERR_MEM;
 }
 
+/* Remove an allowed IP from a peer. Used when a peer's tailnet IPv6 address
+ * changes so the stale /128 does not keep one of the WIREGUARD_MAX_SRC_IPS
+ * slots forever. Idempotent: a missing slot is not an error. */
+err_t wireguardif_remove_allowed_ip(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, const ip_addr_t *mask) {
+	struct wireguard_device *device = netif ? (struct wireguard_device *)netif->state : NULL;
+	if (!device || peer_index >= WIREGUARD_MAX_PEERS || !ip || !mask) {
+		return ERR_ARG;
+	}
+	struct wireguard_peer *peer = &device->peers[peer_index];
+	wg_state_lock();
+	if (peer->valid) {
+		for (int x = 0; x < WIREGUARD_MAX_SRC_IPS; x++) {
+			struct wireguard_allowed_ip *allowed = &peer->allowed_source_ips[x];
+			if (allowed->valid && ip_addr_cmp(&allowed->ip, ip) && ip_addr_cmp(&allowed->mask, mask)) {
+				// Clear valid before the fields so lockless readers never
+				// see a half-cleared entry as valid.
+				__atomic_thread_fence(__ATOMIC_RELEASE);
+				allowed->valid = false;
+				__atomic_thread_fence(__ATOMIC_RELEASE);
+				break;
+			}
+		}
+	}
+	wg_state_unlock();
+	return ERR_OK;
+}
+
 static bool peer_add_ip(struct wireguard_peer *peer, ip_addr_t ip, ip_addr_t mask) {
 	bool result = false;
 	struct wireguard_allowed_ip *allowed;
@@ -1103,21 +1130,36 @@ err_t wireguardif_connect(struct netif *netif, u8_t peer_index) {
 		// Check that a valid connect ip and port have been set
 		wg_state_lock();
 		bool have_endpoint = !ip_addr_isany(&peer->connect_ip) && (peer->connect_port > 0);
+		bool already_retrying = false;
 		if (have_endpoint) {
-			// Set the flag that we want to try connecting
-			peer->active = true;
-			peer->ip = peer->connect_ip;
-			peer->port = peer->connect_port;
-			// Force immediate handshake to the new endpoint
-			peer->send_handshake = true;
-			peer->last_initiation_tx = 0;
-			// A fresh connect request starts a new give-up cycle - see
-			// MAX_TIMER_HANDSHAKES in should_send_initiation().
-			peer->handshake_attempts = 0;
+			// Repeated callers (e.g. the TCP API retrying every 5 s) must
+			// not keep resetting the give-up counter and bypass the
+			// MAX_TIMER_HANDSHAKES/REKEY_ATTEMPT_TIME budget. If this peer
+			// is already in the same connect attempt cycle, leave the
+			// state machine alone and let REKEY_TIMEOUT pace the retries.
+			already_retrying = peer->active &&
+				!ip_addr_isany(&peer->ip) &&
+				ip_addr_cmp(&peer->ip, &peer->connect_ip) &&
+				peer->port == peer->connect_port &&
+				peer->handshake_attempts > 0;
+			if (!already_retrying) {
+				// Set the flag that we want to try connecting
+				peer->active = true;
+				peer->ip = peer->connect_ip;
+				peer->port = peer->connect_port;
+				// Force immediate handshake to the new endpoint
+				peer->send_handshake = true;
+				peer->last_initiation_tx = 0;
+				// A fresh connect request starts a new give-up cycle - see
+				// MAX_TIMER_HANDSHAKES in should_send_initiation().
+				peer->handshake_attempts = 0;
+			}
 		}
 		wg_state_unlock();
 		if (have_endpoint) {
-			wireguard_start_handshake(netif, peer);
+			if (!already_retrying) {
+				wireguard_start_handshake(netif, peer);
+			}
 			result = ERR_OK;
 		} else {
 			result = ERR_ARG;
@@ -1273,7 +1315,13 @@ err_t wireguardif_add_peer(struct netif *netif, struct wireguardif_peer *p, u8_t
 					} else {
 						peer->keepalive_interval = p->keep_alive;
 					}
-					peer_add_ip(peer, p->allowed_ip, p->allowed_mask);
+					// IPv6-only peers have no IPv4 /32 to add; wireguardif_peer_init
+					// leaves both fields any (0.0.0.0/0? no: mask is any too), so
+					// only install an IPv4 allowed IP when one was configured. The
+					// /128 is added after the peer exists via wireguardif_add_allowed_ip().
+					if (!ip_addr_isany(&p->allowed_ip) || !ip_addr_isany(&p->allowed_mask)) {
+						peer_add_ip(peer, p->allowed_ip, p->allowed_mask);
+					}
 					memcpy(peer->greatest_timestamp, p->greatest_timestamp, sizeof(peer->greatest_timestamp));
 
 					wg_state_lock();
@@ -1680,29 +1728,48 @@ err_t wireguardif_connect_derp(struct netif *netif, u8_t peer_index) {
 	err_t result = wireguardif_lookup_peer(netif, peer_index, &peer);
 	if (result == ERR_OK) {
 		wg_state_lock();
-		// Mark peer as active so timer will initiate handshakes
-		peer->active = true;
-		// Force immediate handshake by setting send_handshake flag
-		peer->send_handshake = true;
-		// CRITICAL: Clear endpoint IP/port to force DERP relay output!
-		// Without this, wireguardif_dest_output() will try UDP to old endpoint
-		ip_addr_set_any(false, &peer->ip);
-		peer->port = 0;
-		// Force immediate handshake - clear last_initiation_tx to bypass REKEY_TIMEOUT
-		// This is safe because DISCO has confirmed the path works
-		peer->last_initiation_tx = 0;
-		// A fresh connect-via-DERP request starts a new give-up cycle -
-		// see MAX_TIMER_HANDSHAKES in should_send_initiation(). Without
-		// this, a peer that never actually responds (e.g. has trimmed us,
-		// or the DERP path itself is bad) gets a handshake retried every
-		// REKEY_TIMEOUT (5s) forever - nothing else in this function or
-		// its caller (wireguardif_periodic()'s own timer loop) ever
-		// clears peer->active if the session never establishes.
-		peer->handshake_attempts = 0;
+		// If this peer is already actively retrying via DERP, do not reset
+		// handshake_attempts or restart immediately: wireguardif_periodic()
+		// already retries at REKEY_TIMEOUT until MAX_TIMER_HANDSHAKES, when
+		// active is cleared and a fresh request starts a new cycle.
+		bool already_retrying = peer->active &&
+			ip_addr_isany(&peer->ip) && peer->port == 0 &&
+			peer->handshake_attempts > 0;
+		if (!already_retrying) {
+			// Mark peer as active so the periodic state machine initiates
+			// handshakes and retries with backoff.
+			peer->active = true;
+			// Force immediate handshake by setting send_handshake flag
+			peer->send_handshake = true;
+			// CRITICAL: Clear endpoint IP/port to force DERP relay output!
+			// Without this, wireguardif_dest_output() will try UDP to old endpoint
+			ip_addr_set_any(false, &peer->ip);
+			peer->port = 0;
+			// Force immediate handshake - clear last_initiation_tx to bypass REKEY_TIMEOUT
+			// for the first attempt of this cycle.
+			peer->last_initiation_tx = 0;
+			// A fresh connect-via-DERP request starts a new give-up cycle - see
+			// MAX_TIMER_HANDSHAKES in should_send_initiation(). Peers that never
+			// answer stop after ~REKEY_ATTEMPT_TIME instead of retrying forever.
+			peer->handshake_attempts = 0;
+		}
 		wg_state_unlock();
-		// Now start handshake immediately
-		wireguard_start_handshake(netif, peer);
+		if (!already_retrying) {
+			// Now start handshake immediately
+			wireguard_start_handshake(netif, peer);
+		}
 		result = ERR_OK;
 	}
 	return result;
+}
+
+bool wireguardif_peer_is_connecting(struct netif *netif, u8_t peer_index) {
+	struct wireguard_peer *peer;
+	if (wireguardif_lookup_peer(netif, peer_index, &peer) != ERR_OK) {
+		return false;
+	}
+	wg_state_lock();
+	bool connecting = peer->active && peer->handshake_attempts > 0;
+	wg_state_unlock();
+	return connecting;
 }

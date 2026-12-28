@@ -148,41 +148,47 @@ static esp_err_t ensure_stun_socket(microlink_t *ml) {
 esp_err_t ml_stun_resolve_servers(microlink_t *ml) {
     struct addrinfo *res = NULL;
 
-    /* Determine primary STUN host — use parsed DERPMap home region if available */
+    /* Determine primary STUN host from the shared DERPMap resolver. The
+     * selected node may be stun-only, and the resolver falls back to the
+     * first usable region when the server home region is absent/avoided. */
     const char *primary_host = ML_STUN_PRIMARY_HOST;
     uint16_t primary_port = ML_STUN_PRIMARY_PORT;
+    uint16_t target_region = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+    static const uint8_t zero16[16] = {0};
 
     if (ml->derp_region_count > 0) {
-        /* Find home region (derp_home_region) or fallback to first region */
-        uint16_t target_region = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
-        for (int i = 0; i < ml->derp_region_count; i++) {
-            if (ml->derp_regions[i].region_id == target_region &&
-                ml->derp_regions[i].node_count > 0 &&
-                ml->derp_regions[i].nodes[0].hostname[0]) {
-                primary_host = ml->derp_regions[i].nodes[0].hostname;
-                if (ml->derp_regions[i].nodes[0].stun_port > 0) {
-                    primary_port = ml->derp_regions[i].nodes[0].stun_port;
+        ml_derp_choice_t choice;
+        if (ml_derp_select_region(ml->derp_regions, ml->derp_region_count,
+                                  target_region, true, &choice) && choice.node) {
+            const ml_derp_node_t *node = choice.node;
+            target_region = choice.region_id;
+            if (node->stun_port > 0) primary_port = node->stun_port;
+            primary_host = node->hostname[0] ? node->hostname : NULL;
+            /* Prefer literal addresses when present to skip DNS. */
+            if (ml->stun_primary_ip == 0 && node->ipv4[0]) {
+                unsigned a, b, c, d;
+                if (sscanf(node->ipv4, "%u.%u.%u.%u", &a, &b, &c, &d) == 4 &&
+                    a <= 255 && b <= 255 && c <= 255 && d <= 255) {
+                    ml->stun_primary_ip = (a << 24) | (b << 16) | (c << 8) | d;
+                    char ip_str[16];
+                    microlink_ip_to_str(ml->stun_primary_ip, ip_str);
+                    ESP_LOGI(TAG, "STUN primary from DERPMap: %s:%u (region %d)",
+                             ip_str, primary_port, target_region);
                 }
-                /* If node has direct IPv4, use it to skip DNS */
-                if (ml->stun_primary_ip == 0 && ml->derp_regions[i].nodes[0].ipv4[0]) {
-                    unsigned a, b, c, d;
-                    if (sscanf(ml->derp_regions[i].nodes[0].ipv4, "%u.%u.%u.%u",
-                               &a, &b, &c, &d) == 4) {
-                        ml->stun_primary_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                        char ip_str[16];
-                        microlink_ip_to_str(ml->stun_primary_ip, ip_str);
-                        ESP_LOGI(TAG, "STUN primary from DERPMap: %s:%u (region %d)",
-                                 ip_str, primary_port, target_region);
-                    }
+            }
+            if (memcmp(ml->stun_primary_ip6, zero16, 16) == 0 && node->ipv6[0]) {
+                ip6_addr_t ip6;
+                if (ip6addr_aton(node->ipv6, &ip6)) {
+                    memcpy(ml->stun_primary_ip6, ip6.addr, 16);
+                    ESP_LOGI(TAG, "STUN primary from DERPMap IPv6 (region %d)", target_region);
                 }
-                break;
             }
         }
     }
 
-    /* Resolve primary: Tailscale DERP STUN server (if not already resolved from DERPMap IPv4) */
-    static const uint8_t zero16[16] = {0};
-    if (ml->stun_primary_ip == 0 && memcmp(ml->stun_primary_ip6, zero16, 16) == 0) {
+    /* Resolve primary: Tailscale DERP STUN server (if not already resolved from DERPMap) */
+    if (primary_host && ml->stun_primary_ip == 0 &&
+        memcmp(ml->stun_primary_ip6, zero16, 16) == 0) {
         char port_str[6];
         snprintf(port_str, sizeof(port_str), "%u", primary_port);
         /* Use AF_UNSPEC to accept whatever DNS returns (IPv4 or IPv6) */

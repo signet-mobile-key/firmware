@@ -88,6 +88,71 @@ static bool printable_nonempty(const char *s, size_t max_len, size_t *len_out)
     return true;
 }
 
+const char *signet_wifi_security_name(uint8_t security)
+{
+    switch ((signet_wifi_security_t)security) {
+    case SIGNET_WIFI_SECURITY_OPEN: return "open";
+    case SIGNET_WIFI_SECURITY_OWE: return "owe";
+    case SIGNET_WIFI_SECURITY_WPA2_PSK: return "wpa2-psk";
+    case SIGNET_WIFI_SECURITY_WPA3_PSK: return "wpa3-psk";
+    case SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE: return "wpa2-enterprise";
+    case SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE: return "wpa3-enterprise";
+    }
+    return "open";
+}
+
+bool signet_wifi_security_parse(const char *name, uint8_t *out)
+{
+    if (!name || !out) {
+        return false;
+    }
+    static const struct {
+        const char *name;
+        uint8_t security;
+    } map[] = {
+        {"open", SIGNET_WIFI_SECURITY_OPEN},
+        {"owe", SIGNET_WIFI_SECURITY_OWE},
+        {"wpa2-psk", SIGNET_WIFI_SECURITY_WPA2_PSK},
+        {"wpa3-psk", SIGNET_WIFI_SECURITY_WPA3_PSK},
+        {"wpa2-enterprise", SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE},
+        {"wpa3-enterprise", SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (strcmp(name, map[i].name) == 0) {
+            *out = map[i].security;
+            return true;
+        }
+    }
+    return false;
+}
+
+uint8_t signet_wifi_security_from_auth(int authmode)
+{
+    /* Keep these values aligned with ESP-IDF wifi_auth_mode_t without making
+     * the portable config component depend on the ESP-IDF Wi-Fi headers. */
+    switch (authmode) {
+    case 0: /* WIFI_AUTH_OPEN */
+        return SIGNET_WIFI_SECURITY_OPEN;
+    case 9: /* WIFI_AUTH_OWE */
+        return SIGNET_WIFI_SECURITY_OWE;
+    case 6: /* WIFI_AUTH_WPA3_PSK */
+        return SIGNET_WIFI_SECURITY_WPA3_PSK;
+    case 14: /* WIFI_AUTH_WPA3_ENTERPRISE */
+        return SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+    case 2: /* WIFI_AUTH_WPA_PSK */
+    case 3: /* WIFI_AUTH_WPA2_PSK */
+    case 4: /* WIFI_AUTH_WPA_WPA2_PSK */
+    case 7: /* WIFI_AUTH_WPA2_WPA3_PSK */
+        return SIGNET_WIFI_SECURITY_WPA2_PSK;
+    case 5: /* WIFI_AUTH_ENTERPRISE / WPA2_ENTERPRISE */
+    case 15: /* WIFI_AUTH_WPA2_WPA3_ENTERPRISE */
+    case 16: /* WIFI_AUTH_WPA_ENTERPRISE */
+        return SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE;
+    default:
+        return SIGNET_WIFI_SECURITY_WPA2_PSK;
+    }
+}
+
 void signet_config_defaults(signet_config_t *out)
 {
     if (!out) {
@@ -117,33 +182,74 @@ signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, s
     }
 
     size_t n;
-    size_t ssid_len;
-    if (!bounded_len(cfg->wifi_ssid, sizeof cfg->wifi_ssid, &ssid_len)) {
-        set_err(err, err_cap, "Wi-Fi SSID is not terminated");
-        return SIGNET_CFG_ERR_RANGE;
-    }
-    if (ssid_len == 0) {
-        set_err(err, err_cap, "Wi-Fi SSID is required");
+    if (cfg->wifi_count == 0) {
+        set_err(err, err_cap, "at least one Wi-Fi network is required");
         return SIGNET_CFG_ERR_INVALID;
     }
-    if (ssid_len > SIGNET_WIFI_SSID_MAX) {
-        set_err(err, err_cap, "Wi-Fi SSID is too long");
+    if (cfg->wifi_count > SIGNET_WIFI_MAX_NETWORKS) {
+        set_err(err, err_cap, "too many Wi-Fi networks");
         return SIGNET_CFG_ERR_RANGE;
     }
-
-    size_t pass_len;
-    if (!bounded_len(cfg->wifi_password, sizeof cfg->wifi_password, &pass_len)) {
-        set_err(err, err_cap, "Wi-Fi password is not terminated");
-        return SIGNET_CFG_ERR_RANGE;
-    }
-    if (pass_len > SIGNET_WIFI_PASS_MAX - 1) {
-        /* 64 usable bytes cannot fit in a 64-byte WPA passphrase. */
-        set_err(err, err_cap, "Wi-Fi password is too long");
-        return SIGNET_CFG_ERR_RANGE;
-    }
-    if (pass_len > 0 && (pass_len < 8 || pass_len > 63)) {
-        set_err(err, err_cap, "Wi-Fi password must be 8-63 characters or empty");
-        return SIGNET_CFG_ERR_INVALID;
+    for (uint8_t i = 0; i < cfg->wifi_count; i++) {
+        const signet_wifi_network_t *nw = &cfg->wifi_networks[i];
+        size_t ssid_len, pass_len, id_len;
+        if (!bounded_len(nw->ssid, sizeof nw->ssid, &ssid_len)) {
+            set_err(err, err_cap, "Wi-Fi SSID is not terminated");
+            return SIGNET_CFG_ERR_RANGE;
+        }
+        if (ssid_len == 0) {
+            set_err(err, err_cap, "Wi-Fi SSID is required");
+            return SIGNET_CFG_ERR_INVALID;
+        }
+        if (ssid_len > SIGNET_WIFI_SSID_MAX) {
+            set_err(err, err_cap, "Wi-Fi SSID is too long");
+            return SIGNET_CFG_ERR_RANGE;
+        }
+        if (!bounded_len(nw->password, sizeof nw->password, &pass_len)) {
+            set_err(err, err_cap, "Wi-Fi password is not terminated");
+            return SIGNET_CFG_ERR_RANGE;
+        }
+        if (!bounded_len(nw->identity, sizeof nw->identity, &id_len)) {
+            set_err(err, err_cap, "Wi-Fi identity is not terminated");
+            return SIGNET_CFG_ERR_RANGE;
+        }
+        if (nw->security > SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE) {
+            set_err(err, err_cap, "unsupported Wi-Fi security mode");
+            return SIGNET_CFG_ERR_INVALID;
+        }
+        if (nw->security == SIGNET_WIFI_SECURITY_OPEN || nw->security == SIGNET_WIFI_SECURITY_OWE) {
+            if (pass_len != 0 || id_len != 0) {
+                set_err(err, err_cap, "open/OWE Wi-Fi must not carry credentials");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+        } else if (nw->security == SIGNET_WIFI_SECURITY_WPA2_PSK ||
+                   nw->security == SIGNET_WIFI_SECURITY_WPA3_PSK) {
+            if (pass_len < 8 || pass_len > 63) {
+                set_err(err, err_cap, "Wi-Fi PSK must be 8-63 characters");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+            if (id_len != 0) {
+                set_err(err, err_cap, "PSK Wi-Fi must not carry an identity");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+        } else {
+            /* Enterprise credentials are commonly shorter than 8 characters
+             * (e.g. lab/public accounts), so do not apply the PSK length rule. */
+            if (!printable_nonempty(nw->identity, SIGNET_WIFI_IDENTITY_MAX, &id_len)) {
+                set_err(err, err_cap, "Wi-Fi enterprise identity is required and must be printable");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+            if (!printable_nonempty(nw->password, SIGNET_WIFI_PASS_MAX, &pass_len)) {
+                set_err(err, err_cap, "Wi-Fi enterprise password is required and must be printable");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+        }
+        for (uint8_t j = 0; j < i; j++) {
+            if (strcmp(nw->ssid, cfg->wifi_networks[j].ssid) == 0) {
+                set_err(err, err_cap, "duplicate Wi-Fi SSID");
+                return SIGNET_CFG_ERR_INVALID;
+            }
+        }
     }
 
     if (!hostname_ok(cfg->hostname, SIGNET_HOSTNAME_MAX)) {

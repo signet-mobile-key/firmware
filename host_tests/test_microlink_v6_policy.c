@@ -79,6 +79,53 @@ static void test_same_user_policy(void) {
     CHECK(ml_same_user_allowed(true, true, 7, true, 7));
 }
 
+
+static void test_derp_select_prefers_usable_region(void) {
+    ml_derp_region_t r[3];
+    memset(r, 0, sizeof r);
+    r[0].region_id = 9; r[0].avoid = false; r[0].node_count = 1;
+    strcpy(r[0].nodes[0].hostname, "derp9.example");
+    r[1].region_id = 999; r[1].avoid = false; r[1].node_count = 1;
+    strcpy(r[1].nodes[0].hostname, "derp999.example");
+    r[1].nodes[0].derp_port = 8443;
+    r[2].region_id = 1000; r[2].avoid = false; r[2].node_count = 1;
+    strcpy(r[2].nodes[0].hostname, "derp1000.example");
+
+    ml_derp_choice_t c;
+    CHECK(ml_derp_select_region(r, 3, 9, false, &c));
+    CHECK(c.region_id == 9 && c.node_index == 0);
+    CHECK(c.node && strcmp(c.node->hostname, "derp9.example") == 0);
+}
+
+static void test_derp_select_falls_back_when_preferred_missing_or_unusable(void) {
+    ml_derp_region_t r[3];
+    memset(r, 0, sizeof r);
+    r[0].region_id = 9; r[0].avoid = true; r[0].node_count = 1;
+    strcpy(r[0].nodes[0].hostname, "derp9.example");
+    r[1].region_id = 900; r[1].avoid = false; r[1].node_count = 1;
+    r[1].nodes[0].stun_only = true;
+    strcpy(r[1].nodes[0].hostname, "stun900.example");
+    r[2].region_id = 999; r[2].avoid = false; r[2].node_count = 1;
+    strcpy(r[2].nodes[0].hostname, "derp999.example");
+
+    ml_derp_choice_t c;
+    /* Preferred 9 is absent; 900 is stun-only, so DERP picks 999. */
+    CHECK(ml_derp_select_region(r, 3, 9, false, &c));
+    CHECK(c.region_id == 999 && c.node_index == 0);
+    /* Preferred 9 is present but avoided: still skip it. */
+    CHECK(ml_derp_select_region(r, 3, 900, false, &c));
+    CHECK(c.region_id == 999);
+    /* For STUN, the stun-only region is usable and preferred. */
+    CHECK(ml_derp_select_region(r, 3, 900, true, &c));
+    CHECK(c.region_id == 900);
+    CHECK(c.node && c.node->stun_only);
+    /* No usable DERP region at all -> false. */
+    r[2].avoid = true;
+    CHECK(!ml_derp_select_region(r, 3, 9, false, &c));
+    CHECK(!ml_derp_select_region(r, 0, 9, false, &c));
+    CHECK(!ml_derp_select_region(NULL, 3, 9, false, &c));
+}
+
 int main(void) {
     RUN_TEST(test_addr_policy_keeps_ipv4_only);
     RUN_TEST(test_addr_policy_allows_ipv6_only);
@@ -86,5 +133,7 @@ int main(void) {
     RUN_TEST(test_peer_ipv6_installed_without_router_mode);
     RUN_TEST(test_socket_family_accepts_both);
     RUN_TEST(test_same_user_policy);
+    RUN_TEST(test_derp_select_prefers_usable_region);
+    RUN_TEST(test_derp_select_falls_back_when_preferred_missing_or_unusable);
     return 0;
 }

@@ -1239,6 +1239,10 @@ static void delete_slot_semaphores(void)
 
 bool signet_usb_hid_init(void)
 {
+#if !CONFIG_SIGNET_AGENT_USB_HOST
+    ESP_LOGW(TAG, "USB OTG host disabled by CONFIG_SIGNET_AGENT_USB_HOST");
+    return false;
+#else
     portENTER_CRITICAL(&s_init_mux);
     if (__atomic_load_n(&s.started, __ATOMIC_ACQUIRE)) {
         portEXIT_CRITICAL(&s_init_mux);
@@ -1297,6 +1301,7 @@ out:
     __atomic_store_n(&s.started, ok, __ATOMIC_RELEASE);
     __atomic_store_n(&s.init_in_progress, false, __ATOMIC_RELEASE);
     return ok;
+#endif
 }
 
 bool signet_usb_hid_present(void)

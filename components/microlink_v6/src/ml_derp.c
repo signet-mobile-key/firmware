@@ -785,63 +785,27 @@ esp_err_t ml_derp_connect(microlink_t *ml) {
         ml_derp_disconnect(ml);
     }
 
-    /* Determine DERP host/port from DERPMap with node failover.
-     * Always start from node 0 (the first/preferred node in the DERPMap).
-     * Only rotate to a different node after a SUCCESSFUL connection drops,
-     * NOT on connection failure (to avoid bouncing between nodes). */
+    /* Determine DERP host/port from DERPMap using the shared resolver:
+     * use the server-assigned home region when present and usable, otherwise
+     * fall back to the first usable region in the DERPMap. Avoided regions
+     * and STUN-only nodes are skipped. */
     const char *derp_host = ML_DERP_HOST;
     int derp_port = ML_DERP_PORT;
+    uint16_t preferred = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
     /* Track the region actually used, for logging (differs from HomeDERP on fallback) */
-    uint16_t derp_region_used = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
-    bool node_selected = false;
-
-    if (ml->derp_region_count > 0 && ml->derp_home_region > 0) {
-        for (int i = 0; i < ml->derp_region_count; i++) {
-            if (ml->derp_regions[i].region_id == ml->derp_home_region) {
-                /* Always use the first non-stun-only node (preferred node).
-                 * This ensures we connect to the same node as most peers. */
-                for (int attempt = 0; attempt < ml->derp_regions[i].node_count; attempt++) {
-                    if (!ml->derp_regions[i].nodes[attempt].stun_only &&
-                        ml->derp_regions[i].nodes[attempt].hostname[0]) {
-                        derp_host = ml->derp_regions[i].nodes[attempt].hostname;
-                        if (ml->derp_regions[i].nodes[attempt].derp_port > 0) {
-                            derp_port = ml->derp_regions[i].nodes[attempt].derp_port;
-                        }
-                        node_selected = true;
-                        break;
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    /* Fallback for when HomeDERP is not present in the DERPMap.
-     * With headscale-based controllers (e.g. ZTL), HomeDERP may still point
-     * at an official Tailscale region (e.g. 9) while the DERPMap only
-     * contains their own region (e.g. 900). Falling back to the default
-     * ML_DERP_HOST (official) in that case is a dead end — neither auth nor
-     * TLS succeeds against the official DERP — so instead pick the first
-     * usable node (not avoid, not stun-only, has a hostname) from the
-     * DERPMap the controller handed out. In the normal official-Tailscale
-     * case, HomeDERP is in the DERPMap so node_selected is set and this
-     * branch is never taken; behavior is unchanged. */
-    if (!node_selected && ml->derp_region_count > 0) {
-        for (int i = 0; i < ml->derp_region_count && !node_selected; i++) {
-            ml_derp_region_t *r = &ml->derp_regions[i];
-            if (r->avoid) continue;
-            for (int j = 0; j < r->node_count; j++) {
-                if (!r->nodes[j].stun_only && r->nodes[j].hostname[0]) {
-                    derp_host = r->nodes[j].hostname;
-                    derp_port = (r->nodes[j].derp_port > 0) ? r->nodes[j].derp_port
-                                                            : ML_DERP_PORT;
-                    derp_region_used = r->region_id;
-                    node_selected = true;
-                    ESP_LOGW(TAG, "Home DERP region %d not in DERPMap, falling back to region %d (%s)",
-                             ml->derp_home_region, derp_region_used, derp_host);
-                    break;
-                }
-            }
+    uint16_t derp_region_used = preferred;
+    ml_derp_choice_t derp_choice;
+    if (ml->derp_region_count > 0 &&
+        ml_derp_select_region(ml->derp_regions, ml->derp_region_count,
+                              preferred, false, &derp_choice) &&
+        derp_choice.node) {
+        derp_host = derp_choice.node->hostname;
+        derp_port = (derp_choice.node->derp_port > 0) ? derp_choice.node->derp_port
+                                                       : ML_DERP_PORT;
+        derp_region_used = derp_choice.region_id;
+        if (derp_region_used != preferred) {
+            ESP_LOGW(TAG, "Home DERP region %u not usable in DERPMap, falling back to region %u (%s)",
+                     preferred, derp_region_used, derp_host);
         }
     }
 

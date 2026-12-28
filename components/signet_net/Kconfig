@@ -20,8 +20,8 @@ menu "Signet One network"
         help
             Enter quiet mode after this many milliseconds with no attached
             YubiKey, portal activity, or OTA/agent operation. Quiet mode turns
-            off the display and stops the station/VPN/HTTPS stack while keeping
-            USB polling active. Set to 0 to disable quiet mode.
+            off the display while keeping Wi-Fi, VPN and the HTTPS portal
+            online for remote debugging and OTA. Set to 0 to disable quiet mode.
 
     config SIGNET_VPN_ENABLED
         bool "Enable Tailscale/Headscale VPN support"

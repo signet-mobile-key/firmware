@@ -34,28 +34,54 @@ static const char *TAG = "ml_peer_nvs";
 #define ML_NVS_MAX_PEERS    64  /* Fallback default */
 #endif
 
-/* Compact peer storage (92 bytes per entry) */
+/* v2 compact peer storage: carries both address families and IPv6 endpoints. */
 typedef struct __attribute__((packed)) {
-    uint32_t vpn_ip;                /* 4 bytes */
-    uint8_t public_key[32];         /* 32 bytes */
-    uint8_t disco_key[32];          /* 32 bytes */
-    uint16_t derp_region;           /* 2 bytes */
+    uint32_t vpn_ip;                /* IPv4 in host byte order, 0 if none */
+    uint8_t vpn_ip6[16];            /* tailnet IPv6, if has_ip6 */
+    uint8_t has_ip6;
+    uint8_t public_key[32];
+    uint8_t disco_key[32];
+    uint16_t derp_region;
     struct {
-        uint32_t ip;                /* 4 bytes */
-        uint16_t port;              /* 2 bytes */
-    } __attribute__((packed)) endpoints[2]; /* 12 bytes */
-    uint8_t endpoint_count;         /* 1 byte */
-    char hostname_short[7];         /* 7 bytes (truncated) */
-    uint16_t lru_counter;           /* 2 bytes — higher = more recently used */
-} peer_nvs_entry_t;                 /* Total: 92 bytes */
+        uint8_t is_ipv6;
+        uint8_t ip6[16];
+        uint32_t ip;
+        uint16_t port;
+    } __attribute__((packed)) endpoints[2];
+    uint8_t endpoint_count;
+    char hostname_short[7];         /* truncated */
+    uint16_t lru_counter;           /* higher = more recently used */
+} peer_nvs_entry_t;
+
+/* Legacy pre-IPv6 entry (92 bytes) kept for migration. */
+typedef struct __attribute__((packed)) {
+    uint32_t vpn_ip;
+    uint8_t public_key[32];
+    uint8_t disco_key[32];
+    uint16_t derp_region;
+    struct {
+        uint32_t ip;
+        uint16_t port;
+    } __attribute__((packed)) endpoints[2];
+    uint8_t endpoint_count;
+    char hostname_short[7];
+    uint16_t lru_counter;
+} legacy_peer_nvs_entry_t;
+_Static_assert(sizeof(legacy_peer_nvs_entry_t) == 92, "legacy NVS entry layout changed");
+
+#define PEER_NVS_MAGIC   0x32504C4DU   /* "MLP2" */
+#define PEER_NVS_VERSION 2U
 
 /* In-memory table (loaded from NVS blob). Flexible entries array keeps the
  * heap footprint proportional to the cached peer count instead of reserving
- * ML_NVS_MAX_PEERS entries (~5.9KB at 64) even when only a few peers exist. */
+ * ML_NVS_MAX_PEERS entries even when only a few peers exist. */
 #define PEER_NVS_INITIAL_CAPACITY 4
 typedef struct __attribute__((packed)) {
+    uint32_t magic;
+    uint16_t version;
     uint16_t count;                 /* Number of valid entries */
     uint16_t lru_clock;             /* Monotonic LRU counter */
+    uint16_t reserved;
     peer_nvs_entry_t entries[];     /* capacity tracked in s_capacity */
 } peer_nvs_table_t;
 
@@ -83,52 +109,141 @@ static bool grow_table(size_t new_capacity) {
     return true;
 }
 
-static void load_table(void) {
-    size_t blob_len = 0;
-    esp_err_t blob_err = nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, NULL, &blob_len);
-    size_t blob_entries = 0;
-    if (blob_err == ESP_OK && blob_len >= sizeof(peer_nvs_table_t)) {
-        blob_entries = (blob_len - sizeof(peer_nvs_table_t)) / sizeof(peer_nvs_entry_t);
-        if (blob_entries > ML_NVS_MAX_PEERS) blob_entries = ML_NVS_MAX_PEERS;
-    }
-    size_t capacity = blob_entries > PEER_NVS_INITIAL_CAPACITY
-                      ? blob_entries : PEER_NVS_INITIAL_CAPACITY;
+static bool ensure_capacity(size_t capacity) {
+    if (capacity < PEER_NVS_INITIAL_CAPACITY) capacity = PEER_NVS_INITIAL_CAPACITY;
     if (capacity > ML_NVS_MAX_PEERS) capacity = ML_NVS_MAX_PEERS;
+    if (s_table && s_capacity >= capacity) return true;
+    peer_nvs_table_t *grown = realloc(s_table, table_alloc_size(capacity));
+    if (!grown) return false;
     if (!s_table) {
-        s_table = ml_psram_calloc(1, table_alloc_size(capacity));
-        if (!s_table) {
-            s_capacity = 0;
-            return;
-        }
-        s_capacity = capacity;
+        memset(grown, 0, table_alloc_size(capacity));
+    } else {
+        memset(grown->entries + s_capacity, 0,
+               (capacity - s_capacity) * sizeof(peer_nvs_entry_t));
+    }
+    s_table = grown;
+    s_capacity = capacity;
+    return true;
+}
+
+static bool s_migrated;
+static bool s_had_valid_blob;
+
+static void load_table(void) {
+    s_migrated = false;
+    s_had_valid_blob = false;
+    if (!ensure_capacity(PEER_NVS_INITIAL_CAPACITY)) return;
+    memset(s_table, 0, table_alloc_size(s_capacity));
+
+    size_t blob_len = 0;
+    if (nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, NULL, &blob_len) != ESP_OK ||
+        blob_len < 4 || blob_len > 64 * 1024) {
+        return;
+    }
+    uint8_t *raw = malloc(blob_len);
+    if (!raw) return;
+    size_t len = blob_len;
+    if (nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, raw, &len) != ESP_OK || len < 4) {
+        free(raw);
+        return;
     }
 
-    size_t len = table_alloc_size(s_capacity);
-    if (blob_err != ESP_OK ||
-        nvs_get_blob(s_nvs, PEER_NVS_BLOB_KEY, s_table, &len) != ESP_OK) {
-        memset(s_table, 0, table_alloc_size(s_capacity));
+    bool is_v2 = len >= sizeof(peer_nvs_table_t);
+    if (is_v2) {
+        /* Header: magic(4), version(2), count(2), lru(2), reserved(2). */
+        uint32_t magic;
+        uint16_t version;
+        memcpy(&magic, raw, sizeof(magic));
+        memcpy(&version, raw + 4, sizeof(version));
+        is_v2 = (magic == PEER_NVS_MAGIC && version == PEER_NVS_VERSION);
+    }
+
+    if (is_v2) {
+        size_t max_entries = (len - sizeof(peer_nvs_table_t)) / sizeof(peer_nvs_entry_t);
+        if (max_entries > ML_NVS_MAX_PEERS) max_entries = ML_NVS_MAX_PEERS;
+        if (!ensure_capacity(max_entries)) { free(raw); return; }
+        uint16_t count;
+        uint16_t lru;
+        memcpy(&count, raw + 6, sizeof(count));
+        memcpy(&lru, raw + 8, sizeof(lru));
+        if (count > max_entries || count > ML_NVS_MAX_PEERS) {
+            ESP_LOGW(TAG, "Peer cache count %u invalid (blob holds %u), resetting",
+                     (unsigned)count, (unsigned)max_entries);
+            free(raw);
+            return;
+        }
+        s_table->magic = PEER_NVS_MAGIC;
+        s_table->version = PEER_NVS_VERSION;
+        s_table->count = count;
+        s_table->lru_clock = lru;
+        memcpy(s_table->entries, raw + sizeof(peer_nvs_table_t),
+               (size_t)count * sizeof(peer_nvs_entry_t));
+        for (int i = 0; i < count; i++) {
+            if (s_table->entries[i].endpoint_count > 2) {
+                s_table->entries[i].endpoint_count = 2;
+            }
+            s_table->entries[i].has_ip6 = s_table->entries[i].has_ip6 ? 1 : 0;
+        }
+        s_had_valid_blob = true;
+        free(raw);
         return;
     }
-    /* Never trust stored lengths: clamp to what was actually read. */
-    size_t max_entries = (len >= sizeof(peer_nvs_table_t))
-                         ? (len - sizeof(peer_nvs_table_t)) / sizeof(peer_nvs_entry_t) : 0;
-    if (max_entries > s_capacity) max_entries = s_capacity;
-    if (s_table->count > max_entries || s_table->count > ML_NVS_MAX_PEERS) {
-        ESP_LOGW(TAG, "Peer cache count %u invalid (blob holds %u), resetting",
-                 (unsigned)s_table->count, (unsigned)max_entries);
-        memset(s_table, 0, table_alloc_size(s_capacity));
+
+    /* Legacy v1/v2 blob: 4-byte header (uint16 count, uint16 lru_clock)
+     * followed by 92-byte IPv4-only entries. Convert into the v2 table. */
+    if ((len - 4) % sizeof(legacy_peer_nvs_entry_t) != 0) {
+        ESP_LOGW(TAG, "Ignoring malformed legacy peer cache (%u bytes)", (unsigned)len);
+        free(raw);
         return;
     }
-    for (int i = 0; i < s_table->count; i++) {
-        if (s_table->entries[i].endpoint_count > 2) {
-            s_table->entries[i].endpoint_count = 2;
+    size_t max_entries = (len - 4) / sizeof(legacy_peer_nvs_entry_t);
+    if (max_entries > ML_NVS_MAX_PEERS) max_entries = ML_NVS_MAX_PEERS;
+    if (!ensure_capacity(max_entries)) { free(raw); return; }
+    /* ensure_capacity may have just zeroed/reallocated: clear again. */
+    memset(s_table, 0, table_alloc_size(s_capacity));
+    uint16_t count;
+    uint16_t lru;
+    memcpy(&count, raw, sizeof(count));
+    memcpy(&lru, raw + 2, sizeof(lru));
+    if (count > max_entries || count > ML_NVS_MAX_PEERS) {
+        ESP_LOGW(TAG, "Legacy peer cache count %u invalid, resetting", (unsigned)count);
+        free(raw);
+        return;
+    }
+    s_table->magic = PEER_NVS_MAGIC;
+    s_table->version = PEER_NVS_VERSION;
+    s_table->count = count;
+    s_table->lru_clock = lru;
+    for (uint16_t i = 0; i < count; i++) {
+        const legacy_peer_nvs_entry_t *old_e = (const legacy_peer_nvs_entry_t *)
+            (raw + 4 + (size_t)i * sizeof(legacy_peer_nvs_entry_t));
+        peer_nvs_entry_t *e = &s_table->entries[i];
+        e->vpn_ip = old_e->vpn_ip;
+        memcpy(e->public_key, old_e->public_key, 32);
+        memcpy(e->disco_key, old_e->disco_key, 32);
+        e->derp_region = old_e->derp_region;
+        e->lru_counter = old_e->lru_counter;
+        memcpy(e->hostname_short, old_e->hostname_short, sizeof(e->hostname_short));
+        uint8_t n = old_e->endpoint_count > 2 ? 2 : old_e->endpoint_count;
+        e->endpoint_count = n;
+        for (uint8_t j = 0; j < n; j++) {
+            e->endpoints[j].ip = old_e->endpoints[j].ip;
+            e->endpoints[j].port = old_e->endpoints[j].port;
+            e->endpoints[j].is_ipv6 = 0;
         }
     }
+    s_migrated = true;
+    s_had_valid_blob = true;
+    ESP_LOGI(TAG, "Migrated legacy peer cache (%u entries)", (unsigned)count);
+    free(raw);
 }
 
 static esp_err_t write_table(void) {
-    size_t blob_size = sizeof(uint16_t) * 2 +
-                       s_table->count * sizeof(peer_nvs_entry_t);
+    s_table->magic = PEER_NVS_MAGIC;
+    s_table->version = PEER_NVS_VERSION;
+    s_table->reserved = 0;
+    size_t blob_size = sizeof(peer_nvs_table_t) +
+                       (size_t)s_table->count * sizeof(peer_nvs_entry_t);
     esp_err_t err = nvs_set_blob(s_nvs, PEER_NVS_BLOB_KEY, s_table, blob_size);
     if (err == ESP_OK) {
         err = nvs_commit(s_nvs);
@@ -198,6 +313,9 @@ esp_err_t ml_peer_nvs_init(void) {
 
     s_initialized = true;
     load_table();
+    if (s_table && s_migrated && s_had_valid_blob) {
+        write_table();
+    }
 
     ESP_LOGI(TAG, "Peer NVS initialized: %d cached peers (max %d)",
              s_table ? s_table->count : 0, ML_NVS_MAX_PEERS);
@@ -230,15 +348,25 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     memset(&entry, 0, sizeof(entry));
 
     entry.vpn_ip = peer->vpn_ip;
+    if (peer->has_ip6) {
+        memcpy(entry.vpn_ip6, peer->vpn_ip6, 16);
+        entry.has_ip6 = 1;
+    }
     memcpy(entry.public_key, peer->public_key, 32);
     memcpy(entry.disco_key, peer->disco_key, 32);
     entry.derp_region = peer->derp_region;
     entry.lru_counter = s_table->lru_clock;
 
-    /* Store up to 2 endpoints */
+    /* Store up to 2 endpoints, preserving IPv6 ones too. */
     int stored = 0;
     for (int i = 0; i < peer->endpoint_count && stored < 2; i++) {
-        if (!peer->endpoints[i].is_ipv6 && peer->endpoints[i].ip != 0) {
+        if (peer->endpoints[i].is_ipv6) {
+            if (!ml_addr_usable_v6(peer->endpoints[i].ip6)) continue;
+            entry.endpoints[stored].is_ipv6 = 1;
+            memcpy(entry.endpoints[stored].ip6, peer->endpoints[i].ip6, 16);
+            entry.endpoints[stored].port = peer->endpoints[i].port;
+            stored++;
+        } else if (peer->endpoints[i].ip != 0) {
             entry.endpoints[stored].ip = peer->endpoints[i].ip;
             entry.endpoints[stored].port = peer->endpoints[i].port;
             stored++;
@@ -249,11 +377,16 @@ esp_err_t ml_peer_nvs_save(const ml_peer_t *peer) {
     /* Truncated hostname for display */
     strncpy(entry.hostname_short, peer->hostname, sizeof(entry.hostname_short) - 1);
 
-    /* Find existing entry by VPN IP (update) or public key (re-keyed) */
+    /* Find existing entry by VPN address (update) or public key (re-keyed).
+     * Do not match zero IPv4 addresses: IPv6-only peers have vpn_ip == 0. */
     int slot = -1;
     for (int i = 0; i < s_table->count; i++) {
-        if (s_table->entries[i].vpn_ip == peer->vpn_ip ||
-            memcmp(s_table->entries[i].public_key, peer->public_key, 32) == 0) {
+        const peer_nvs_entry_t *cur = &s_table->entries[i];
+        bool same_v4 = peer->vpn_ip != 0 && cur->vpn_ip == peer->vpn_ip;
+        bool same_v6 = peer->has_ip6 && cur->has_ip6 &&
+                       memcmp(cur->vpn_ip6, peer->vpn_ip6, 16) == 0;
+        if (same_v4 || same_v6 ||
+            memcmp(cur->public_key, peer->public_key, 32) == 0) {
             slot = i;
             break;
         }
@@ -311,12 +444,17 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
     int loaded = 0;
     for (int i = 0; i < s_table->count && loaded < max_peers; i++) {
         peer_nvs_entry_t *entry = &s_table->entries[i];
-        if (entry->vpn_ip == 0) continue;
+        bool has_v6 = entry->has_ip6 && ml_addr_usable_v6(entry->vpn_ip6);
+        if (entry->vpn_ip == 0 && !has_v6) continue;
 
         ml_peer_t *p = &peers[loaded];
         memset(p, 0, sizeof(ml_peer_t));
 
         p->vpn_ip = entry->vpn_ip;
+        if (has_v6) {
+            memcpy(p->vpn_ip6, entry->vpn_ip6, 16);
+            p->has_ip6 = true;
+        }
         memcpy(p->public_key, entry->public_key, 32);
         memcpy(p->disco_key, entry->disco_key, 32);
         p->derp_region = entry->derp_region;
@@ -328,23 +466,40 @@ int ml_peer_nvs_load_all(ml_peer_t *peers, int max_peers) {
         p->hostname[sizeof(entry->hostname_short)] = '\0';
 
         /* Restore endpoints. Flash is not trusted: drop anything that is
-         * not a usable underlay address (the same filter CallMeMaybe uses). */
+         * not a usable underlay address (the same filter CallMeMaybe uses).
+         * IPv6 endpoints are kept for discovery/CMM; underlay direct output
+         * remains IPv4-only and uses DERP for IPv6-only peers. */
         p->endpoint_count = 0;
         for (int j = 0; j < entry->endpoint_count && j < 2; j++) {
-            if (entry->endpoints[j].port == 0 ||
-                !wg_endpoint_ip4_is_valid_underlay(entry->endpoints[j].ip)) {
-                continue;
+            if (entry->endpoints[j].port == 0) continue;
+            bool is6 = entry->endpoints[j].is_ipv6 != 0;
+            if (is6) {
+                if (!ml_addr_usable_v6(entry->endpoints[j].ip6)) continue;
+                int k = p->endpoint_count++;
+                memcpy(p->endpoints[k].ip6, entry->endpoints[j].ip6, 16);
+                p->endpoints[k].port = entry->endpoints[j].port;
+                p->endpoints[k].is_ipv6 = true;
+            } else {
+                if (!wg_endpoint_ip4_is_valid_underlay(entry->endpoints[j].ip)) continue;
+                int k = p->endpoint_count++;
+                p->endpoints[k].ip = entry->endpoints[j].ip;
+                p->endpoints[k].port = entry->endpoints[j].port;
+                p->endpoints[k].is_ipv6 = false;
             }
-            int k = p->endpoint_count++;
-            p->endpoints[k].ip = entry->endpoints[j].ip;
-            p->endpoints[k].port = entry->endpoints[j].port;
-            p->endpoints[k].is_ipv6 = false;
         }
 
         loaded++;
 
-        char ip_str[16];
-        microlink_ip_to_str(p->vpn_ip, ip_str);
+        char ip_str[46];
+        if (p->vpn_ip != 0) {
+            char v4[16];
+            microlink_ip_to_str(p->vpn_ip, v4);
+            strlcpy(ip_str, v4, sizeof(ip_str));
+        } else {
+            ip6_addr_t a6;
+            memcpy(a6.addr, p->vpn_ip6, 16);
+            ip6addr_ntoa_r(&a6, ip_str, sizeof(ip_str));
+        }
         ESP_LOGI(TAG, "Loaded cached peer: %s (%s)", p->hostname, ip_str);
     }
 

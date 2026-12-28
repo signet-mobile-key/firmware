@@ -73,10 +73,14 @@ typedef struct __attribute__((packed)) {
     char     ppp_pass[32];          /* PPP password (blank = none) */
 } ml_config_settings_t;
 
-/* Peer allowlist entry */
+/* Peer allowlist entry. v2 appends the IPv6 identity so IPv6-only and
+ * dual-stack peers can be allowlisted; legacy 28-byte entries are migrated
+ * on load. */
 typedef struct __attribute__((packed)) {
-    uint32_t vpn_ip;                /* VPN IP in host byte order */
+    uint32_t vpn_ip;                /* IPv4 in host byte order, 0 if none */
     char     label[24];             /* Human-readable label */
+    uint8_t  vpn_ip6[16];           /* IPv6 in network byte order, 0 if none */
+    uint8_t  has_ip6;
 } ml_config_peer_entry_t;
 
 /* Peer allowlist (NVS key: "peers") */
@@ -150,6 +154,8 @@ void ml_config_httpd_deinit(ml_config_ctx_t *ctx);
  * slow path uses mutex with 5ms timeout (fail-open).
  */
 bool ml_config_peer_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip);
+bool ml_config_peer_addr_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip,
+                                    const uint8_t vpn_ip6[16], bool has_ip6);
 
 /* ============================================================================
  * Settings Query API (for boot-time override of Kconfig defaults)
@@ -240,6 +246,10 @@ static inline int ml_config_httpd_start(ml_config_ctx_t *ctx, void *ml) { (void)
 static inline void ml_config_httpd_stop(ml_config_ctx_t *ctx) { (void)ctx; }
 static inline void ml_config_httpd_deinit(ml_config_ctx_t *ctx) { (void)ctx; }
 static inline bool ml_config_peer_is_allowed(const ml_config_ctx_t *ctx, uint32_t ip) { (void)ctx; (void)ip; return true; }
+static inline bool ml_config_peer_addr_is_allowed(const ml_config_ctx_t *ctx, uint32_t ip,
+                                                   const uint8_t vpn_ip6[16], bool has_ip6) {
+    (void)ctx; (void)ip; (void)vpn_ip6; (void)has_ip6; return true;
+}
 static inline bool ml_config_get_nvs_wifi(char *s, size_t sl, char *p, size_t pl) { (void)s;(void)sl;(void)p;(void)pl; return false; }
 static inline bool ml_config_get_nvs_ppp(char *u, size_t ul, char *p, size_t pl) { (void)u;(void)ul;(void)p;(void)pl; return false; }
 static inline bool ml_config_get_nvs_apn(char *a, size_t al) { (void)a;(void)al; return false; }

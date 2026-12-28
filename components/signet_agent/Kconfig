@@ -1,5 +1,14 @@
 menu "Signet SSH agent"
 
+    config SIGNET_AGENT_USB_HOST
+        bool "Enable USB OTG host transport"
+        default y
+        help
+            Start the ESP32-S3 USB OTG host stack and use it for FIDO2
+            HID/CTAP traffic. Disable this for USB debugging so the native
+            USB Serial/JTAG peripheral can be used for console logs while
+            USB host mode is off.
+
     config SIGNET_AGENT_USB_TIMEOUT_MS
         int "Default USB HID report timeout (milliseconds)"
         default 1000

@@ -83,3 +83,67 @@ bool ml_same_user_allowed(bool enabled, bool self_valid, int64_t self_user,
     if (!enabled) return true;
     return self_valid && peer_valid && self_user == peer_user;
 }
+
+static bool ml_derp_node_usable(const ml_derp_node_t *n, bool for_stun)
+{
+    if (!n) return false;
+    if (for_stun) {
+        return n->hostname[0] || n->ipv4[0] || n->ipv6[0];
+    }
+    return !n->stun_only && n->hostname[0];
+}
+
+static bool ml_derp_pick_node(const ml_derp_region_t *r, bool for_stun,
+                              uint8_t *node_index_out)
+{
+    if (!r || r->region_id == 0 || r->avoid) return false;
+    for (uint8_t i = 0; i < r->node_count && i < ML_MAX_DERP_NODES; i++) {
+        if (ml_derp_node_usable(&r->nodes[i], for_stun)) {
+            if (node_index_out) *node_index_out = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ml_derp_select_region(const ml_derp_region_t *regions, size_t count,
+                           uint16_t preferred, bool for_stun,
+                           ml_derp_choice_t *out)
+{
+    if (out) memset(out, 0, sizeof(*out));
+    if (!regions || count == 0) return false;
+
+    size_t first_usable = (size_t)-1;
+    uint8_t first_node = 0;
+    if (preferred != 0) {
+        for (size_t i = 0; i < count; i++) {
+            if (regions[i].region_id != preferred) continue;
+            uint8_t node = 0;
+            if (ml_derp_pick_node(&regions[i], for_stun, &node)) {
+                if (out) {
+                    out->region_id = regions[i].region_id;
+                    out->node_index = node;
+                    out->node = &regions[i].nodes[node];
+                }
+                return true;
+            }
+            break;  /* preferred exists but is unusable/avoided: fall back */
+        }
+    }
+
+    for (size_t i = 0; i < count; i++) {
+        uint8_t node = 0;
+        if (ml_derp_pick_node(&regions[i], for_stun, &node)) {
+            first_usable = i;
+            first_node = node;
+            break;
+        }
+    }
+    if (first_usable == (size_t)-1) return false;
+    if (out) {
+        out->region_id = regions[first_usable].region_id;
+        out->node_index = first_node;
+        out->node = &regions[first_usable].nodes[first_node];
+    }
+    return true;
+}

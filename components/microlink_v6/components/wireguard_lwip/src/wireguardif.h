@@ -124,6 +124,9 @@ err_t wireguardif_remove_peer(struct netif *netif, u8_t peer_index);
 // the peer has no free slot (WIREGUARD_MAX_SRC_IPS).
 err_t wireguardif_add_allowed_ip(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, const ip_addr_t *mask);
 
+// Remove an allowed IP from an already-installed peer (idempotent).
+err_t wireguardif_remove_allowed_ip(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, const ip_addr_t *mask);
+
 // Update the "connect" IP of the given peer
 err_t wireguardif_update_endpoint(struct netif *netif, u8_t peer_index, const ip_addr_t *ip, u16_t port);
 
@@ -138,6 +141,10 @@ void wireguardif_detach_outputs(struct netif *netif);
 
 // Try and connect to the given peer
 err_t wireguardif_connect(struct netif *netif, u8_t peer_index);
+
+// True when the peer is in an active handshake attempt cycle (attempts > 0).
+// Used by callers to avoid resetting the retry/back-off budget.
+bool wireguardif_peer_is_connecting(struct netif *netif, u8_t peer_index);
 
 // Is the given peer "up"? A peer is up if it has a session keypair transport data can be sent with now (wg_peer_can_send)
 err_t wireguardif_peer_is_up(struct netif *netif, u8_t peer_index, ip_addr_t *current_ip, u16_t *current_port);

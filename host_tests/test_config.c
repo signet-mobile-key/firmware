@@ -8,8 +8,10 @@
 static void set_valid(signet_config_t *c)
 {
     signet_config_defaults(c);
-    strcpy(c->wifi_ssid, "HomeNet");
-    strcpy(c->wifi_password, "secretpass");
+    c->wifi_count = 1;
+    strcpy(c->wifi_networks[0].ssid, "HomeNet");
+    c->wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
+    strcpy(c->wifi_networks[0].password, "secretpass");
     strcpy(c->hostname, "mira-one");
 }
 
@@ -19,30 +21,91 @@ static void test_defaults_and_basic_validation(void)
     char err[96];
     signet_config_defaults(&c);
     CHECK(c.schema_version == SIGNET_CFG_SCHEMA_VERSION);
+    CHECK(c.schema_version == 3);
+    CHECK(c.wifi_count == 0);
     CHECK(strcmp(c.hostname, "mira-one") == 0);
     CHECK(!c.vpn_enabled);
     CHECK(c.web_https && c.web_tailnet_only && !c.same_user_only);
-    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID); /* blank SSID */
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID); /* no network */
 
     set_valid(&c);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
 
-    /* Wi-Fi password may be empty (open AP), otherwise 8..63 bytes. */
-    c.wifi_password[0] = '\0';
-    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
-    strcpy(c.wifi_password, "1234567");
+    /* PSK must be 8..63 bytes; open networks carry no credentials. */
+    c.wifi_networks[0].password[0] = '\0';
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
-    strcpy(c.wifi_password, "12345678");
+    strcpy(c.wifi_networks[0].password, "1234567");
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
+    strcpy(c.wifi_networks[0].password, "12345678");
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
-    memset(c.wifi_password, 'x', 64);
-    c.wifi_password[64] = '\0';
-    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_RANGE);
+    memset(c.wifi_networks[0].password, 'x', 64);
+    c.wifi_networks[0].password[64] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
 
     set_valid(&c);
-    strcpy(c.wifi_ssid, "");
+    strcpy(c.wifi_networks[0].ssid, "");
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
-    memset(c.wifi_ssid, 'a', 33);
+    memset(c.wifi_networks[0].ssid, 'a', 33);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_RANGE);
+}
+
+static void test_multi_network_security_modes(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+
+    /* Open and OWE networks. */
+    c.wifi_networks[0].security = SIGNET_WIFI_SECURITY_OPEN;
+    c.wifi_networks[0].password[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    strcpy(c.wifi_networks[0].password, "leftover");
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    c.wifi_networks[0].security = SIGNET_WIFI_SECURITY_OWE;
+    c.wifi_networks[0].password[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+
+    /* Enterprise allows short public credentials but requires both fields. */
+    set_valid(&c);
+    c.wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+    strcpy(c.wifi_networks[0].identity, "40C3");
+    strcpy(c.wifi_networks[0].password, "40C3");
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.wifi_networks[0].identity[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    strcpy(c.wifi_networks[0].identity, "40C3");
+    c.wifi_networks[0].password[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    strcpy(c.wifi_networks[0].password, "40C3");
+    /* PSK rejects an EAP identity and a short password. */
+    c.wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    c.wifi_networks[0].identity[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+
+    /* Second network with a duplicate SSID is rejected; ordering is preserved. */
+    set_valid(&c);
+    c.wifi_count = 2;
+    memset(&c.wifi_networks[1], 0, sizeof c.wifi_networks[1]);
+    strcpy(c.wifi_networks[1].ssid, "Cafe");
+    c.wifi_networks[1].security = SIGNET_WIFI_SECURITY_OPEN;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    strcpy(c.wifi_networks[1].ssid, "HomeNet");
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
+    c.wifi_count = SIGNET_WIFI_MAX_NETWORKS + 1;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_RANGE);
+
+    CHECK(strcmp(signet_wifi_security_name(SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE),
+                 "wpa3-enterprise") == 0);
+    uint8_t sec = 0xff;
+    CHECK(signet_wifi_security_parse("owe", &sec) && sec == SIGNET_WIFI_SECURITY_OWE);
+    CHECK(!signet_wifi_security_parse("wep", &sec));
+    CHECK(signet_wifi_security_from_auth(0) == SIGNET_WIFI_SECURITY_OPEN);
+    CHECK(signet_wifi_security_from_auth(9) == SIGNET_WIFI_SECURITY_OWE);
+    CHECK(signet_wifi_security_from_auth(6) == SIGNET_WIFI_SECURITY_WPA3_PSK);
+    CHECK(signet_wifi_security_from_auth(14) == SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE);
+    CHECK(signet_wifi_security_from_auth(15) == SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE);
+    CHECK(signet_wifi_security_from_auth(5) == SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE);
 }
 
 static void test_hostname_rules(void)
@@ -126,6 +189,12 @@ static void test_malformed_and_invalid_json_leave_config_unchanged(void)
         "{\"web_https\":null}",
         "{\"web_tailnet_only\":\"yes\"}",
         "{\"same_user_only\":1}",
+        "{\"wifi_networks\":\"HomeNet\"}",
+        "{\"wifi_networks\":[]}",
+        "{\"wifi_networks\":[{\"ssid\":\"HomeNet\"}]}",
+        "{\"wifi_networks\":[{\"ssid\":\"HomeNet\",\"security\":\"wep\"}]}",
+        "{\"wifi_networks\":[{\"ssid\":\"NewNet\",\"security\":\"wpa2-psk\",\"password\":\"\"}]}",
+        "{\"schema_version\":2}",
     };
     for (size_t i = 0; i < sizeof bad_json / sizeof bad_json[0]; i++) {
         if (strcmp(bad_json[i], "{\"unknown_field\":123}") == 0) {
@@ -133,7 +202,8 @@ static void test_malformed_and_invalid_json_leave_config_unchanged(void)
             c = before; /* unknown fields are ignored */
             continue;
         }
-        CHECK(signet_config_apply_json(&c, bad_json[i], strlen(bad_json[i]), err, sizeof err) != SIGNET_CFG_OK);
+        signet_cfg_err_t rc = signet_config_apply_json(&c, bad_json[i], strlen(bad_json[i]), err, sizeof err);
+        CHECK(rc != SIGNET_CFG_OK);
         CHECK(memcmp(&c, &before, sizeof c) == 0);
     }
     char over[300];
@@ -154,14 +224,15 @@ static void test_update_preserves_omitted_and_blank_secrets(void)
     const char *j1 = "{\"hostname\":\"signet-two\",\"wifi_password\":\"\"}";
     CHECK(signet_config_apply_json(&c, j1, strlen(j1), err, sizeof err) == SIGNET_CFG_OK);
     CHECK(strcmp(c.hostname, "signet-two") == 0);
-    CHECK(strcmp(c.wifi_password, "secretpass") == 0);
+    CHECK(strcmp(c.wifi_networks[0].password, "secretpass") == 0);
     const char *j2 = "{\"wifi_ssid\":\"NewNet\",\"vpn_auth_key\":\"\"}";
     CHECK(signet_config_apply_json(&c, j2, strlen(j2), err, sizeof err) == SIGNET_CFG_OK);
-    CHECK(strcmp(c.wifi_ssid, "NewNet") == 0);
+    CHECK(strcmp(c.wifi_networks[0].ssid, "NewNet") == 0);
+    CHECK(strcmp(c.wifi_networks[0].password, "secretpass") == 0);
     CHECK(strcmp(c.vpn_auth_key, "hskey-auth-original") == 0);
     const char *j3 = "{\"wifi_password\":\"newsecret\",\"vpn_auth_key\":\"hskey-auth-new\"}";
     CHECK(signet_config_apply_json(&c, j3, strlen(j3), err, sizeof err) == SIGNET_CFG_OK);
-    CHECK(strcmp(c.wifi_password, "newsecret") == 0);
+    CHECK(strcmp(c.wifi_networks[0].password, "newsecret") == 0);
     CHECK(strcmp(c.vpn_auth_key, "hskey-auth-new") == 0);
     const char *j4 = "{\"vpn_enabled\":true,\"web_https\":false,\"web_tailnet_only\":false,\"same_user_only\":true}";
     CHECK(signet_config_apply_json(&c, j4, strlen(j4), err, sizeof err) == SIGNET_CFG_OK);
@@ -175,23 +246,91 @@ static void test_update_preserves_omitted_and_blank_secrets(void)
     char esc[160];
     const char *j5 = "{\"wifi_ssid\":\"a\\\"b\\\\c\"}";
     CHECK(signet_config_apply_json(&c, j5, strlen(j5), err, sizeof err) == SIGNET_CFG_OK);
-    CHECK(strcmp(c.wifi_ssid, "a\"b\\c") == 0);
-    snprintf(esc, sizeof esc, "{\"wifi_ssid\":\"%s\"}", c.wifi_ssid);
+    CHECK(strcmp(c.wifi_networks[0].ssid, "a\"b\\c") == 0);
+    snprintf(esc, sizeof esc, "{\"wifi_ssid\":\"%s\"}", c.wifi_networks[0].ssid);
+}
+
+static void test_wifi_network_array_apply_and_preserve(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+    c.wifi_count = 2;
+    memset(&c.wifi_networks[1], 0, sizeof c.wifi_networks[1]);
+    strcpy(c.wifi_networks[1].ssid, "40C3");
+    c.wifi_networks[1].security = SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+    strcpy(c.wifi_networks[1].identity, "40C3");
+    strcpy(c.wifi_networks[1].password, "40C3");
+
+    const char *j =
+        "{\"wifi_networks\":["
+        "{\"ssid\":\"HomeNet\",\"security\":\"wpa2-psk\",\"password\":\"\"},"
+        "{\"ssid\":\"40C3\",\"security\":\"wpa3-enterprise\",\"identity\":\"40C3\"},"
+        "{\"ssid\":\"Cafe\",\"security\":\"open\"},"
+        "{\"ssid\":\"Office\",\"security\":\"wpa3-psk\",\"password\":\"office-pass\"}"
+        "],\"hostname\":\"signet-two\"}";
+    CHECK(signet_config_apply_json(&c, j, strlen(j), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.wifi_count == 4);
+    CHECK(strcmp(c.hostname, "signet-two") == 0);
+    CHECK(strcmp(c.wifi_networks[0].ssid, "HomeNet") == 0);
+    CHECK(strcmp(c.wifi_networks[0].password, "secretpass") == 0);
+    CHECK(c.wifi_networks[0].security == SIGNET_WIFI_SECURITY_WPA2_PSK);
+    CHECK(strcmp(c.wifi_networks[1].password, "40C3") == 0);
+    CHECK(strcmp(c.wifi_networks[1].identity, "40C3") == 0);
+    CHECK(c.wifi_networks[2].security == SIGNET_WIFI_SECURITY_OPEN);
+    CHECK(c.wifi_networks[2].password[0] == '\0');
+    CHECK(strcmp(c.wifi_networks[3].ssid, "Office") == 0);
+    CHECK(c.wifi_networks[3].security == SIGNET_WIFI_SECURITY_WPA3_PSK);
+    CHECK(strcmp(c.wifi_networks[3].password, "office-pass") == 0);
+
+    /* Changing a saved secured network to open clears its secrets. */
+    const char *clear = "{\"wifi_networks\":[{\"ssid\":\"HomeNet\",\"security\":\"open\"}]}";
+    CHECK(signet_config_apply_json(&c, clear, strlen(clear), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.wifi_count == 1);
+    CHECK(c.wifi_networks[0].password[0] == '\0');
+    CHECK(c.wifi_networks[0].identity[0] == '\0');
+
+    /* Too many networks and omissions do not partially mutate the config. */
+    signet_config_t before = c;
+    const char *too_many =
+        "{\"wifi_networks\":["
+        "{\"ssid\":\"a\",\"security\":\"open\"},"
+        "{\"ssid\":\"b\",\"security\":\"open\"},"
+        "{\"ssid\":\"c\",\"security\":\"open\"},"
+        "{\"ssid\":\"d\",\"security\":\"open\"},"
+        "{\"ssid\":\"e\",\"security\":\"open\"},"
+        "{\"ssid\":\"f\",\"security\":\"open\"},"
+        "{\"ssid\":\"g\",\"security\":\"open\"},"
+        "{\"ssid\":\"h\",\"security\":\"open\"},"
+        "{\"ssid\":\"i\",\"security\":\"open\"}]}";
+    CHECK(signet_config_apply_json(&c, too_many, strlen(too_many), err, sizeof err) != SIGNET_CFG_OK);
+    CHECK(memcmp(&c, &before, sizeof c) == 0);
 }
 
 static void test_public_json_never_contains_secrets(void)
 {
     signet_config_t c;
-    char out[512];
+    char out[2048];
     set_valid(&c);
-    strcpy(c.wifi_password, "TOPSECRETWIFI");
+    c.wifi_count = 2;
+    memset(&c.wifi_networks[1], 0, sizeof c.wifi_networks[1]);
+    strcpy(c.wifi_networks[1].ssid, "40C3");
+    c.wifi_networks[1].security = SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+    strcpy(c.wifi_networks[1].identity, "40C3");
+    strcpy(c.wifi_networks[1].password, "TOPSECRETEAP");
+    strcpy(c.wifi_networks[0].password, "TOPSECRETWIFI");
     strcpy(c.vpn_auth_key, "TOPSECRETKEY");
     strcpy(c.vpn_control_url, "https://headscale.example");
     strcpy(c.vpn_control_public_key, "mkey:abcd");
     strcpy(c.vpn_hostname, "signet-one-vpn");
     size_t n = signet_config_public_json(&c, out, sizeof out);
     CHECK(n > 0 && n < sizeof out);
+    CHECK(strstr(out, "\"schema_version\":3") != NULL);
     CHECK(strstr(out, "HomeNet") != NULL);
+    CHECK(strstr(out, "wifi_networks") != NULL);
+    CHECK(strstr(out, "\"security\":\"wpa3-enterprise\"") != NULL);
+    CHECK(strstr(out, "40C3") != NULL);
+    CHECK(strstr(out, "\"has_password\":true") != NULL);
     CHECK(strstr(out, "mira-one") != NULL);
     CHECK(strstr(out, "https://headscale.example") != NULL);
     CHECK(strstr(out, "mkey:abcd") != NULL);
@@ -202,6 +341,7 @@ static void test_public_json_never_contains_secrets(void)
     CHECK(strstr(out, "\"web_tailnet_only\":true") != NULL);
     CHECK(strstr(out, "\"same_user_only\":false") != NULL);
     CHECK(strstr(out, "TOPSECRETWIFI") == NULL);
+    CHECK(strstr(out, "TOPSECRETEAP") == NULL);
     CHECK(strstr(out, "TOPSECRETKEY") == NULL);
     CHECK(strlen(out) == n);
     char tiny[5];
@@ -215,10 +355,12 @@ static void test_public_json_never_contains_secrets(void)
 int main(void)
 {
     test_defaults_and_basic_validation();
+    test_multi_network_security_modes();
     test_hostname_rules();
     test_url_and_vpn_rules();
     test_malformed_and_invalid_json_leave_config_unchanged();
     test_update_preserves_omitted_and_blank_secrets();
+    test_wifi_network_array_apply_and_preserve();
     test_public_json_never_contains_secrets();
     printf("test_config: all tests passed\n");
     return 0;

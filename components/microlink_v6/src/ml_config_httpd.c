@@ -15,6 +15,7 @@
 
 #include "ml_config_httpd.h"
 #include "ml_at_validate.h"
+#include "ml_v6_policy.h"
 #include "microlink.h"
 #include "microlink_internal.h"
 #include "esp_log.h"
@@ -45,8 +46,16 @@ static const char *TAG = "ml_config";
 /* NVS namespace and keys */
 #define NVS_NAMESPACE    "ml_config"
 #define NVS_KEY_SETTINGS "settings"
-#define NVS_KEY_PEERS    "peers"
-#define NVS_KEY_WIFI     "wifi_list"
+#define NVS_KEY_PEERS_LEGACY "peers"
+#define NVS_KEY_PEERS        "peers_v2"
+#define NVS_KEY_WIFI         "wifi_list"
+
+/* Pre-IPv6 allowlist entry (kept for migrating the legacy NVS blob). */
+#define LEGACY_PEER_ENTRY_SIZE 28
+typedef struct __attribute__((packed)) {
+    uint32_t vpn_ip;
+    char     label[24];
+} legacy_peer_entry_t;
 
 /* ============================================================================
  * Context Structure
@@ -224,69 +233,99 @@ static void config_save_settings(ml_config_ctx_t *ctx) {
     }
 }
 
+static bool peer_list_blob_valid(const ml_config_peer_list_t *list, size_t blob_len) {
+    static const uint8_t zero6[16] = {0};
+    if (!list) return false;
+    size_t hdr = sizeof(list->count);
+    if (blob_len < hdr || list->count > ML_CONFIG_MAX_ALLOWED_PEERS) return false;
+    if (blob_len != hdr + (size_t)list->count * sizeof(ml_config_peer_entry_t)) {
+        return false;
+    }
+    for (uint16_t i = 0; i < list->count; i++) {
+        const ml_config_peer_entry_t *e = &list->entries[i];
+        if (e->has_ip6 > 1) return false;
+        if (e->vpn_ip == 0 && !e->has_ip6) return false;
+        if (e->has_ip6) {
+            if (!ml_addr_usable_v6(e->vpn_ip6)) return false;
+        } else if (memcmp(e->vpn_ip6, zero6, sizeof(zero6)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void config_load_peers(ml_config_ctx_t *ctx) {
-    /* First, query the stored blob size without reading */
+    memset(&ctx->peer_list, 0, sizeof(ctx->peer_list));
+    ctx->filter_enabled = false;
+
+    /* Current format key: exact header + count*entry layout, validated
+     * before use (a truncated or trailing-garbage blob must not be applied). */
     size_t stored_len = 0;
     esp_err_t err = nvs_get_blob(ctx->nvs, NVS_KEY_PEERS, NULL, &stored_len);
-
-    if (err == ESP_OK && stored_len > 0) {
-        /* Old format used uint8_t count (1 byte), new format uses uint16_t (2 bytes).
-         * Detect old format by checking if stored size matches old layout:
-         * old = 1 + 28*N, new = 2 + 28*N. If (stored_len - 1) % 28 == 0 and
-         * (stored_len - 2) % 28 != 0, it's the old format. */
-        bool is_old_format = (stored_len >= 1) &&
-                             ((stored_len - 1) % sizeof(ml_config_peer_entry_t) == 0) &&
-                             ((stored_len - 2) % sizeof(ml_config_peer_entry_t) != 0);
-
-        if (is_old_format) {
-            /* Read old format into temp buffer, migrate to new struct */
-            uint8_t *tmp = malloc(stored_len);
-            if (tmp) {
-                size_t rlen = stored_len;
-                err = nvs_get_blob(ctx->nvs, NVS_KEY_PEERS, tmp, &rlen);
-                if (err == ESP_OK) {
-                    /* uint16_t so the bound check is not "always true" when
-                     * the limit exceeds 255 (-Wtype-limits, GCC 15) */
-                    uint16_t count = tmp[0];
-                    if (count > ML_CONFIG_MAX_ALLOWED_PEERS) count = 0;
-                    memset(&ctx->peer_list, 0, sizeof(ctx->peer_list));
-                    ctx->peer_list.count = count;
-                    if (count > 0) {
-                        memcpy(ctx->peer_list.entries, tmp + 1,
-                               count * sizeof(ml_config_peer_entry_t));
-                    }
-                    ESP_LOGI(TAG, "Migrated peer allowlist from v1 (uint8 count=%d)", count);
-                    /* Re-save in new format */
-                    config_save_peers(ctx);
-                }
-                free(tmp);
-            }
-        } else {
-            /* New format: blob may be smaller than struct (only used entries stored).
-             * Zero the struct first, then read up to stored_len bytes into it. */
-            memset(&ctx->peer_list, 0, sizeof(ctx->peer_list));
-            size_t len = stored_len;
-            if (len > sizeof(ml_config_peer_list_t)) len = sizeof(ml_config_peer_list_t);
-            err = nvs_get_blob(ctx->nvs, NVS_KEY_PEERS, &ctx->peer_list, &len);
-            if (err != ESP_OK || ctx->peer_list.count > ML_CONFIG_MAX_ALLOWED_PEERS) {
-                memset(&ctx->peer_list, 0, sizeof(ctx->peer_list));
-            }
+    if (err == ESP_OK && stored_len >= sizeof(ctx->peer_list.count) &&
+        stored_len <= sizeof(ctx->peer_list)) {
+        size_t len = stored_len;
+        err = nvs_get_blob(ctx->nvs, NVS_KEY_PEERS, &ctx->peer_list, &len);
+        if (err == ESP_OK && len == stored_len &&
+            peer_list_blob_valid(&ctx->peer_list, len)) {
+            terminate_peer_labels(&ctx->peer_list);
+            ctx->filter_enabled = (ctx->peer_list.count > 0);
+            ESP_LOGI(TAG, "Peer allowlist loaded: %d peers (filter %s)",
+                     ctx->peer_list.count, ctx->filter_enabled ? "ON" : "OFF");
+            return;
         }
-
-        terminate_peer_labels(&ctx->peer_list);
-        ctx->filter_enabled = (ctx->peer_list.count > 0);
-        ESP_LOGI(TAG, "Peer allowlist loaded: %d peers (filter %s)",
-                 ctx->peer_list.count, ctx->filter_enabled ? "ON" : "OFF");
-    } else {
+        ESP_LOGW(TAG, "Ignoring malformed peer allowlist (%u bytes)", (unsigned)stored_len);
         memset(&ctx->peer_list, 0, sizeof(ctx->peer_list));
-        ctx->filter_enabled = false;
-        ESP_LOGI(TAG, "No saved peer allowlist, filter OFF (all peers allowed)");
+    } else if (err == ESP_OK) {
+        ESP_LOGW(TAG, "Ignoring malformed peer allowlist (%u bytes)", (unsigned)stored_len);
     }
+
+    /* Legacy format: v1 used uint8_t count, v2 used uint16_t count, both with
+     * 28-byte entries (IPv4 only). Migrate into the v2 structure and save. */
+    stored_len = 0;
+    err = nvs_get_blob(ctx->nvs, NVS_KEY_PEERS_LEGACY, NULL, &stored_len);
+    if (err == ESP_OK && stored_len >= 1) {
+        bool v1 = ((stored_len - 1) % LEGACY_PEER_ENTRY_SIZE) == 0;
+        bool v2 = stored_len >= 2 &&
+                  ((stored_len - 2) % LEGACY_PEER_ENTRY_SIZE) == 0;
+        if (!v1 && !v2) {
+            ESP_LOGW(TAG, "Ignoring malformed legacy peer allowlist (%u bytes)",
+                     (unsigned)stored_len);
+            return;
+        }
+        uint8_t *raw = malloc(stored_len);
+        if (!raw) return;
+        size_t rlen = stored_len;
+        if (nvs_get_blob(ctx->nvs, NVS_KEY_PEERS_LEGACY, raw, &rlen) == ESP_OK) {
+            uint16_t count = v1 ? raw[0] : (uint16_t)(raw[0] | (raw[1] << 8));
+            size_t hdr = v1 ? 1 : 2;
+            if (rlen != hdr + (size_t)count * LEGACY_PEER_ENTRY_SIZE ||
+                count > ML_CONFIG_MAX_ALLOWED_PEERS) {
+                count = 0;
+            }
+            ctx->peer_list.count = count;
+            for (uint16_t i = 0; i < count; i++) {
+                const legacy_peer_entry_t *old_e =
+                    (const legacy_peer_entry_t *)(raw + hdr + (size_t)i * LEGACY_PEER_ENTRY_SIZE);
+                ml_config_peer_entry_t *e = &ctx->peer_list.entries[i];
+                e->vpn_ip = old_e->vpn_ip;
+                memcpy(e->label, old_e->label, sizeof(e->label));
+                e->label[sizeof(e->label) - 1] = '\0';
+            }
+            terminate_peer_labels(&ctx->peer_list);
+            ctx->filter_enabled = (ctx->peer_list.count > 0);
+            ESP_LOGI(TAG, "Migrated legacy peer allowlist: %d peers", ctx->peer_list.count);
+            config_save_peers(ctx);
+            return;
+        }
+        free(raw);
+    }
+
+    ESP_LOGI(TAG, "No saved peer allowlist, filter OFF (all peers allowed)");
 }
 
 static void config_save_peers(ml_config_ctx_t *ctx) {
-    /* Only write count + actual entries (not the full 512-entry array) to save NVS space.
-     * This reduces blob from ~14KB to just count*28+2 bytes. */
+    /* Only write header + actual entries, not the full maximum array. */
     size_t save_len = sizeof(ctx->peer_list.count) +
                       ctx->peer_list.count * sizeof(ml_config_peer_entry_t);
     esp_err_t err = nvs_set_blob(ctx->nvs, NVS_KEY_PEERS, &ctx->peer_list, save_len);
@@ -350,18 +389,26 @@ static void config_save_wifi_list(ml_config_ctx_t *ctx) {
  * Peer Filter API (thread-safe, called from wg_mgr)
  * ========================================================================== */
 
-bool ml_config_peer_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip) {
+bool ml_config_peer_addr_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip,
+                                    const uint8_t vpn_ip6[16], bool has_ip6) {
     if (!ctx) return true;
 
     /* Fast path: filter disabled → allow all */
     if (!ctx->filter_enabled) return true;
 
-    /* Slow path: check allowlist under mutex */
+    /* Slow path: check allowlist under mutex. Match either address family the
+     * peer has: dual-stack peers can be allowlisted by IPv4 or IPv6. */
     bool allowed = false;
     ml_config_ctx_t *mctx = (ml_config_ctx_t *)ctx;  /* cast away const for mutex */
     if (xSemaphoreTake(mctx->peer_mutex, pdMS_TO_TICKS(5)) == pdTRUE) {
         for (int i = 0; i < mctx->peer_list.count; i++) {
-            if (mctx->peer_list.entries[i].vpn_ip == vpn_ip) {
+            const ml_config_peer_entry_t *e = &mctx->peer_list.entries[i];
+            if (e->vpn_ip != 0 && vpn_ip != 0 && e->vpn_ip == vpn_ip) {
+                allowed = true;
+                break;
+            }
+            if (e->has_ip6 && has_ip6 && vpn_ip6 &&
+                memcmp(e->vpn_ip6, vpn_ip6, 16) == 0) {
                 allowed = true;
                 break;
             }
@@ -372,6 +419,10 @@ bool ml_config_peer_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip) {
         allowed = true;
     }
     return allowed;
+}
+
+bool ml_config_peer_is_allowed(const ml_config_ctx_t *ctx, uint32_t vpn_ip) {
+    return ml_config_peer_addr_is_allowed(ctx, vpn_ip, NULL, false);
 }
 
 /* ============================================================================
@@ -494,16 +545,21 @@ static bool ct_equal(const char *a, const char *b) {
     return diff == 0;
 }
 
-/* The IPv4 address (host byte order) the request arrived on.
+typedef struct {
+    bool is_v6;
+    uint32_t ip4;               /* host byte order when !is_v6 */
+    uint8_t ip6[16];            /* network byte order when is_v6 */
+} config_local_addr_t;
+
+/* The local (destination) address the request arrived on.
  *
  * With CONFIG_LWIP_IPV6 (the ESP-IDF default) esp_http_server listens on an
  * AF_INET6 socket bound to in6addr_any, and lwIP reports connections that
  * came in over IPv4 as IPv4-mapped IPv6 addresses (::ffff:a.b.c.d). Those
- * are unwrapped here. Native IPv6 is not accepted: MicroLink only assigns
- * the device an IPv4 tailnet address (no fd7a:115c:a1e0::/48 address is
- * configured on the WireGuard netif), so a native IPv6 connection can only
- * have come in over a LAN or carrier interface. */
-static bool request_local_ipv4(httpd_req_t *req, uint32_t *ip_out) {
+ * are unwrapped to IPv4 here. Native IPv6 is preserved so an IPv6-only or
+ * dual-stack device can serve the config UI on its tailnet IPv6 address. */
+static bool request_local_addr(httpd_req_t *req, config_local_addr_t *out) {
+    memset(out, 0, sizeof(*out));
     int fd = httpd_req_to_sockfd(req);
     struct sockaddr_storage ss;
     socklen_t sl = sizeof(ss);
@@ -511,18 +567,20 @@ static bool request_local_ipv4(httpd_req_t *req, uint32_t *ip_out) {
         return false;
     }
     if (ss.ss_family == AF_INET) {
-        *ip_out = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
+        out->ip4 = ntohl(((struct sockaddr_in *)&ss)->sin_addr.s_addr);
         return true;
     }
 #if LWIP_IPV6
     if (ss.ss_family == AF_INET6) {
         const uint8_t *a = (const uint8_t *)&((struct sockaddr_in6 *)&ss)->sin6_addr;
         static const uint8_t v4mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
-        if (memcmp(a, v4mapped_prefix, sizeof(v4mapped_prefix)) != 0) {
-            return false;
+        if (memcmp(a, v4mapped_prefix, sizeof(v4mapped_prefix)) == 0) {
+            out->ip4 = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) |
+                       ((uint32_t)a[14] << 8) | (uint32_t)a[15];
+            return true;
         }
-        *ip_out = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) |
-                  ((uint32_t)a[14] << 8) | (uint32_t)a[15];
+        memcpy(out->ip6, a, 16);
+        out->is_v6 = true;
         return true;
     }
 #endif
@@ -530,46 +588,86 @@ static bool request_local_ipv4(httpd_req_t *req, uint32_t *ip_out) {
 }
 
 #if CONFIG_ML_CONFIG_HTTPD_ALLOW_LAN
-/* esp_netif_find_if() predicate (runs in the lwIP context): a WiFi station
- * or Ethernet interface whose own address is *arg (network byte order).
- * The PPP (cellular carrier) interface never matches. */
-static bool lan_netif_has_ip(esp_netif_t *netif, void *arg) {
-    const uint32_t want = *(const uint32_t *)arg;
+/* esp_netif_find_if() predicates (run in the lwIP context): a WiFi station
+ * or Ethernet interface whose own address is *arg. The PPP (cellular
+ * carrier) interface never matches. */
+static bool lan_netif_eligible(esp_netif_t *netif) {
     if (esp_netif_get_flags(netif) & ESP_NETIF_FLAG_IS_PPP) return false;
     const char *key = esp_netif_get_ifkey(netif);
     const char *desc = esp_netif_get_desc(netif);
     bool lan = (key && (strncmp(key, "WIFI_STA", 8) == 0 || strncmp(key, "ETH", 3) == 0)) ||
                (desc && (strcmp(desc, "sta") == 0 || strncmp(desc, "eth", 3) == 0));
-    if (!lan || !esp_netif_is_netif_up(netif)) return false;
+    return lan && esp_netif_is_netif_up(netif);
+}
+
+static bool lan_netif_has_ip(esp_netif_t *netif, void *arg) {
+    const uint32_t want = *(const uint32_t *)arg;  /* network byte order */
+    if (!lan_netif_eligible(netif)) return false;
     esp_netif_ip_info_t info;
     if (esp_netif_get_ip_info(netif, &info) != ESP_OK) return false;
     return info.ip.addr != 0 && info.ip.addr == want;
 }
+
+#if LWIP_IPV6
+static bool lan_netif_has_ip6(esp_netif_t *netif, void *arg) {
+    const uint8_t *want = (const uint8_t *)arg;
+    if (!lan_netif_eligible(netif)) return false;
+    esp_ip6_addr_t addrs[8];
+    int n = esp_netif_get_all_ip6(netif, addrs);
+    for (int i = 0; i < n && i < (int)(sizeof(addrs) / sizeof(addrs[0])); i++) {
+        if (memcmp(addrs[i].addr, want, 16) == 0) return true;
+    }
+    return false;
+}
+#endif
 #endif
 
 /* The request must have arrived on the device's own tailnet address (the
- * VPN IP assigned by the control plane) or, with ALLOW_LAN, on the WiFi
- * station / Ethernet interface's own address. Address ranges are not used:
- * 100.64.0.0/10 is also carrier-grade NAT space and 10/8 is a common
- * carrier PPP range, so a range check would serve the UI on the cellular
- * carrier side. @p ml may be NULL (MicroLink stopped: no tailnet address).
- * On success *ip_out is the local IPv4 address (host byte order). */
-static bool local_addr_allowed(httpd_req_t *req, const microlink_t *ml, uint32_t *ip_out) {
-    uint32_t ip;
-    if (!request_local_ipv4(req, &ip) || ip == 0) {
+ * IPv4 or IPv6 address assigned by the control plane) or, with ALLOW_LAN,
+ * on the WiFi station / Ethernet interface's own address. Address ranges are
+ * not used: 100.64.0.0/10 is also carrier-grade NAT space and 10/8 is a
+ * common carrier PPP range, so a range check would serve the UI on the
+ * cellular carrier side. @p ml may be NULL (MicroLink stopped: no tailnet
+ * address). On success *out is the local address. */
+static bool local_addr_allowed(httpd_req_t *req, const microlink_t *ml,
+                               config_local_addr_t *out) {
+    config_local_addr_t local;
+    if (!request_local_addr(req, &local)) return false;
+
+    if (local.is_v6) {
+#if LWIP_IPV6
+        if (ml) {
+            uint8_t vpn6[16];
+            if (microlink_get_vpn_ip6(ml, vpn6) &&
+                memcmp(vpn6, local.ip6, 16) == 0) {
+                if (out) *out = local;
+                return true;
+            }
+        }
+#if CONFIG_ML_CONFIG_HTTPD_ALLOW_LAN
+        if (esp_netif_find_if(lan_netif_has_ip6, local.ip6) != NULL) {
+            if (out) *out = local;
+            return true;
+        }
+#endif
+#endif
         return false;
     }
-    *ip_out = ip;
+
+    if (local.ip4 == 0) return false;
     uint32_t vpn_ip = ml ? microlink_get_vpn_ip(ml) : 0;
-    if (vpn_ip != 0 && ip == vpn_ip) {
+    if (vpn_ip != 0 && local.ip4 == vpn_ip) {
+        if (out) *out = local;
         return true;
     }
 #if CONFIG_ML_CONFIG_HTTPD_ALLOW_LAN
-    uint32_t ip_be = htonl(ip);
-    return esp_netif_find_if(lan_netif_has_ip, &ip_be) != NULL;
-#else
-    return false;
+    uint32_t ip_be = htonl(local.ip4);
+    if (esp_netif_find_if(lan_netif_has_ip, &ip_be) != NULL) {
+        if (out) *out = local;
+        return true;
+    }
 #endif
+    return false;
 }
 
 /* Optional ":port" suffix of a Host header: 1-5 digits, <= 65535. */
@@ -586,11 +684,13 @@ static bool host_port_ok(const char *p) {
 
 /* DNS-rebinding defence: the Host header must be an IP literal (IPv4, or
  * "[...]" IPv6), with an optional port, naming the address the request
- * arrived on (@p local_ip, host byte order). A character-class check is
- * not enough: names such as "deadbeef.cafe" are made of hex digits only. */
-static bool host_is_local_ip_literal(httpd_req_t *req, uint32_t local_ip) {
+ * arrived on (@p local). A character-class check is not enough: names such
+ * as "deadbeef.cafe" are made of hex digits only. */
+static bool host_is_local_ip_literal(httpd_req_t *req,
+                                     const config_local_addr_t *local) {
     char host[64];
-    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+    if (!local ||
+        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
         return false;
     }
     if (host[0] == '[') {
@@ -602,17 +702,21 @@ static bool host_is_local_ip_literal(httpd_req_t *req, uint32_t local_ip) {
         if (!host_port_ok(close[1] == ':' ? close + 2 : NULL)) return false;
         struct in6_addr a6;
         if (inet_pton(AF_INET6, host + 1, &a6) != 1) return false;
-        /* Only an IPv4-mapped form of the local address can match */
-        static const uint8_t v4mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
         const uint8_t *b6 = a6.un.u8_addr;
+        if (local->is_v6) {
+            return memcmp(b6, local->ip6, 16) == 0;
+        }
+        /* IPv4 local address may be named using its IPv4-mapped form. */
+        static const uint8_t v4mapped_prefix[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
         if (memcmp(b6, v4mapped_prefix, sizeof(v4mapped_prefix)) != 0) return false;
         uint32_t ip = ((uint32_t)b6[12] << 24) | ((uint32_t)b6[13] << 16) |
                       ((uint32_t)b6[14] << 8) | (uint32_t)b6[15];
-        return ip == local_ip;
+        return ip == local->ip4;
 #else
         return false;
 #endif
     }
+    if (local->is_v6) return false;
     char *colon = strchr(host, ':');
     if (colon) {
         *colon = '\0';
@@ -620,7 +724,7 @@ static bool host_is_local_ip_literal(httpd_req_t *req, uint32_t local_ip) {
     }
     struct in_addr a4;
     if (inet_pton(AF_INET, host, &a4) != 1) return false;
-    return ntohl(a4.s_addr) == local_ip;
+    return ntohl(a4.s_addr) == local->ip4;
 }
 
 static bool basic_auth_ok(httpd_req_t *req) {
@@ -648,12 +752,12 @@ static bool basic_auth_ok(httpd_req_t *req) {
  * a cross-site page cannot send without a CORS preflight), NULL for reads. */
 static bool http_guard_ct(httpd_req_t *req, const char *required_ct) {
     const ml_config_ctx_t *ctx = (const ml_config_ctx_t *)req->user_ctx;
-    uint32_t local_ip;
-    if (!local_addr_allowed(req, ctx->ml, &local_ip)) {
+    config_local_addr_t local;
+    if (!local_addr_allowed(req, ctx->ml, &local)) {
         httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not available on this interface");
         return false;
     }
-    if (!host_is_local_ip_literal(req, local_ip)) {
+    if (!host_is_local_ip_literal(req, &local)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Use the device IP address");
         return false;
     }
@@ -763,6 +867,13 @@ static esp_err_t handler_status(httpd_req_t *req) {
         uint32_t vpn_ip = microlink_get_vpn_ip(ml);
         if (vpn_ip) microlink_ip_to_str(vpn_ip, ip_buf);
         cJSON_AddStringToObject(json, "vpn_ip", ip_buf);
+        uint8_t vpn_ip6[16];
+        if (microlink_get_vpn_ip6(ml, vpn_ip6)) {
+            char ip6_buf[46];
+            if (inet_ntop(AF_INET6, vpn_ip6, ip6_buf, sizeof(ip6_buf))) {
+                cJSON_AddStringToObject(json, "vpn_ip6", ip6_buf);
+            }
+        }
 
         static const char *const states[] = {"IDLE", "WIFI_WAIT", "CONNECTING", "REGISTERING",
                                              "CONNECTED", "RECONNECTING", "ERROR",
@@ -946,17 +1057,30 @@ static esp_err_t handler_get_peers(httpd_req_t *req) {
         for (int i = 0; i < count; i++) {
             microlink_peer_info_t info;
             if (microlink_get_peer_info(ml, i, &info) != ESP_OK) continue;
-            if (info.vpn_ip == 0) continue;
+            if (info.vpn_ip == 0 && !info.has_vpn_ip6) continue;
 
             cJSON *peer = cJSON_CreateObject();
             if (!peer) continue;
-            char ip_str[16];
-            microlink_ip_to_str(info.vpn_ip, ip_str);
+            char ip_str[46];
+            if (info.vpn_ip != 0) {
+                microlink_ip_to_str(info.vpn_ip, ip_str);
+            } else if (inet_ntop(AF_INET6, info.vpn_ip6, ip_str, sizeof(ip_str))) {
+                /* ip_str filled */
+            } else {
+                ip_str[0] = '\0';
+            }
             cJSON_AddStringToObject(peer, "ip", ip_str);
+            if (info.has_vpn_ip6) {
+                char ip6_str[46];
+                if (inet_ntop(AF_INET6, info.vpn_ip6, ip6_str, sizeof(ip6_str))) {
+                    cJSON_AddStringToObject(peer, "ip6", ip6_str);
+                }
+            }
             cJSON_AddStringToObject(peer, "hostname", info.hostname);
             cJSON_AddBoolToObject(peer, "direct", info.direct_path);
             cJSON_AddBoolToObject(peer, "allowed",
-                ml_config_peer_is_allowed(ctx, info.vpn_ip));
+                ml_config_peer_addr_is_allowed(ctx, info.vpn_ip,
+                                               info.vpn_ip6, info.has_vpn_ip6));
             cJSON_AddItemToArray(arr, peer);
         }
     }
@@ -978,10 +1102,17 @@ static esp_err_t handler_get_allowed(httpd_req_t *req) {
         for (int i = 0; i < ctx->peer_list.count; i++) {
             cJSON *entry = cJSON_CreateObject();
             if (!entry) continue;
-            char ip_str[16];
-            microlink_ip_to_str(ctx->peer_list.entries[i].vpn_ip, ip_str);
+            char ip_str[46];
+            const ml_config_peer_entry_t *e = &ctx->peer_list.entries[i];
+            if (e->vpn_ip != 0) {
+                microlink_ip_to_str(e->vpn_ip, ip_str);
+            } else if (e->has_ip6 && inet_ntop(AF_INET6, e->vpn_ip6, ip_str, sizeof(ip_str))) {
+                /* ip_str filled */
+            } else {
+                ip_str[0] = '\0';
+            }
             cJSON_AddStringToObject(entry, "ip", ip_str);
-            cJSON_AddStringToObject(entry, "label", ctx->peer_list.entries[i].label);
+            cJSON_AddStringToObject(entry, "label", e->label);
             cJSON_AddItemToArray(arr, entry);
         }
         xSemaphoreGive(ctx->peer_mutex);
@@ -1024,12 +1155,36 @@ static esp_err_t handler_post_allowed(httpd_req_t *req) {
             cJSON *label = cJSON_GetObjectItem(entry, "label");
             if (!ip || !cJSON_IsString(ip)) continue;
 
-            uint32_t vpn_ip = microlink_parse_ip(ip->valuestring);
-            if (vpn_ip == 0) continue;
+            uint32_t vpn_ip = 0;
+            uint8_t vpn_ip6[16] = {0};
+            bool has_ip6 = false;
+            const char *ip_text = ip->valuestring;
+            vpn_ip = microlink_parse_ip(ip_text);
+            if (vpn_ip == 0) {
+#if LWIP_IPV6
+                char buf[64];
+                size_t n = strcspn(ip_text, "/");
+                if (n > 0 && n < sizeof(buf)) {
+                    memcpy(buf, ip_text, n);
+                    buf[n] = '\0';
+                    struct in6_addr a6;
+                    if (inet_pton(AF_INET6, buf, &a6) == 1) {
+                        const uint8_t *b = a6.un.u8_addr;
+                        if (ml_addr_usable_v6(b)) {
+                            memcpy(vpn_ip6, b, 16);
+                            has_ip6 = true;
+                        }
+                    }
+                }
+#endif
+            }
+            if (vpn_ip == 0 && !has_ip6) continue;
 
             ml_config_peer_entry_t *e = &ctx->peer_list.entries[ctx->peer_list.count];
+            memset(e, 0, sizeof(*e));
             e->vpn_ip = vpn_ip;
-            memset(e->label, 0, sizeof(e->label));
+            memcpy(e->vpn_ip6, vpn_ip6, 16);
+            e->has_ip6 = has_ip6;
             if (label && cJSON_IsString(label)) {
                 strncpy(e->label, label->valuestring, sizeof(e->label) - 1);
             }
@@ -1605,8 +1760,8 @@ static esp_err_t handler_dispatch(httpd_req_t *req) {
         /* Without MicroLink there is no tailnet address, so only a LAN
          * address (ALLOW_LAN) can pass; everyone else gets the same 403
          * as when MicroLink is running. */
-        uint32_t local_ip;
-        if (!local_addr_allowed(req, NULL, &local_ip)) {
+        config_local_addr_t local;
+        if (!local_addr_allowed(req, NULL, &local)) {
             httpd_resp_send_err(req, HTTPD_403_FORBIDDEN, "Not available on this interface");
             return ESP_OK;
         }

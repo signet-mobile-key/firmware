@@ -18,6 +18,7 @@
 #include "microlink.h"
 #include "ml_config_httpd.h"
 #include "ml_routes.h"
+#include "ml_v6_policy.h"
 #include "sdkconfig.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -309,6 +310,7 @@ typedef struct {
     uint32_t vpn_ip;
     uint8_t vpn_ip6[16];        /* tailnet IPv6 address, if has_ip6 */
     bool has_ip6;
+    bool addresses_valid;       /* Addresses field present (patches may omit it) */
     uint8_t public_key[32];
     uint8_t disco_key[32];
     char hostname[64];
@@ -316,6 +318,7 @@ typedef struct {
     /* Endpoints */
     struct {
         uint32_t ip;
+        uint8_t ip6[16];
         uint16_t port;
         bool is_ipv6;
     } endpoints[ML_MAX_ENDPOINTS];
@@ -340,6 +343,7 @@ typedef struct {
     uint8_t vpn_ip6[16];        /* tailnet IPv6 address, if has_ip6 */
     bool has_ip6;
     bool ip6_installed;         /* its /128 is an allowed IP of the WG peer */
+    uint8_t ip6_installed_addr[16]; /* /128 currently installed (for replacement) */
     uint8_t public_key[32];
     uint8_t disco_key[32];
     char hostname[64];
@@ -359,6 +363,7 @@ typedef struct {
      * independent anonymous probes per endpoint per call. */
     struct {
         uint32_t ip;
+        uint8_t ip6[16];
         uint16_t port;
         bool is_ipv6;
         uint64_t last_ping_ms;
@@ -384,35 +389,14 @@ typedef struct {
     /* WireGuard peer index in wireguard-lwip */
     int wg_peer_index;
 
-    /* last time a direct DISCO pong kicked a WG
-     * handshake for a peer without a session (rate limit, see
-     * process_disco_pong). */
+    /* last time a direct DISCO pong kicked a WG handshake for a peer without
+     * a session (rate limit, see disco_apply_direct_path). */
     uint64_t last_hs_kick_ms;
 } ml_peer_t;
 
 /* ============================================================================
  * DERP Map Types (parsed from MapResponse, used by coord + STUN)
  * ========================================================================== */
-
-#define ML_MAX_DERP_REGIONS     32
-#define ML_MAX_DERP_NODES       4
-
-typedef struct {
-    char hostname[64];
-    char ipv4[16];
-    char ipv6[46];
-    uint16_t stun_port;     /* 0 = default 3478 */
-    uint16_t derp_port;     /* 0 = default 443 */
-    bool stun_only;         /* true if node only serves STUN, not DERP */
-} ml_derp_node_t;
-
-typedef struct {
-    uint16_t region_id;
-    char code[8];           /* e.g. "dfw", "nyc", "sfo" */
-    ml_derp_node_t nodes[ML_MAX_DERP_NODES];
-    uint8_t node_count;
-    bool avoid;             /* true if region should be avoided */
-} ml_derp_region_t;
 
 /* ============================================================================
  * Noise Protocol State (owned exclusively by coord task)
@@ -487,6 +471,9 @@ typedef struct {
     /* Receive timeout the coord reads honour; SO_RCVTIMEO is only a slice
      * of it (see coord_set_rcv_timeout) */
     uint32_t rcv_timeout_ms;
+    /* A DERPMap was parsed and an updated Hostinfo (PreferredDERP) should be
+     * pushed with a Stream=false/OmitPeers=true MapRequest. */
+    bool hostinfo_update_pending;
 } ml_coord_state_t;
 
 /* ============================================================================
@@ -571,8 +558,11 @@ struct microlink_s {
 
     /* VPN IPs of peers with a usable WireGuard session (0 = none), written
      * only by wg_mgr with atomic stores and read by ml_wg_mgr_peer_is_up()
-     * from any task. Slot i mirrors peers[i]. */
+     * from any task. Slot i mirrors peers[i]. valid is published last (and
+     * cleared first) so readers never match a half-updated address snapshot. */
     uint32_t wg_session_up_ip[ML_MAX_PEERS];
+    uint8_t wg_session_up_ip6[ML_MAX_PEERS][16];
+    uint8_t wg_session_up_valid[ML_MAX_PEERS];
 
     /* Paced CallMeMaybe sweep requested via ML_PEER_REQ_CMM_ALL (wg_mgr only) */
     bool cmm_sweep_active;
@@ -738,14 +728,20 @@ void ml_wg_mgr_task(void *arg);
 static inline void ml_wg_mgr_wake(microlink_t *ml) {
     if (ml && ml->wg_wake) xSemaphoreGive(ml->wg_wake);
 }
-/* True if wg_mgr last saw a usable WireGuard session to vpn_ip. Reads the
- * table wg_mgr publishes (wg_session_up_ip), so it is safe from any task;
- * the answer may be up to ~100 ms old. */
+/* True if wg_mgr last saw a usable WireGuard session to the peer address.
+ * Reads the table wg_mgr publishes (wg_session_up_*), so it is safe from any
+ * task; the answer may be up to ~100 ms old. The plain vpn_ip helpers are
+ * kept for the IPv4-only socket APIs. */
 bool ml_wg_mgr_peer_is_up(microlink_t *ml, uint32_t vpn_ip);
+bool ml_wg_mgr_peer_is_up_ip6(microlink_t *ml, const uint8_t vpn_ip6[16]);
+bool ml_wg_mgr_peer_is_up_addr(microlink_t *ml, uint32_t vpn_ip,
+                               const uint8_t vpn_ip6[16], bool has_ip6);
 /* Queue ML_PEER_REQ_HANDSHAKE / ML_PEER_REQ_CMM_ALL for the wg_mgr task.
  * Non-blocking and safe from any task. Application-facing code must use
  * this rather than touching peers[] or WireGuard state itself. */
 esp_err_t ml_wg_mgr_post_request(microlink_t *ml, int action, uint32_t vpn_ip);
+esp_err_t ml_wg_mgr_post_request_addr(microlink_t *ml, int action, uint32_t vpn_ip,
+                                      const uint8_t vpn_ip6[16], bool has_ip6);
 void ml_wg_mgr_update_transport(microlink_t *ml);
 
 /* ml_stun.c */
