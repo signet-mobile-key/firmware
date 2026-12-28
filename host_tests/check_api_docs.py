@@ -477,10 +477,16 @@ def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
         ap_ssid = properties.get("setup_ap_ssid")
         if not isinstance(ap_ssid, dict):
             errors.append(f"{label}.properties.setup_ap_ssid is missing")
-        elif ap_ssid.get("type") != "string" or ap_ssid.get("maxLength") != 32:
-            errors.append(
-                f"{label}.setup_ap_ssid must be a string with maxLength 32"
-            )
+        else:
+            if ap_ssid.get("type") != "string" or ap_ssid.get("maxLength") != 32:
+                errors.append(
+                    f"{label}.setup_ap_ssid must be a string with maxLength 32"
+                )
+            if "printable" not in str(ap_ssid.get("description", "")).lower():
+                errors.append(
+                    f"{label}.setup_ap_ssid must document the printable-ASCII "
+                    "restriction"
+                )
         ap_security = properties.get("setup_ap_security")
         if not isinstance(ap_security, dict):
             errors.append(f"{label}.properties.setup_ap_security is missing")

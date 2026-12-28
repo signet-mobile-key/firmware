@@ -910,7 +910,9 @@ static esp_err_t factory_reset_post(httpd_req_t *req)
     }
     char *body = NULL;
     if (!read_body(req, &body)) return send_error(req, "invalid body");
-    bool confirmed = strcmp(body, "{\"confirm\":\"factory-reset\"}") == 0;
+    const char expected[] = "{\"confirm\":\"factory-reset\"}";
+    bool confirmed = req->content_len == sizeof expected - 1 &&
+                     memcmp(body, expected, sizeof expected - 1) == 0;
     signet_portal_secure_zero(body, req->content_len + 1);
     free(body);
     if (!confirmed) return send_error(req, "invalid confirmation");

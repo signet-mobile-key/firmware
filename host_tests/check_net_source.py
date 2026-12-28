@@ -391,18 +391,39 @@ def check_portal_factory_reset(portal_text: str) -> list[str]:
     )
     if read_body is None:
         errors.append("factory_reset_post must read the request body")
-    exact_confirm = re.search(
-        r'strcmp\s*\(\s*body\s*,\s*"\{\\"confirm\\":\\"factory-reset\\"\}"\s*\)',
+    confirm_decl = re.search(
+        r'const\s+char\s+(\w+)\s*\[\s*\]\s*=\s*'
+        r'"\{\\"confirm\\":\\"factory-reset\\"\}"\s*;',
         body,
     )
-    if exact_confirm is None:
+    if confirm_decl is None:
         errors.append(
-            "factory_reset_post must compare the body exactly with "
-            '{"confirm":"factory-reset"}'
+            "factory_reset_post must define an expected body constant equal "
+            'to {"confirm":"factory-reset"}'
         )
-    if re.search(r"\b(strstr|strncmp|strcasecmp)\s*\(", body):
+    else:
+        confirm_var = re.escape(confirm_decl.group(1))
+        size_expr = (
+            rf"sizeof(?:\s*\(\s*)?\s*{confirm_var}(?:\s*\))?\s*-\s*1u?"
+        )
+        if not re.search(rf"req->content_len\s*==\s*{size_expr}", body):
+            errors.append(
+                "factory_reset_post must require req->content_len to equal "
+                "the exact confirmation length"
+            )
+        if not re.search(
+            rf"\bmemcmp\s*\(\s*body\s*,\s*{confirm_var}\s*,\s*{size_expr}\s*\)"
+            r"\s*==\s*0",
+            body,
+        ):
+            errors.append(
+                "factory_reset_post must compare req->content_len bytes with "
+                "memcmp() against the exact confirmation body"
+            )
+    if re.search(r"\b(strcmp|strstr|strncmp|strcasecmp)\s*\(", body):
         errors.append(
-            "factory_reset_post confirmation must use an exact full-body match"
+            "factory_reset_post confirmation must not use NUL-terminated "
+            "string comparison"
         )
     if r'{\"ok\":true,\"factory_reset\":true,\"reboot\":true}' not in body:
         errors.append(
