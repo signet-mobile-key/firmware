@@ -201,7 +201,7 @@ static int http_do(const char *method, const char *url, const char *body,
         .buffer_size = 1024,
         .buffer_size_tx = 1024,
         .disable_auto_redirect = true,
-        .user_agent = "Signet-One/0.1.0",
+        .user_agent = "Signet-One/0.2.0",
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return -1;

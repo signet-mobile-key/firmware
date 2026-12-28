@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Signet One API",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "description": "Self-hosted OpenAPI reference for the Signet One ESP32-S3 firmware portal. It documents the nine device API operations available across the setup access-point portal and the normal tailnet HTTPS portal, including shared portal guards, CSRF headers, configuration schema version 5 with fallback setup-AP settings, console cursor semantics, OTA upload rules, SSH-agent frame relay and the normal-portal tailnet-only factory reset. No external services or credentials are required to use the portal."
   },
   "servers": [
@@ -68,7 +68,7 @@
                   "normal_portal": {
                     "summary": "Connected device on the normal tailnet HTTPS portal",
                     "value": {
-                      "version": "0.1.0",
+                      "version": "0.2.0",
                       "setup": false,
                       "wifi": "connected",
                       "vpn": "connected",
@@ -87,7 +87,7 @@
                   "setup_portal": {
                     "summary": "Device on the setup access point portal",
                     "value": {
-                      "version": "0.1.0",
+                      "version": "0.2.0",
                       "setup": true,
                       "wifi": "idle",
                       "vpn": "disabled",
@@ -872,7 +872,7 @@
           "version": {
             "type": "string",
             "description": "Firmware version string.",
-            "example": "0.1.0"
+            "example": "0.2.0"
           },
           "setup": {
             "type": "boolean",
@@ -967,7 +967,7 @@
           "active_partition"
         ],
         "example": {
-          "version": "0.1.0",
+          "version": "0.2.0",
           "setup": false,
           "wifi": "connected",
           "vpn": "connected",
@@ -1639,7 +1639,7 @@
           {
             "title": "Status JSON response example",
             "language": "json",
-            "text": "{\n  \"version\": \"0.1.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"vpn\": \"connected\",\n  \"login_probe\": true,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_ready\": true,\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
+            "text": "{\n  \"version\": \"0.2.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"vpn\": \"connected\",\n  \"login_probe\": true,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_ready\": true,\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
           },
           {
             "title": "Scan and reboot curl examples",
@@ -1724,7 +1724,7 @@
           {
             "title": "Post-OTA status verification fields",
             "language": "json",
-            "text": "{\n  \"version\": \"0.1.0\",\n  \"https\": true,\n  \"active_partition\": \"ota_1\"\n}"
+            "text": "{\n  \"version\": \"0.2.0\",\n  \"https\": true,\n  \"active_partition\": \"ota_1\"\n}"
           }
         ]
       },

@@ -78,6 +78,35 @@ class FirmwareReleaseTests(unittest.TestCase):
         (self.dist / OTA).write_bytes((self.dist / MERGED).read_bytes())
         self.assert_invalid("app-only image")
 
+    def test_checked_in_version_matches_active_sources(self) -> None:
+        version = (ROOT / "version.txt").read_text(encoding="utf-8").strip()
+        parts = version.split(".")
+        self.assertEqual(len(parts), 3, version)
+        self.assertTrue(all(part.isdigit() for part in parts), version)
+
+        self.assertIn(
+            f'Signet One {version}',
+            (ROOT / "main" / "app_main.c").read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            f'Signet-One/{version}',
+            (ROOT / "components" / "signet_cert" / "src" / "signet_cert.c").read_text(
+                encoding="utf-8"
+            ),
+        )
+        self.assertIn(
+            f'\\"version\\":\\"{version}\\"',
+            (ROOT / "components" / "signet_net" / "src" / "http_portal.c").read_text(
+                encoding="utf-8"
+            ),
+        )
+        openapi = json.loads(
+            (ROOT / "components" / "signet_web" / "assets" / "openapi.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        self.assertEqual(openapi["info"]["version"], version)
+
     def test_rejects_manifest_contract_mismatches(self) -> None:
         self.write_valid()
         manifest_path = self.dist / "manifest.json"

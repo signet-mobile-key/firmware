@@ -338,7 +338,7 @@ static esp_err_t status_get(httpd_req_t *req)
     signet_jbuf_t jb;
     signet_jbuf_init(&jb, out, sizeof out);
     signet_jbuf_append_fmt(&jb,
-                         "{\"version\":\"0.1.0\",\"setup\":%s,\"wifi\":\"%s\","
+                         "{\"version\":\"0.2.0\",\"setup\":%s,\"wifi\":\"%s\","
                          "\"vpn\":\"%s\",\"login_probe\":%s,\"login_url\":",
                          setup ? "true" : "false", wifi_phase_name(st.wifi),
                          vpn_phase_name(st.vpn), probe ? "true" : "false");

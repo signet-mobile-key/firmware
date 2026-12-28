@@ -53,21 +53,21 @@ machine-specific `scripts/idf_env.sh`/paths.
 ## Release workflow
 
 1. Confirm clean commit, `make fw-test` passes, version/tag match
-   (`version.txt` `0.1.0` ↔ tag `v0.1.0`), and any intended changes are on the
+   (`version.txt` `0.2.0` ↔ tag `v0.2.0`), and any intended changes are on the
    published branch.
 2. Owner-coordinated tag (do not push unless explicitly asked):
 
    ```bash
-   git tag -a v0.1.0 -m "Firmware v0.1.0"
-   git push origin v0.1.0
+   git tag -a v0.2.0 -m "Firmware v0.2.0"
+   git push origin v0.2.0
    ```
 
 3. Workflow `.github/workflows/release.yml` runs tags `v*` or manual dispatch:
    checks tag/commit with recursive submodules, runs host tests + MicroLink
    audit, installs ESP-IDF v5.5.7, runs `scripts/fw_build.sh`, verifies
    manifest/merged/OTA images, and publishes
-   public release assets `manifest.json`, `signet_one-0.1.0.bin`, and
-   `signet_one-0.1.0-ota.bin` using built-in `GITHUB_TOKEN` (no custom secret).
+   public release assets `manifest.json`, `signet_one-0.2.0.bin`, and
+   `signet_one-0.2.0-ota.bin` using built-in `GITHUB_TOKEN` (no custom secret).
 4. Confirm release assets exist before website deploy; website
    `config/releases.json` pins the tag/assets and must be updated together for
    a version bump.
