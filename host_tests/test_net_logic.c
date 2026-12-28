@@ -86,6 +86,72 @@ static void test_boot_button_requires_three_seconds_after_start(void)
     CHECK(signet_boot_button_update(&b, 0x00000AB8u, true));
 }
 
+static void test_boot_button_holds_three_and_eight_seconds(void)
+{
+    CHECK(SIGNET_BOOT_SETUP_HOLD_MS == 3000u);
+    CHECK(SIGNET_BOOT_RESET_HOLD_MS == 8000u);
+
+    /* 8 s setup-active reset threshold fires once, not at 7999 ms. */
+    signet_boot_button_t b;
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update_hold(&b, 100, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 8099, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(signet_boot_button_update_hold(&b, 8100, true,
+                                         SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 9100, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+
+    /* Release resets the gesture: the next press needs a fresh 8 s. */
+    CHECK(!signet_boot_button_update_hold(&b, 9500, false,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 10000, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 17999, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(signet_boot_button_update_hold(&b, 18000, true,
+                                         SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 19000, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+
+    /* The 3 s setup threshold still fires at 3000 ms, not 2999 ms. */
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update_hold(&b, 5000, true,
+                                          SIGNET_BOOT_SETUP_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(&b, 7999, true,
+                                          SIGNET_BOOT_SETUP_HOLD_MS));
+    CHECK(signet_boot_button_update_hold(&b, 8000, true,
+                                         SIGNET_BOOT_SETUP_HOLD_MS));
+    /* Delegating wrapper keeps the existing 3 s behavior. */
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update(&b, 0, true));
+    CHECK(!signet_boot_button_update(&b, 2999, true));
+    CHECK(signet_boot_button_update(&b, 3000, true));
+    CHECK(!signet_boot_button_update(&b, 4000, true));
+
+    /* Both thresholds are wrap-safe around uint32_t. */
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update_hold(&b, 0xFFFFF000u, true,
+                                          SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(
+        &b, (uint32_t)(0xFFFFF000u + SIGNET_BOOT_RESET_HOLD_MS - 1u), true,
+        SIGNET_BOOT_RESET_HOLD_MS));
+    CHECK(signet_boot_button_update_hold(
+        &b, (uint32_t)(0xFFFFF000u + SIGNET_BOOT_RESET_HOLD_MS), true,
+        SIGNET_BOOT_RESET_HOLD_MS));
+
+    signet_boot_button_init(&b);
+    CHECK(!signet_boot_button_update_hold(&b, 0xFFFFF800u, true,
+                                          SIGNET_BOOT_SETUP_HOLD_MS));
+    CHECK(!signet_boot_button_update_hold(
+        &b, (uint32_t)(0xFFFFF800u + SIGNET_BOOT_SETUP_HOLD_MS - 1u), true,
+        SIGNET_BOOT_SETUP_HOLD_MS));
+    CHECK(signet_boot_button_update_hold(
+        &b, (uint32_t)(0xFFFFF800u + SIGNET_BOOT_SETUP_HOLD_MS), true,
+        SIGNET_BOOT_SETUP_HOLD_MS));
+}
+
 static void test_setup_decision_and_ssid(void)
 {
     CHECK(signet_boot_should_enter_setup(false));
@@ -161,6 +227,7 @@ int main(void)
     test_backoff_schedule();
     test_recovery_and_setup_timeout();
     test_boot_button_requires_three_seconds_after_start();
+    test_boot_button_holds_three_and_eight_seconds();
     test_setup_decision_and_ssid();
     test_resolve_setup_ssid();
     test_tailnet_addresses();

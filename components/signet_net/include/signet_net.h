@@ -38,3 +38,11 @@ void signet_boot_clear_setup_request(void);
 bool signet_net_consume_setup_boot_flag(void);
 void signet_net_mark_setup_boot_flag(void);
 void signet_net_start_boot_watch(void);
+
+/* Factory reset: a deferred timer/BOOT request is consumed once by the main
+ * loop, which stops networking, erases the full NVS partition, and restarts. */
+void signet_net_request_factory_reset(void);
+bool signet_net_factory_reset_requested(void);
+void signet_net_clear_factory_reset_request(void);
+void signet_net_schedule_factory_reset(uint32_t delay_ms);
+void signet_net_perform_factory_reset(void);

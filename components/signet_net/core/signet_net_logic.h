@@ -31,6 +31,9 @@ void signet_recovery_on_progress(signet_recovery_t *r);
 bool signet_recovery_on_failure(signet_recovery_t *r, uint32_t now_ms);
 bool signet_recovery_setup_expired(uint32_t setup_started_ms, uint32_t now_ms);
 
+#define SIGNET_BOOT_SETUP_HOLD_MS 3000u
+#define SIGNET_BOOT_RESET_HOLD_MS 8000u
+
 typedef struct {
     bool pressed;
     uint32_t pressed_since_ms;
@@ -38,6 +41,8 @@ typedef struct {
 } signet_boot_button_t;
 
 void signet_boot_button_init(signet_boot_button_t *b);
+bool signet_boot_button_update_hold(signet_boot_button_t *b, uint32_t now_ms,
+                                    bool pressed, uint32_t hold_ms);
 bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed);
 bool signet_boot_should_enter_setup(bool config_valid);
 void signet_net_format_setup_ssid(const uint8_t mac[6], char out[20]);

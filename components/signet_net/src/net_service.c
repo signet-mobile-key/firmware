@@ -9,6 +9,7 @@
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "nvs_flash.h"
 #include "signet_net_logic.h"
 #include "signet_ui_system.h"
 #include "sdkconfig.h"
@@ -19,7 +20,9 @@ static void *s_ctx;
 static bool s_active;
 static esp_timer_handle_t s_timeout_timer;
 static esp_timer_handle_t s_reboot_timer;
+static esp_timer_handle_t s_factory_reset_timer;
 static volatile bool s_setup_requested;
+static volatile bool s_factory_reset_requested;
 static bool s_boot_watch_started;
 
 /* Preserved NVS namespace for the setup-boot flag; kept so a pending
@@ -57,6 +60,21 @@ bool signet_boot_setup_requested(void)
 void signet_boot_clear_setup_request(void)
 {
     s_setup_requested = false;
+}
+
+void signet_net_request_factory_reset(void)
+{
+    s_factory_reset_requested = true;
+}
+
+bool signet_net_factory_reset_requested(void)
+{
+    return s_factory_reset_requested;
+}
+
+void signet_net_clear_factory_reset_request(void)
+{
+    s_factory_reset_requested = false;
 }
 
 bool signet_net_consume_setup_boot_flag(void)
@@ -98,13 +116,27 @@ static void boot_watch_task(void *arg)
     }
     signet_boot_button_t button;
     signet_boot_button_init(&button);
+    bool active = signet_net_setup_active();
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(50));
         uint32_t now = (uint32_t)(esp_timer_get_time() / 1000ULL);
+        bool now_active = signet_net_setup_active();
+        if (now_active != active) {
+            /* Mode changed mid-press: require a fresh full hold. */
+            active = now_active;
+            signet_boot_button_init(&button);
+        }
         bool pressed = gpio_get_level(GPIO_NUM_0) == 0;
-        if (signet_boot_button_update(&button, now, pressed) && !s_active) {
-            ESP_LOGW(TAG, "BOOT held 3 s; requesting setup mode");
-            signet_boot_request_setup();
+        uint32_t hold_ms =
+            active ? SIGNET_BOOT_RESET_HOLD_MS : SIGNET_BOOT_SETUP_HOLD_MS;
+        if (signet_boot_button_update_hold(&button, now, pressed, hold_ms)) {
+            if (active) {
+                ESP_LOGW(TAG, "BOOT held 8 s; requesting factory reset");
+                signet_net_request_factory_reset();
+            } else {
+                ESP_LOGW(TAG, "BOOT held 3 s; requesting setup mode");
+                signet_boot_request_setup();
+            }
         }
     }
 }
@@ -137,6 +169,31 @@ void signet_net_schedule_reboot(uint32_t delay_ms)
     esp_timer_stop(s_reboot_timer);
     if (esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL) != ESP_OK)
         esp_restart();
+}
+
+static void factory_reset_timer_cb(void *arg)
+{
+    (void)arg;
+    signet_net_request_factory_reset();
+}
+
+void signet_net_schedule_factory_reset(uint32_t delay_ms)
+{
+    if (!s_factory_reset_timer) {
+        const esp_timer_create_args_t args = {
+            .callback = factory_reset_timer_cb,
+            .name = "signet_factory_reset",
+        };
+        if (esp_timer_create(&args, &s_factory_reset_timer) != ESP_OK) {
+            signet_net_request_factory_reset();
+            return;
+        }
+    }
+    esp_timer_stop(s_factory_reset_timer);
+    if (esp_timer_start_once(s_factory_reset_timer,
+                             (uint64_t)delay_ms * 1000ULL) != ESP_OK) {
+        signet_net_request_factory_reset();
+    }
 }
 
 static void setup_timeout_cb(void *arg)
@@ -215,4 +272,27 @@ void signet_net_stop_setup(void)
 bool signet_net_setup_active(void)
 {
     return s_active;
+}
+
+void signet_net_perform_factory_reset(void)
+{
+    ESP_LOGW(TAG, "factory reset: stopping networking and erasing NVS");
+    signet_net_stop_setup();
+    signet_net_stop_station();
+    signet_http_portal_stop();
+    signet_https_portal_stop();
+    signet_captive_dns_stop();
+    signet_softap_stop();
+    if (s_factory_reset_timer) {
+        esp_timer_stop(s_factory_reset_timer);
+        esp_timer_delete(s_factory_reset_timer);
+        s_factory_reset_timer = NULL;
+    }
+    esp_err_t err = nvs_flash_erase();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "factory reset NVS erase failed: %s",
+                 esp_err_to_name(err));
+    }
+    vTaskDelay(pdMS_TO_TICKS(100));
+    esp_restart();
 }

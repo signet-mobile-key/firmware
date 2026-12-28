@@ -102,6 +102,11 @@ void app_main(void)
                 ESP_LOGI(TAG, "Wi-Fi healthy; OTA image confirmed");
             }
         }
+        if (signet_net_factory_reset_requested()) {
+            signet_net_clear_factory_reset_request();
+            ESP_LOGW(TAG, "factory reset requested; erasing NVS and restarting");
+            signet_net_perform_factory_reset();
+        }
         if (signet_boot_setup_requested()) {
             signet_boot_clear_setup_request();
             ESP_LOGW(TAG, "entering setup mode after reboot");

@@ -4,7 +4,6 @@
 
 #define RECOVERY_FAILURE_MS 60000u
 #define SETUP_TIMEOUT_MS 600000u
-#define BOOT_HOLD_MS 3000u
 
 static bool elapsed_ms(uint32_t now, uint32_t since, uint32_t span)
 {
@@ -82,7 +81,8 @@ void signet_boot_button_init(signet_boot_button_t *b)
     b->fired = false;
 }
 
-bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed)
+bool signet_boot_button_update_hold(signet_boot_button_t *b, uint32_t now_ms,
+                                    bool pressed, uint32_t hold_ms)
 {
     if (!pressed) {
         b->pressed = false;
@@ -94,11 +94,17 @@ bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pr
         b->pressed_since_ms = now_ms;
         b->fired = false;
     }
-    if (!b->fired && elapsed_ms(now_ms, b->pressed_since_ms, BOOT_HOLD_MS)) {
+    if (!b->fired && elapsed_ms(now_ms, b->pressed_since_ms, hold_ms)) {
         b->fired = true;
         return true;
     }
     return false;
+}
+
+bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed)
+{
+    return signet_boot_button_update_hold(b, now_ms, pressed,
+                                          SIGNET_BOOT_SETUP_HOLD_MS);
 }
 
 bool signet_boot_should_enter_setup(bool config_valid)
