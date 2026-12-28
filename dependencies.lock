@@ -36,13 +36,13 @@ dependencies:
       - if: idf_version >=6.0
       version: ^1.7.19
     source:
-      path: components/microlink_v6
+      path: /workspace/esp32_firmware/components/microlink_v6
       type: local
     version: 2.3.0
 direct_dependencies:
 - espressif/esp_lcd_gc9a01
 - idf
 - microlink_v6
-manifest_hash: 7766f7c664fb12e8f5bb85474ba7427ee10f3798dca0f69ed6874731799b6339
+manifest_hash: 4179794b8d41a9f811c7b06c5399b917b5abcd519275d006eadde2cc8b56ba15
 target: esp32s3
 version: 2.0.0

@@ -222,13 +222,19 @@ static bool guard_request(httpd_req_t *req)
         portal_record_activity();
         return true;
     }
-    signet_config_t cfg;
-    if (load_cfg(&cfg) && cfg.web_tailnet_only) {
-        if (!tailnet_peer_allowed(fd)) {
-            (void)send_json(req, "403 Forbidden",
-                            "{\"error\":\"web interface is restricted to the tailnet\"}");
-            return false;
-        }
+    signet_config_t *cfg = malloc(sizeof *cfg);
+    if (!cfg) {
+        (void)send_json(req, "503 Service Unavailable",
+                        "{\"error\":\"out of memory\"}");
+        return false;
+    }
+    bool restricted = load_cfg(cfg) && cfg->web_tailnet_only;
+    signet_portal_secure_zero(cfg, sizeof *cfg);
+    free(cfg);
+    if (restricted && !tailnet_peer_allowed(fd)) {
+        (void)send_json(req, "403 Forbidden",
+                        "{\"error\":\"web interface is restricted to the tailnet\"}");
+        return false;
     }
     portal_record_activity();
     return true;
@@ -268,6 +274,20 @@ static esp_err_t asset_handler(httpd_req_t *req)
     const uint8_t *data = signet_web_asset(req->uri, &len, &mime);
     if (!data) data = signet_web_asset("/", &len, &mime);
     if (!data) return ESP_FAIL;
+    httpd_resp_set_type(req, mime);
+    set_security_headers(req);
+    return httpd_resp_send(req, (const char *)data, len);
+}
+
+static esp_err_t api_asset_handler(httpd_req_t *req)
+{
+    if (!guard_request(req)) return ESP_OK;
+    size_t len = 0;
+    const char *mime = NULL;
+    const uint8_t *data = signet_web_asset(req->uri, &len, &mime);
+    if (!data) {
+        return send_json_error(req, "404 Not Found", "not found");
+    }
     httpd_resp_set_type(req, mime);
     set_security_headers(req);
     return httpd_resp_send(req, (const char *)data, len);
@@ -314,6 +334,7 @@ static esp_err_t status_get(httpd_req_t *req)
     bool cert_ready = signet_cert_is_ready(cert_domain[0] ? cert_domain : fqdn);
     bool setup = !is_normal_request(req);
     bool https = signet_https_portal_active();
+    const esp_partition_t *running = esp_ota_get_running_partition();
 
     char out[1536];
     char https_url[SIGNET_VPN_FQDN_MAX + 16] = "";
@@ -341,6 +362,8 @@ static esp_err_t status_get(httpd_req_t *req)
     signet_jbuf_append_fmt(&jb, ",\"https\":%s,\"https_url\":",
                          https ? "true" : "false");
     signet_jbuf_append_json_string(&jb, https_url);
+    signet_jbuf_append(&jb, ",\"active_partition\":");
+    signet_jbuf_append_json_string(&jb, running ? running->label : "");
     signet_jbuf_append(&jb, "}");
     if (!signet_jbuf_ok(&jb)) {
         signet_portal_secure_zero(login_url, sizeof login_url);
@@ -362,13 +385,26 @@ static bool load_cfg(signet_config_t *cfg)
 static esp_err_t config_get(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
-    signet_config_t cfg;
-    if (!load_cfg(&cfg)) return send_error(req, "no configuration");
-    char *out = malloc(1024);
-    if (!out) return send_error(req, "out of memory");
-    size_t n = signet_config_public_json(&cfg, out, 1024);
-    esp_err_t err = (n > 0) ? send_json(req, NULL, out) : send_error(req, "encoding failed");
+    signet_config_t *cfg = malloc(sizeof *cfg);
+    if (!cfg) return send_error(req, "out of memory");
+    if (!load_cfg(cfg)) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_error(req, "no configuration");
+    }
+    const size_t cap = SIGNET_BODY_MAX;
+    char *out = malloc(cap);
+    if (!out) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_error(req, "out of memory");
+    }
+    size_t n = signet_config_public_json(cfg, out, cap);
+    esp_err_t err = (n > 0 && n < cap) ? send_json(req, NULL, out)
+                                       : send_error(req, "encoding failed");
     free(out);
+    signet_portal_secure_zero(cfg, sizeof *cfg);
+    free(cfg);
     return err;
 }
 
@@ -402,21 +438,39 @@ static esp_err_t config_post(httpd_req_t *req)
     bool normal = is_normal_request(req);
     char *body = NULL;
     if (!read_body(req, &body)) return send_error(req, "invalid body");
-    signet_config_t cfg;
-    if (!load_cfg(&cfg)) {
+    signet_config_t *cfg = malloc(sizeof *cfg);
+    if (!cfg) {
         free(body);
+        return send_error(req, "out of memory");
+    }
+    if (!load_cfg(cfg)) {
+        free(body);
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
         return send_error(req, "no configuration");
     }
     char err[64] = {0};
-    signet_cfg_err_t r = signet_config_apply_json(&cfg, body, strlen(body), err, sizeof err);
+    signet_cfg_err_t r = signet_config_apply_json(cfg, body, strlen(body), err, sizeof err);
     signet_portal_secure_zero(body, req->content_len + 1);
     free(body);
-    if (r != SIGNET_CFG_OK) return send_error(req, err[0] ? err : "invalid configuration");
-    r = signet_config_validate(&cfg, err, sizeof err);
-    if (r != SIGNET_CFG_OK) return send_error(req, err[0] ? err : "invalid configuration");
-    if (signet_config_nvs_save(&cfg) != ESP_OK) return send_error(req, "could not save");
-    s_base = cfg;
-    bool login_mode = cfg.vpn_enabled && cfg.vpn_auth_key[0] == '\0';
+    if (r != SIGNET_CFG_OK) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_error(req, err[0] ? err : "invalid configuration");
+    }
+    r = signet_config_validate(cfg, err, sizeof err);
+    if (r != SIGNET_CFG_OK) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_error(req, err[0] ? err : "invalid configuration");
+    }
+    if (signet_config_nvs_save(cfg) != ESP_OK) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_error(req, "could not save");
+    }
+    s_base = *cfg;
+    bool login_mode = cfg->vpn_enabled && cfg->vpn_auth_key[0] == '\0';
     if (normal) {
         /* Normal-mode changes restart the node. Browser-login changes need
          * the local setup portal for the AuthURL, so request setup next boot. */
@@ -425,22 +479,29 @@ static esp_err_t config_post(httpd_req_t *req)
                                 ? "{\"ok\":true,\"reboot\":true,\"setup_login\":true}"
                                 : "{\"ok\":true,\"reboot\":true}");
         signet_net_schedule_reboot(800);
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
         return e;
     }
     if (login_mode) {
         /* Browser login mode: keep the setup AP/portal open, run the station
          * probe alongside it and show the AuthURL on this page. */
         signet_net_stop_station();
-        esp_err_t serr = signet_net_start_station(&cfg, 0);
+        esp_err_t serr = signet_net_start_station(cfg, 0);
         if (serr == ESP_OK) {
-            return send_json(req, NULL,
-                             "{\"ok\":true,\"reboot\":false,\"login\":true}");
+            esp_err_t e = send_json(req, NULL,
+                                    "{\"ok\":true,\"reboot\":false,\"login\":true}");
+            signet_portal_secure_zero(cfg, sizeof *cfg);
+            free(cfg);
+            return e;
         }
         ESP_LOGW(TAG, "login probe start failed: %s; rebooting instead",
                  esp_err_to_name(serr));
     }
     esp_err_t e = send_json(req, NULL, "{\"ok\":true,\"reboot\":true}");
     signet_net_schedule_reboot(800);
+    signet_portal_secure_zero(cfg, sizeof *cfg);
+    free(cfg);
     return e;
 }
 
@@ -483,12 +544,17 @@ static esp_err_t scan_post(httpd_req_t *req)
     for (uint16_t i = 0; rec && i < num; i++) {
         char ssid[33];
         size_t slen = strnlen((const char *)rec[i].ssid, sizeof rec[i].ssid);
+        if (slen == 0) continue;
         memcpy(ssid, rec[i].ssid, slen);
         ssid[slen] = '\0';
+        const char *security = signet_wifi_security_name(
+            signet_wifi_security_from_auth((int)rec[i].authmode));
 
         size_t save = jb.len;
         bool ok = signet_jbuf_append(&jb, first ? "{\"ssid\":" : ",{\"ssid\":");
         if (ok) ok = signet_jbuf_append_json_string(&jb, ssid);
+        if (ok) ok = signet_jbuf_append(&jb, ",\"security\":");
+        if (ok) ok = signet_jbuf_append_json_string(&jb, security);
         if (ok) ok = signet_jbuf_append_fmt(&jb, ",\"rssi\":%d,\"auth\":%d}",
                                           rec[i].rssi, (int)rec[i].authmode);
         if (!ok || !signet_jbuf_ok(&jb)) {
@@ -867,6 +933,12 @@ static esp_err_t register_portal_routes(httpd_handle_t server, bool normal)
         {"/api/reboot", HTTP_POST, reboot_post, false},
         {"/api/ota", HTTP_POST, ota_post, true},
         {"/api/agent/request", HTTP_POST, agent_request_post, true},
+        {"/api", HTTP_GET, api_asset_handler, false},
+        {"/api/", HTTP_GET, api_asset_handler, false},
+        {"/api/docs.css", HTTP_GET, api_asset_handler, false},
+        {"/api/docs.js", HTTP_GET, api_asset_handler, false},
+        {"/api/openapi.json", HTTP_GET, api_asset_handler, false},
+        {"/api/*", HTTP_GET, api_asset_handler, false},
         {"/*", HTTP_GET, catchall_handler, false},
     };
     void *ctx = normal ? (void *)(uintptr_t)1 : NULL;
@@ -890,8 +962,8 @@ esp_err_t signet_http_portal_start(const signet_config_t *existing)
     signet_https_portal_stop();
     if (existing) s_base = *existing;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
-    cfg.max_uri_handlers = 16;
-    cfg.stack_size = 6144;
+    cfg.max_uri_handlers = 24;
+    cfg.stack_size = 12288;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     esp_err_t err = httpd_start(&s_server, &cfg);
     if (err != ESP_OK) return err;
@@ -927,8 +999,8 @@ esp_err_t signet_https_portal_start(void)
     cfg.servercert_len = cert_len;
     cfg.prvtkey_pem = (const uint8_t *)key;
     cfg.prvtkey_len = key_len;
-    cfg.httpd.max_uri_handlers = 16;
-    cfg.httpd.stack_size = 10240;
+    cfg.httpd.max_uri_handlers = 24;
+    cfg.httpd.stack_size = 16384;
     cfg.httpd.max_open_sockets = 3;
     cfg.httpd.lru_purge_enable = true;
     cfg.httpd.uri_match_fn = httpd_uri_match_wildcard;

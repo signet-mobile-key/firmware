@@ -365,6 +365,15 @@ typedef void (*microlink_udp_rx_cb_t)(microlink_udp_socket_t *sock,
                                        const uint8_t *data, size_t len,
                                        void *user_data);
 
+/* IPv6-aware receive callback. src_is_ipv6 selects which source address is
+ * valid; src_ip is 0 for IPv6 packets and src_ip6 is all-zero for IPv4. */
+typedef void (*microlink_udp_rx_addr_cb_t)(microlink_udp_socket_t *sock,
+                                            bool src_is_ipv6, uint32_t src_ip,
+                                            const uint8_t src_ip6[16],
+                                            uint16_t src_port,
+                                            const uint8_t *data, size_t len,
+                                            void *user_data);
+
 /**
  * @brief Create a UDP socket bound to the WireGuard VPN IP
  * @param ml Handle
@@ -399,6 +408,19 @@ esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
                               uint16_t dest_port, const void *data, size_t len);
 
 /**
+ * @brief Send UDP data to an IPv6 peer over the WireGuard tunnel
+ * @param sock Socket handle (created by microlink_udp_create(); dual-stack)
+ * @param dest_ip6 Destination VPN IPv6 address (16 bytes, network order)
+ * @param dest_port Destination port
+ * @param data Payload
+ * @param len Payload length (max 1400)
+ * @return ESP_OK on success
+ */
+esp_err_t microlink_udp_send_ip6(microlink_udp_socket_t *sock,
+                                  const uint8_t dest_ip6[16], uint16_t dest_port,
+                                  const void *data, size_t len);
+
+/**
  * @brief Receive UDP data (blocking with timeout)
  * @param sock Socket handle
  * @param src_ip Output source VPN IP (can be NULL)
@@ -413,6 +435,23 @@ esp_err_t microlink_udp_recv(microlink_udp_socket_t *sock, uint32_t *src_ip,
                               uint32_t timeout_ms);
 
 /**
+ * @brief Receive UDP data with full IPv4/IPv6 source address
+ * @param sock Socket handle
+ * @param src_is_ipv6 Output: true when the packet came from an IPv6 source
+ * @param src_ip Output IPv4 source (0 for IPv6; can be NULL)
+ * @param src_ip6 Output IPv6 source (16 bytes, zero for IPv4; can be NULL)
+ * @param src_port Output source port (can be NULL)
+ * @param buffer Output buffer
+ * @param len In: buffer size, Out: bytes received
+ * @param timeout_ms Timeout in milliseconds (0 = non-blocking)
+ * @return ESP_OK on success, ESP_ERR_TIMEOUT if timed out
+ */
+esp_err_t microlink_udp_recv_from(microlink_udp_socket_t *sock, bool *src_is_ipv6,
+                                   uint32_t *src_ip, uint8_t src_ip6[16],
+                                   uint16_t *src_port, void *buffer, size_t *len,
+                                   uint32_t timeout_ms);
+
+/**
  * @brief Register receive callback for immediate packet handling
  * @param sock Socket handle
  * @param cb Callback (NULL to clear)
@@ -423,6 +462,16 @@ esp_err_t microlink_udp_recv(microlink_udp_socket_t *sock, uint32_t *src_ip,
  */
 esp_err_t microlink_udp_set_rx_callback(microlink_udp_socket_t *sock,
                                          microlink_udp_rx_cb_t cb, void *user_data);
+
+/**
+ * @brief Register IPv6-aware receive callback (replaces any IPv4 callback)
+ * @param sock Socket handle
+ * @param cb Callback (NULL to clear)
+ * @param user_data Passed to callback
+ */
+esp_err_t microlink_udp_set_rx_callback_addr(microlink_udp_socket_t *sock,
+                                              microlink_udp_rx_addr_cb_t cb,
+                                              void *user_data);
 
 /**
  * @brief Get local bound port
@@ -455,6 +504,23 @@ typedef struct microlink_tcp_socket microlink_tcp_socket_t;
 microlink_tcp_socket_t *microlink_tcp_connect(microlink_t *ml, uint32_t dest_ip,
                                                 uint16_t dest_port,
                                                 uint32_t timeout_ms);
+
+/**
+ * @brief Connect TCP to an IPv6 peer over the VPN tunnel
+ * @param ml Handle
+ * @param dest_ip6 Destination VPN IPv6 address (16 bytes, network order)
+ * @param dest_port Destination port
+ * @param timeout_ms Connection timeout in ms (0 = default 15s)
+ * @return Socket handle, NULL on failure
+ *
+ * Uses the IPv6 tailnet address assigned to this device when available and
+ * triggers the peer's WireGuard handshake through the IPv6-aware request and
+ * session paths.
+ */
+microlink_tcp_socket_t *microlink_tcp_connect_ip6(microlink_t *ml,
+                                                   const uint8_t dest_ip6[16],
+                                                   uint16_t dest_port,
+                                                   uint32_t timeout_ms);
 
 /**
  * @brief Send data over TCP connection

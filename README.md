@@ -114,9 +114,9 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_ui_core.c` — fixed-point particles, glyph sampling, strip renderer.
 - `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
 - `test_config.c` — validation, JSON, secret redaction, atomic updates,
-  schema-2 HTTPS/access fields and defaults.
-- `test_config_nvs.c` — legacy NVS namespace load/save, schema-1 to schema-2
-  migration and corrupt/magic/schema/length rejection without erase.
+  schema-3 multi-SSID/HTTPS/access fields and defaults.
+- `test_config_nvs.c` — legacy NVS namespace load/save, schema-1/2 to
+  schema-3 migration and corrupt/magic/schema/length rejection without erase.
 - `test_cert_store.c` — legacy certificate NVS namespace/key preservation.
 - `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
   3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
@@ -131,6 +131,11 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
   family gating and same-user identity policy.
 - `check_v6_source.py` — source audit that the vendored fork keeps the
   dual-stack/IPv6-only patches and both address families.
+- `check_net_source.py` — source audit that station Wi-Fi disables modem
+  power save (`WIFI_PS_NONE`).
+- `check_api_docs.py` — OpenAPI 3.1 spec/`x-signet-guide` validation, UI asset
+  safety checks (self-hosted/no inline/no external), and embedded docs
+  route/guard/JSON-404 assertions.
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
 `idf.py -C . merge-bin`, copies the merged image to
@@ -143,7 +148,7 @@ Build outputs: `build/signet_one.bin` (app), `build/signet_one_merged.bin`
 (bootloader + partition table + app), `build/signet_one.elf`; release flasher
 artifacts are copied to `dist/` (ignored). Flasher args use
 `dio`, 80 MHz, 4 MB flash; bootloader at `0x0`, partition table at `0x8000`,
-app at `0x10000`.
+`ota_data_initial` at `0x10000`, app at `0x20000`.
 
 Partition layout (`partitions.csv`): NVS `0x9000`/24 KB, PHY init
 `0xf000`/4 KB, factory app `0x10000`/`0x3f0000` (4 MB total).
@@ -207,15 +212,18 @@ never blank or reset the field. The built-in demo can be disabled with
 
 After `CONFIG_SIGNET_QUIET_GRACE_MS` (default 60,000 ms; `0` disables quiet
 mode) with no attached YubiKey, no accepted portal activity, and no OTA/agent
-operation, Signet One enters quiet mode: the display turns off and the station
-Wi-Fi/VPN/HTTPS stack stops, while USB HID polling stays active. Attaching a
-YubiKey wakes the display and restarts station networking (falling back to
-setup mode on error). Setup mode is excluded and is never put to sleep. BOOT
-3 s recovery remains available while quiet (it restarts into setup mode).
+operation, Signet One enters quiet mode: the display turns off while the
+station Wi-Fi/VPN/HTTPS stack stays online so HTTP/Tailscale debugging and OTA
+remain reachable. USB HID polling stays active. Attaching a YubiKey, accepted
+portal activity, or an OTA/agent operation wakes the display without
+restarting the network stack. Setup mode is excluded and is never put to
+sleep. BOOT 3 s recovery remains available while quiet (it restarts into setup
+mode).
 
 Limitations: quiet mode is not deep sleep, and ESP32-S3 has no USB wake from
-sleep, so the CPU/USB host task keeps polling. Battery current, timing, and
-the physical quiet/wake cycle have not been verified on hardware.
+sleep, so the CPU/USB host task keeps polling and the Wi-Fi/VPN stack remains
+powered. Battery current, timing, and the physical quiet/wake cycle have not
+been verified on hardware.
 
 ## Onboard RGB status LED
 
@@ -558,6 +566,42 @@ curl --fail --cacert ca.pem \
   --data-binary @build/signet_one.bin \
   https://mira-one.<tailnet>/api/ota
 ```
+
+## API reference and playground (`/api`)
+
+Both portals (the local setup portal and the normal-mode tailnet HTTPS portal)
+serve a self-hosted OpenAPI 3.1 reference and same-origin request playground
+from assets embedded in `components/signet_web/`:
+
+- `GET /api` and `GET /api/` — the HTML API reference and playground UI
+  (`text/html; charset=utf-8`). It loads only `/api/docs.css` and
+  `/api/docs.js`; there are no CDN, external font, telemetry, inline script or
+  inline style dependencies.
+- `GET /api/openapi.json` — the single source of truth for the eight existing
+  `/api/*` endpoints (status, console, config GET/POST, scan, reboot, OTA, and
+  agent request) with schemas, examples, access notes, and redacted/placeholder
+  values. It also carries the `x-signet-guide` integration guide (base URLs,
+  guards/headers/Origin rules, configuration schema v3 and secret handling,
+  console cursor polling, OTA uploads, agent requests, `tools/device_web.py`,
+  and playground usage).
+- `GET /api/docs.css` — self-hosted stylesheet (`text/css; charset=utf-8`).
+- `GET /api/docs.js` — self-hosted vanilla JavaScript viewer/playground
+  (`application/javascript; charset=utf-8`). Spec and guide text is rendered
+  with `textContent`, requests stay same-origin and restricted to `/api`
+  paths, OTA uploads use a 180-second timeout (other requests 30 seconds), and
+  dropped connections show restart/disconnect handling.
+
+All docs routes call the same `guard_request()` as the rest of the portal:
+setup requests must arrive on the setup AP at `192.168.4.1` from
+`192.168.4.0/24`, and normal requests require the tailnet HTTPS portal with
+`web_tailnet_only` enforced. Unknown `GET /api/*` paths (the wildcard route is
+GET-only) return a JSON `404` (`{"error":"not found"}`) and never fall back to
+the main portal HTML. The docs
+routes are registered before `/api/*` and `/*`, and handler capacity is 24 on
+both portals. The API docs assets add no new device control endpoints; the
+underlying handlers and their behavior are unchanged. Browser interaction with
+the playground was static-checked (assets, wiring, headers, served content)
+rather than exercised in a live browser in this environment.
 
 ## Kconfig highlights (`components/signet_net/Kconfig`)
 

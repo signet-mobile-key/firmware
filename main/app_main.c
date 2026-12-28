@@ -24,6 +24,12 @@ static uint32_t monotonic_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
+static void quiet_display(bool quiet)
+{
+    signet_led_set_quiet(quiet);
+    signet_ui_set_display_enabled(!quiet);
+}
+
 void app_main(void)
 {
     signet_console_init();
@@ -43,7 +49,7 @@ void app_main(void)
 
     bool force_setup = signet_net_consume_setup_boot_flag();
 
-    signet_config_t cfg;
+    static signet_config_t cfg;
     signet_config_defaults(&cfg);
     bool have_cfg = (signet_config_nvs_load(&cfg) == ESP_OK);
 
@@ -106,32 +112,26 @@ void app_main(void)
         uint32_t portal_now = signet_net_portal_last_activity_ms();
         if (portal_now != portal_seen) {
             portal_seen = portal_now;
-            if (portal_now != 0) signet_quiet_touch(&quiet, now);
+            if (portal_now != 0) {
+                bool was_quiet = signet_quiet_is_quiet(&quiet);
+                signet_quiet_touch(&quiet, now);
+                if (was_quiet && !signet_quiet_is_quiet(&quiet)) {
+                    ESP_LOGI(TAG, "portal activity; leaving quiet mode");
+                    quiet_display(false);
+                }
+            }
         }
 
         signet_quiet_action_t action = signet_quiet_step(
             &quiet, now, CONFIG_SIGNET_QUIET_GRACE_MS, signet_agent_present(),
             signet_net_portal_busy(), signet_net_setup_active());
         if (action == SIGNET_QUIET_ACTION_SLEEP) {
-            ESP_LOGI(TAG, "entering quiet mode");
-            signet_led_set_quiet(true);
-            signet_ui_set_display_enabled(false);
-            signet_net_stop_station();
+            ESP_LOGI(TAG, "entering quiet mode (display off; network online)");
+            quiet_display(true);
         } else if (action == SIGNET_QUIET_ACTION_WAKE) {
-            ESP_LOGI(TAG, "YubiKey attached; leaving quiet mode");
-            signet_led_set_quiet(false);
-            signet_ui_set_display_enabled(true);
+            ESP_LOGI(TAG, "leaving quiet mode");
+            quiet_display(false);
             portal_seen = signet_net_portal_last_activity_ms();
-            if (!signet_net_setup_active()) {
-                err = signet_net_start_station(&cfg, monotonic_ms());
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "station restart failed: %s; entering setup",
-                             esp_err_to_name(err));
-                    err = signet_net_start_setup(&cfg, CONFIG_SIGNET_SETUP_TIMEOUT_MS);
-                    if (err != ESP_OK)
-                        ESP_LOGE(TAG, "setup mode failed: %s", esp_err_to_name(err));
-                }
-            }
         }
         vTaskDelay(pdMS_TO_TICKS(100));
     }

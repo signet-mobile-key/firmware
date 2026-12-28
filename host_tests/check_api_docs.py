@@ -1,0 +1,960 @@
+#!/usr/bin/env python3
+"""Validate the checked-in OpenAPI document and integration guide."""
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+from typing import Any
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+SPEC_PATH = ROOT / "components/signet_web/assets/openapi.json"
+ASSETS_DIR = ROOT / "components/signet_web/assets"
+UI_ASSET_NAMES = ("api.html", "api.css", "api.js")
+REQUIRED_HTML_IDS = (
+    "api-app",
+    "api-sidebar",
+    "api-main",
+    "api-error",
+    "api-operation",
+    "api-guide",
+    "api-base",
+)
+
+REQUIRED_OPERATIONS = {
+    ("get", "/api/status"),
+    ("get", "/api/console"),
+    ("get", "/api/config"),
+    ("post", "/api/config"),
+    ("post", "/api/scan"),
+    ("post", "/api/reboot"),
+    ("post", "/api/ota"),
+    ("post", "/api/agent/request"),
+}
+
+HTTP_METHODS = {
+    "get",
+    "put",
+    "post",
+    "delete",
+    "options",
+    "head",
+    "patch",
+    "trace",
+}
+
+REQUIRED_GUIDE_TERMS = [
+    "base url",
+    "setup portal",
+    "https",
+    "x-signet-request",
+    "origin",
+    "curl",
+    "schema_version",
+    "wifi_networks",
+    "vpn_auth_key",
+    "console",
+    "x-signet-console-cursor",
+    "ota",
+    "application/octet-stream",
+    "active_partition",
+    "agent",
+    "409",
+    "device_web.py",
+    "192.168.4.1",
+]
+
+
+def load_spec() -> dict[str, Any]:
+    with SPEC_PATH.open(encoding="utf-8") as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("root of openapi.json must be a JSON object")
+    return data
+
+
+def non_empty_str(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def resolve_json_pointer(root: Any, ref: str) -> tuple[bool, Any]:
+    if not isinstance(ref, str) or not ref.startswith("#/"):
+        return False, None
+    node = root
+    for raw in ref[2:].split("/"):
+        part = raw.replace("~1", "/").replace("~0", "~")
+        if isinstance(node, dict):
+            if part not in node:
+                return False, None
+            node = node[part]
+        elif isinstance(node, list):
+            if not part.isdigit():
+                return False, None
+            index = int(part)
+            if index >= len(node):
+                return False, None
+            node = node[index]
+        else:
+            return False, None
+    return True, node
+
+
+def check_refs(spec: dict[str, Any], errors: list[str]) -> None:
+    def walk(node: Any, stack: tuple[str, ...]) -> None:
+        if isinstance(node, dict):
+            if "$ref" in node:
+                ref = node["$ref"]
+                if not isinstance(ref, str) or not ref.startswith("#/"):
+                    errors.append(f"non-local or malformed $ref: {ref!r}")
+                    return
+                if ref in stack:
+                    errors.append(f"circular $ref: {' -> '.join(stack + (ref,))}")
+                    return
+                found, target = resolve_json_pointer(spec, ref)
+                if not found:
+                    errors.append(f"missing local $ref: {ref}")
+                    return
+                walk(target, stack + (ref,))
+            for key, value in node.items():
+                if key == "$ref":
+                    continue
+                walk(value, stack)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, stack)
+
+    walk(spec, ())
+
+
+def check_structure(spec: dict[str, Any], errors: list[str]) -> list[str]:
+    if spec.get("openapi") != "3.1.0":
+        errors.append("openapi must be '3.1.0'")
+
+    info = spec.get("info")
+    if not isinstance(info, dict):
+        errors.append("missing info object")
+    else:
+        for field in ("title", "version", "description"):
+            if not non_empty_str(info.get(field)):
+                errors.append(f"info.{field} must be non-empty")
+
+    tag_names: list[str] = []
+    tags = spec.get("tags")
+    if not isinstance(tags, list) or not tags:
+        errors.append("tags must be a non-empty list")
+    else:
+        for index, tag in enumerate(tags):
+            if not isinstance(tag, dict) or not non_empty_str(tag.get("name")):
+                errors.append(f"tags[{index}] must have a non-empty name")
+                continue
+            name = tag["name"]
+            if name in tag_names:
+                errors.append(f"duplicate tag: {name}")
+            tag_names.append(name)
+
+    if not isinstance(spec.get("paths"), dict) or not spec["paths"]:
+        errors.append("paths must be a non-empty object")
+    return tag_names
+
+
+def check_operations(
+    spec: dict[str, Any], tag_names: list[str], errors: list[str]
+) -> None:
+    paths = spec.get("paths")
+    if not isinstance(paths, dict):
+        return
+
+    found: dict[tuple[str, str], dict[str, Any]] = {}
+    for path, item in paths.items():
+        if not isinstance(path, str) or not isinstance(item, dict):
+            errors.append(f"path entry {path!r} must map to an object")
+            continue
+        for method, operation in item.items():
+            lower_method = method.lower()
+            if lower_method not in HTTP_METHODS:
+                continue
+            if not isinstance(operation, dict):
+                errors.append(f"{method.upper()} {path} operation must be an object")
+                continue
+            key = (lower_method, path)
+            if key not in REQUIRED_OPERATIONS:
+                errors.append(f"stale operation: {method.upper()} {path}")
+                continue
+            found[key] = operation
+
+    for method, path in sorted(REQUIRED_OPERATIONS - set(found)):
+        errors.append(f"missing operation: {method.upper()} {path}")
+
+    operation_ids: dict[str, str] = {}
+    for (method, path), operation in sorted(found.items()):
+        label = f"{method.upper()} {path}"
+        op_id = operation.get("operationId")
+        if not non_empty_str(op_id):
+            errors.append(f"{label}: operationId must be non-empty")
+        elif op_id in operation_ids:
+            errors.append(
+                f"{label}: duplicate operationId {op_id!r} "
+                f"(also used by {operation_ids[op_id]})"
+            )
+        else:
+            operation_ids[op_id] = label
+
+        if not non_empty_str(operation.get("summary")):
+            errors.append(f"{label}: summary must be non-empty")
+        description = operation.get("description")
+        if not non_empty_str(description):
+            errors.append(f"{label}: description must be non-empty")
+            description = ""
+        lower_desc = description.lower()
+
+        op_tags = operation.get("tags")
+        if not isinstance(op_tags, list) or not op_tags:
+            errors.append(f"{label}: tags must be a non-empty list")
+        else:
+            for tag in op_tags:
+                if not isinstance(tag, str) or tag not in tag_names:
+                    errors.append(f"{label}: tag {tag!r} is not defined in top-level tags")
+
+        responses = operation.get("responses")
+        if not isinstance(responses, dict) or not responses:
+            errors.append(f"{label}: responses must be a non-empty object")
+        else:
+            for status, response in responses.items():
+                if not isinstance(response, dict):
+                    errors.append(f"{label}: response {status} must be an object")
+                    continue
+                if "$ref" in response:
+                    found_ref, target = resolve_json_pointer(spec, response["$ref"])
+                    if not found_ref or not isinstance(target, dict):
+                        continue
+                    response = target
+                if not non_empty_str(response.get("description")):
+                    errors.append(f"{label}: response {status} needs a description")
+
+        if "setup portal" not in lower_desc or "normal portal" not in lower_desc:
+            errors.append(
+                f"{label}: description must mention setup portal and normal portal availability"
+            )
+
+        if method == "post" and "x-signet-request" not in lower_desc:
+            errors.append(f"{label}: POST description must mention X-Signet-Request")
+
+        if op_id in ("uploadOta", "agentRequest"):
+            if not (
+                "normal" in lower_desc
+                and "tailnet" in lower_desc
+                and "only" in lower_desc
+            ):
+                errors.append(
+                    f"{label}: {op_id} description must mention normal-mode/tailnet restriction"
+                )
+
+
+def collect_strings(node: Any, out: list[str]) -> None:
+    if isinstance(node, str):
+        out.append(node)
+    elif isinstance(node, dict):
+        for value in node.values():
+            collect_strings(value, out)
+    elif isinstance(node, list):
+        for item in node:
+            collect_strings(item, out)
+
+
+def check_guide(spec: dict[str, Any], errors: list[str]) -> None:
+    guide = spec.get("x-signet-guide")
+    if not isinstance(guide, dict):
+        errors.append("missing x-signet-guide object")
+        return
+    sections = guide.get("sections")
+    if not isinstance(sections, list) or not sections:
+        errors.append("x-signet-guide.sections must be a non-empty list")
+        return
+
+    for index, section in enumerate(sections):
+        label = f"x-signet-guide.sections[{index}]"
+        if not isinstance(section, dict):
+            errors.append(f"{label} must be an object")
+            continue
+        if not non_empty_str(section.get("id")):
+            errors.append(f"{label}.id must be non-empty")
+        if not non_empty_str(section.get("title")):
+            errors.append(f"{label}.title must be non-empty")
+        body = section.get("body")
+        if not isinstance(body, list) or not body:
+            errors.append(f"{label}.body must be a non-empty list")
+        else:
+            for body_index, paragraph in enumerate(body):
+                if not non_empty_str(paragraph):
+                    errors.append(
+                        f"{label}.body[{body_index}] must be a non-empty string"
+                    )
+        code = section.get("code")
+        if code is not None:
+            if not isinstance(code, list):
+                errors.append(f"{label}.code must be a list")
+                continue
+            for code_index, entry in enumerate(code):
+                code_label = f"{label}.code[{code_index}]"
+                if not isinstance(entry, dict):
+                    errors.append(f"{code_label} must be an object")
+                    continue
+                if not non_empty_str(entry.get("title")):
+                    errors.append(f"{code_label}.title must be non-empty")
+                if not non_empty_str(entry.get("language")):
+                    errors.append(f"{code_label}.language must be non-empty")
+                if not non_empty_str(entry.get("text")):
+                    errors.append(f"{code_label}.text must be non-empty")
+                    continue
+                if entry.get("language") == "json":
+                    try:
+                        json.loads(entry["text"])
+                    except (TypeError, ValueError) as exc:
+                        errors.append(f"{code_label}: invalid JSON example: {exc}")
+
+    strings: list[str] = []
+    collect_strings(guide, strings)
+    guide_text = "\n".join(strings).lower()
+    for term in REQUIRED_GUIDE_TERMS:
+        if term not in guide_text:
+            errors.append(f"x-signet-guide text is missing required topic: {term!r}")
+
+
+def check_ui_html(html: str, errors: list[str]) -> None:
+    if not re.search(r"<!doctype\s+html>", html, re.IGNORECASE):
+        errors.append("api.html must start with <!doctype html>")
+    if not re.search(r"<html\b[^>]*\blang\s*=\s*[\"']en[\"']", html, re.IGNORECASE):
+        errors.append('api.html must set lang="en"')
+    if not re.search(
+        r"<meta\b[^>]*\bname\s*=\s*[\"']viewport[\"']", html, re.IGNORECASE
+    ):
+        errors.append("api.html must include a viewport meta tag")
+    if not re.search(r"<title>\s*Signet One API\s*</title>", html, re.IGNORECASE):
+        errors.append("api.html title must be Signet One API")
+
+    for element_id in REQUIRED_HTML_IDS:
+        if not re.search(
+            rf"\bid\s*=\s*[\"']{re.escape(element_id)}[\"']", html, re.IGNORECASE
+        ):
+            errors.append(f"api.html is missing required id {element_id!r}")
+
+    if not re.search(
+        r"<a\b[^>]*\bhref\s*=\s*[\"']/api/openapi\.json[\"'][^>]*>"
+        r"\s*OpenAPI reference\s*</a>",
+        html,
+        re.IGNORECASE,
+    ):
+        errors.append(
+            "api.html must link the phrase 'OpenAPI reference' to /api/openapi.json"
+        )
+
+    link_tags = re.findall(r"<link\b[^>]*>", html, re.IGNORECASE)
+    stylesheet_hrefs: list[str] = []
+    for tag in link_tags:
+        rel_match = re.search(
+            r"\brel\s*=\s*[\"']([^\"']*)[\"']", tag, re.IGNORECASE
+        )
+        href_match = re.search(
+            r"\bhref\s*=\s*[\"']([^\"']*)[\"']", tag, re.IGNORECASE
+        )
+        rel = rel_match.group(1).lower() if rel_match else ""
+        href = href_match.group(1) if href_match else ""
+        if "stylesheet" in rel.split():
+            stylesheet_hrefs.append(href)
+        elif href:
+            errors.append(f"api.html contains unexpected <link> href {href!r}")
+    if stylesheet_hrefs != ["/api/docs.css"]:
+        errors.append(
+            "api.html must load exactly one stylesheet at /api/docs.css "
+            f"(found {stylesheet_hrefs!r})"
+        )
+
+    script_tags = re.findall(r"<script\b([^>]*)>(.*?)</script>", html, re.IGNORECASE | re.DOTALL)
+    script_srcs: list[str] = []
+    for attrs, body in script_tags:
+        src_match = re.search(
+            r"\bsrc\s*=\s*[\"']([^\"']+)[\"']", attrs, re.IGNORECASE
+        )
+        if not src_match:
+            errors.append("api.html contains a <script> tag without src")
+        else:
+            script_srcs.append(src_match.group(1))
+        if body.strip():
+            errors.append("api.html must not contain inline script content")
+    if script_srcs != ["/api/docs.js"]:
+        errors.append(
+            "api.html must load exactly one script at /api/docs.js "
+            f"(found {script_srcs!r})"
+        )
+
+    if re.search(r"<style\b", html, re.IGNORECASE):
+        errors.append("api.html must not contain <style> blocks")
+    if re.search(r"\sstyle\s*=", html, re.IGNORECASE):
+        errors.append("api.html must not contain inline style= attributes")
+    if re.search(r"\son[a-z][a-z0-9_-]*\s*=", html, re.IGNORECASE):
+        errors.append("api.html must not contain inline event handler attributes")
+
+
+def check_ui_asset_safety(names: list[str], contents: dict[str, str], errors: list[str]) -> None:
+    for name in names:
+        text = contents[name]
+        if re.search(r"https?://", text, re.IGNORECASE):
+            errors.append(f"{name} must not contain http:// or https:// URLs")
+        if re.search(r"@import\b", text, re.IGNORECASE):
+            errors.append(f"{name} must not contain @import")
+        if re.search(r"url\s*\(\s*[\"']?\s*(?:https?:)?//", text, re.IGNORECASE):
+            errors.append(f"{name} must not contain external url(...) references")
+
+
+def check_ui_js(js: str, errors: list[str]) -> None:
+    forbidden = (
+        "innerHTML",
+        "outerHTML",
+        "insertAdjacentHTML",
+        "document.write",
+        "eval(",
+        "new Function",
+    )
+    for token in forbidden:
+        if token in js:
+            errors.append(f"api.js must not use {token}")
+
+    if "textContent" not in js:
+        errors.append("api.js must render text with textContent")
+
+    for name in ("safeSameOriginURL", "shellQuote"):
+        pattern = (
+            rf"\b(?:function\s+{name}\s*\(|"
+            rf"(?:const|let|var)\s+{name}\s*=)"
+        )
+        if not re.search(pattern, js):
+            errors.append(f"api.js must define {name}")
+
+    if "new URL(" not in js:
+        errors.append("api.js safeSameOriginURL must construct a URL object")
+    if "window.location.origin" not in js:
+        errors.append("api.js same-origin checks must use window.location.origin")
+    if not re.search(r"\.origin\s*!==?\s*window\.location\.origin", js):
+        errors.append("api.js safeSameOriginURL must reject mismatched origins")
+    if not re.search(r"startsWith\(\s*[\"']/api[\"']\s*\)", js):
+        errors.append("api.js safeSameOriginURL must require an /api path")
+
+    fetch_args = [
+        match.group(1).strip()
+        for match in re.finditer(r"\bfetch\s*\(\s*([^,\n)]+)", js)
+    ]
+    if not fetch_args:
+        errors.append("api.js must perform a fetch() request")
+    for argument in fetch_args:
+        if argument[:1] in ("\"", "'", "`"):
+            errors.append(
+                "api.js fetch() calls must use a same-origin validated URL, "
+                f"not literal {argument!r}"
+            )
+    if len(re.findall(r"safeSameOriginURL\s*\(", js)) < 2:
+        errors.append("api.js fetch() calls must be guarded by safeSameOriginURL")
+
+    if "/api/openapi.json" not in js:
+        errors.append("api.js must fetch /api/openapi.json")
+    if "no-store" not in js:
+        errors.append('api.js spec fetch must use cache: "no-store"')
+
+    for token in (
+        "api-sidebar",
+        "api-main",
+        "api-error",
+        "api-operation",
+        "api-guide",
+        "x-signet-guide",
+    ):
+        if token not in js:
+            errors.append(f"api.js must render {token}")
+
+    if "query" not in js:
+        errors.append("api.js must render query parameter inputs")
+    if not re.search(r"createElement\(\s*[\"']input[\"']\s*\)", js):
+        errors.append("api.js must create parameter input elements")
+    if not re.search(r"createElement\(\s*[\"']textarea[\"']\s*\)", js):
+        errors.append("api.js must create a JSON body textarea editor")
+    if "JSON.stringify" not in js:
+        errors.append("api.js must serialize JSON request bodies")
+
+    if "application/octet-stream" not in js:
+        errors.append("api.js must handle application/octet-stream request bodies")
+    if not re.search(r"\.size\b", js):
+        errors.append("api.js must show the selected binary file size")
+    if not re.search(r"selected", js, re.IGNORECASE):
+        errors.append("api.js must show selected-file state")
+    if not re.search(r"no file selected", js, re.IGNORECASE):
+        errors.append("api.js must show a no-file-selected validation error")
+
+    if "X-Signet-Request" not in js:
+        errors.append("api.js must add the X-Signet-Request header")
+    if "headers.has(" not in js:
+        errors.append(
+            "api.js must not overwrite an existing X-Signet-Request header"
+        )
+    if not (
+        re.search(r"[\"']GET[\"']", js) and re.search(r"[\"']HEAD[\"']", js)
+    ):
+        errors.append("api.js must restrict the automatic header to non-GET/HEAD methods")
+
+    if "curl" not in js:
+        errors.append("api.js must render a copyable curl preview")
+    if len(re.findall(r"\bshellQuote\s*\(", js)) < 2:
+        errors.append("api.js curl preview must escape values with shellQuote")
+    if "clipboard" not in js:
+        errors.append("api.js must provide a copy action")
+
+    if "status" not in js:
+        errors.append("api.js must render response status")
+    if "performance.now" not in js:
+        errors.append("api.js must render response elapsed time")
+    if not re.search(r"JSON\.stringify\([^)]*null\s*,\s*2\s*\)", js):
+        errors.append("api.js must pretty-print JSON responses with two-space indent")
+    if "createObjectURL" not in js:
+        errors.append("api.js must create an object URL for binary downloads")
+
+    if not re.search(r"\boperation\.responses\b", js):
+        errors.append("api.js must render operation.responses from the spec")
+    if ".examples" not in js:
+        errors.append("api.js must render documented response examples")
+    if "Documented responses" not in js:
+        errors.append("api.js must render a documented responses section")
+    if "Documented response headers" not in js:
+        errors.append("api.js must render documented response headers")
+
+    if "OpenAPI reference" not in js:
+        errors.append("api.js must link rendered 'OpenAPI reference' text")
+    if not re.search(
+        r"setAttribute\(\s*[\"']href[\"']\s*,\s*[\"']/api/openapi\.json[\"']\s*\)",
+        js,
+    ):
+        errors.append(
+            "api.js must build 'OpenAPI reference' anchors to /api/openapi.json "
+            "with setAttribute"
+        )
+
+    for pattern, message in (
+        (
+            r"function\s+renderResponsePending\s*\(\s*ui\b",
+            "renderResponsePending must accept the captured request ui",
+        ),
+        (
+            r"function\s+renderResponseFailure\s*\(\s*ui\b",
+            "renderResponseFailure must accept the captured request ui",
+        ),
+        (
+            r"(?:async\s+)?function\s+renderResponse\s*\(\s*ui\b",
+            "renderResponse must accept the captured request ui",
+        ),
+        (
+            r"function\s+showValidation\s*\(\s*ui\b",
+            "showValidation must accept the captured request ui",
+        ),
+        (
+            r"function\s+hideValidation\s*\(\s*ui\b",
+            "hideValidation must accept the captured request ui",
+        ),
+    ):
+        if not re.search(pattern, js):
+            errors.append(f"api.js: {message}")
+    if len(re.findall(r"state\.requestUi\s*!==\s*ui\b", js)) < 3:
+        errors.append(
+            "api.js response/validation rendering must no-op when its captured "
+            "request ui is no longer current"
+        )
+
+    if "window.confirm" not in js:
+        errors.append("api.js must confirm operations with x-signet-confirm")
+    if "x-signet-confirm" not in js:
+        errors.append("api.js must read x-signet-confirm from the spec")
+
+    if "AbortController" not in js:
+        errors.append("api.js must use AbortController for request timeouts")
+    if not re.search(r"\b(?:1[2-9]\d{4}|[2-9]\d{5,})\b", js):
+        errors.append("api.js must use an OTA timeout of at least 120000 ms")
+    if "/api/ota" not in js:
+        errors.append("api.js must detect POST /api/ota for the long timeout")
+    if not re.search(r"restarting", js, re.IGNORECASE):
+        errors.append("api.js must mention the device restarting")
+    if not re.search(r"reconnect", js, re.IGNORECASE):
+        errors.append("api.js must mention reconnecting after a disconnect")
+
+
+def check_ui(errors: list[str]) -> None:
+    contents: dict[str, str] = {}
+    present: list[str] = []
+    for name in UI_ASSET_NAMES:
+        path = ASSETS_DIR / name
+        if not path.is_file():
+            errors.append(f"missing UI asset: {path}")
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"cannot read UI asset {path}: {exc}")
+            continue
+        if not text.strip():
+            errors.append(f"UI asset is empty: {path}")
+            continue
+        contents[name] = text
+        present.append(name)
+
+    if present:
+        check_ui_asset_safety(present, contents, errors)
+    if "api.html" in contents:
+        check_ui_html(contents["api.html"], errors)
+    if "api.js" in contents:
+        check_ui_js(contents["api.js"], errors)
+
+
+CMAKE_PATH = ROOT / "components/signet_web/CMakeLists.txt"
+WEB_SOURCE_PATH = ROOT / "components/signet_web/src/signet_web.c"
+PORTAL_SOURCE_PATH = ROOT / "components/signet_net/src/http_portal.c"
+
+EMBED_ASSETS = (
+    "assets/api.html",
+    "assets/api.css",
+    "assets/api.js",
+    "assets/openapi.json",
+)
+
+DOC_ASSET_MAP = (
+    ("/api", "api_html", "text/html; charset=utf-8"),
+    ("/api/", "api_html", "text/html; charset=utf-8"),
+    ("/api/docs.css", "api_css", "text/css; charset=utf-8"),
+    ("/api/docs.js", "api_js", "application/javascript; charset=utf-8"),
+    ("/api/openapi.json", "openapi_json", "application/json; charset=utf-8"),
+)
+
+DOC_ROUTES = (
+    "/api",
+    "/api/",
+    "/api/docs.css",
+    "/api/docs.js",
+    "/api/openapi.json",
+    "/api/*",
+)
+
+HTTPD_METHODS = {
+    "HTTP_GET": "get",
+    "HTTP_PUT": "put",
+    "HTTP_POST": "post",
+    "HTTP_DELETE": "delete",
+    "HTTP_OPTIONS": "options",
+    "HTTP_HEAD": "head",
+    "HTTP_PATCH": "patch",
+    "HTTP_TRACE": "trace",
+}
+
+
+def extract_brace_block(source: str, open_index: int) -> str | None:
+    depth = 0
+    in_str = False
+    quote = ""
+    escape = False
+    for index in range(open_index, len(source)):
+        char = source[index]
+        if in_str:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == quote:
+                in_str = False
+            continue
+        if char in ('"', "'"):
+            in_str = True
+            quote = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[open_index : index + 1]
+    return None
+
+
+def extract_function(source: str, name: str) -> str | None:
+    match = re.search(rf"\b{re.escape(name)}\s*\([^;{{}}]*\)\s*\{{", source)
+    if not match:
+        return None
+    return extract_brace_block(source, match.end() - 1)
+
+
+def parse_route_defs(portal_source: str, errors: list[str]) -> list[tuple[str, str, str, bool]]:
+    array_match = re.search(r"defs\[\]\s*=\s*\{(.*?)\n\s*\};", portal_source, re.DOTALL)
+    if not array_match:
+        errors.append("http_portal.c: could not find register_portal_routes defs[]")
+        return []
+    routes: list[tuple[str, str, str, bool]] = []
+    entry_pattern = re.compile(
+        r'\{\s*"([^"]+)"\s*,\s*(HTTP_[A-Z]+)\s*,\s*(\w+)\s*,\s*(true|false)\s*\}'
+    )
+    for entry in entry_pattern.finditer(array_match.group(1)):
+        routes.append(
+            (
+                entry.group(1),
+                entry.group(2),
+                entry.group(3),
+                entry.group(4) == "true",
+            )
+        )
+    if not routes:
+        errors.append("http_portal.c: no route definitions parsed from register_portal_routes")
+    return routes
+
+
+def check_wiring(errors: list[str]) -> None:
+    try:
+        cmake = CMAKE_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"cannot read {CMAKE_PATH}: {exc}")
+        cmake = ""
+    csv_match = re.search(r"EMBED_FILES\b(.*?)\)", cmake, re.DOTALL)
+    if not csv_match:
+        errors.append("signet_web/CMakeLists.txt must define EMBED_FILES")
+    else:
+        embed_text = csv_match.group(1)
+        for asset in EMBED_ASSETS:
+            if not (
+                f'"{asset}"' in embed_text or f"'{asset}'" in embed_text
+            ):
+                errors.append(
+                    f"signet_web/CMakeLists.txt EMBED_FILES must include {asset!r}"
+                )
+
+    try:
+        web_source = WEB_SOURCE_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"cannot read {WEB_SOURCE_PATH}: {exc}")
+        web_source = ""
+    if web_source:
+        assets = sorted({asset for _, asset, _ in DOC_ASSET_MAP})
+        for asset in assets:
+            for suffix in ("start", "end"):
+                symbol = f"_binary_{asset}_{suffix}"
+                decl = (
+                    rf'extern\s+const\s+uint8_t\s+\w+\s*\[\s*\]\s*'
+                    rf'asm\s*\(\s*"{re.escape(symbol)}"\s*\)\s*;'
+                )
+                if not re.search(decl, web_source):
+                    errors.append(
+                        f"signet_web.c must declare embedded symbol {symbol!r}"
+                    )
+
+        asset_fn = extract_function(web_source, "signet_web_asset")
+        if not asset_fn:
+            errors.append("signet_web.c: could not find signet_web_asset()")
+        else:
+            strcmp_iter = list(
+                re.finditer(
+                    r'strcmp\s*\(\s*path\s*,\s*"([^"]+)"\s*\)\s*==\s*0',
+                    asset_fn,
+                )
+            )
+            path_blocks: dict[str, str] = {}
+            for match in strcmp_iter:
+                brace = asset_fn.find("{", match.end())
+                if brace < 0:
+                    continue
+                block = extract_brace_block(asset_fn, brace)
+                if block:
+                    path_blocks[match.group(1)] = block
+            for path, asset, mime in DOC_ASSET_MAP:
+                block = path_blocks.get(path)
+                if block is None:
+                    errors.append(
+                        f"signet_web_asset must map exact path {path!r}"
+                    )
+                    continue
+                if f"*mime = \"{mime}\"" not in block:
+                    errors.append(
+                        f"signet_web_asset {path!r} mapping must use MIME {mime!r}"
+                    )
+                if f"{asset}_start" not in block or f"{asset}_end" not in block:
+                    errors.append(
+                        f"signet_web_asset {path!r} mapping must use {asset} symbols"
+                    )
+                if not re.search(
+                    rf"return\s+(?:_binary_)?{re.escape(asset)}_start\s*;",
+                    block,
+                ):
+                    errors.append(
+                        f"signet_web_asset {path!r} mapping must return {asset}_start"
+                    )
+
+    try:
+        portal_source = PORTAL_SOURCE_PATH.read_text(encoding="utf-8")
+    except OSError as exc:
+        errors.append(f"cannot read {PORTAL_SOURCE_PATH}: {exc}")
+        portal_source = ""
+    if portal_source:
+        handler = extract_function(portal_source, "api_asset_handler")
+        if not handler:
+            errors.append("http_portal.c: could not find api_asset_handler()")
+        else:
+            if not re.search(
+                r"if\s*\(\s*!guard_request\s*\(\s*req\s*\)\s*\)\s*return\s+ESP_OK\s*;",
+                handler,
+            ):
+                errors.append("api_asset_handler must call guard_request(req)")
+            if not re.search(r"signet_web_asset\s*\(\s*req->uri\b", handler):
+                errors.append(
+                    "api_asset_handler must call signet_web_asset(req->uri, ...)"
+                )
+            if re.search(r'signet_web_asset\s*\(\s*"/"', handler):
+                errors.append(
+                    "api_asset_handler must not fall back to the root asset"
+                )
+            if not re.search(
+                r"if\s*\(\s*!data\s*\)\s*\{?\s*return\s+send_json_error\s*\(\s*req\s*,\s*\"404 Not Found\"",
+                handler,
+            ):
+                errors.append(
+                    "api_asset_handler must return JSON 404 Not Found when asset is absent"
+                )
+            if not re.search(r"httpd_resp_set_type\s*\(\s*req\s*,\s*mime\s*\)", handler):
+                errors.append("api_asset_handler must set the asset MIME type")
+            if not re.search(r"set_security_headers\s*\(\s*req\s*\)", handler):
+                errors.append("api_asset_handler must set security headers")
+
+        routes = parse_route_defs(portal_source, errors)
+        if routes:
+            matched_routes = [
+                (uri, method, handler_name, normal_only)
+                for uri, method, handler_name, normal_only in routes
+            ]
+            indices: dict[str, int] = {}
+            for expected_uri in DOC_ROUTES:
+                matches = [
+                    index
+                    for index, route in enumerate(matched_routes)
+                    if route == (expected_uri, "HTTP_GET", "api_asset_handler", False)
+                ]
+                if len(matches) != 1:
+                    errors.append(
+                        f"register_portal_routes must define exactly one "
+                        f"GET {expected_uri} -> api_asset_handler (normal_only=false)"
+                    )
+                else:
+                    indices[expected_uri] = matches[0]
+
+            if len(indices) == len(DOC_ROUTES):
+                wildcard_index = indices["/api/*"]
+                catchall_indices = [
+                    index
+                    for index, route in enumerate(matched_routes)
+                    if route[0] == "/*"
+                ]
+                if not catchall_indices:
+                    errors.append("register_portal_routes must define /* catchall")
+                else:
+                    catchall_index = catchall_indices[0]
+                    for exact_uri in DOC_ROUTES[:5]:
+                        if indices[exact_uri] >= wildcard_index:
+                            errors.append(
+                                f"route {exact_uri!r} must precede /api/*"
+                            )
+                        if indices[exact_uri] >= catchall_index:
+                            errors.append(
+                                f"route {exact_uri!r} must precede /*"
+                            )
+                    if wildcard_index >= catchall_index:
+                        errors.append("route /api/* must precede /*")
+
+            extracted: set[tuple[str, str]] = set()
+            for uri, method, _handler_name, _normal_only in matched_routes:
+                if uri.startswith("/api") and uri not in DOC_ROUTES:
+                    mapped_method = HTTPD_METHODS.get(method)
+                    if mapped_method is None:
+                        errors.append(
+                            f"unknown HTTP method {method!r} for route {uri!r}"
+                        )
+                    else:
+                        extracted.add((mapped_method, uri))
+            if extracted != REQUIRED_OPERATIONS:
+                missing = sorted(REQUIRED_OPERATIONS - extracted)
+                extra = sorted(extracted - REQUIRED_OPERATIONS)
+                if missing:
+                    errors.append(
+                        f"register_portal_routes is missing API operations: {missing}"
+                    )
+                if extra:
+                    errors.append(
+                        f"register_portal_routes has undocumented API operations: {extra}"
+                    )
+
+            route_count = len(routes)
+            http_fn = extract_function(portal_source, "signet_http_portal_start")
+            https_fn = extract_function(portal_source, "signet_https_portal_start")
+            http_match = (
+                re.search(r"cfg\.max_uri_handlers\s*=\s*(\d+)\s*;", http_fn)
+                if http_fn
+                else None
+            )
+            https_match = (
+                re.search(
+                    r"cfg\.httpd\.max_uri_handlers\s*=\s*(\d+)\s*;", https_fn
+                )
+                if https_fn
+                else None
+            )
+            if not http_match or int(http_match.group(1)) != 24:
+                errors.append(
+                    "signet_http_portal_start must set cfg.max_uri_handlers = 24"
+                )
+            if not https_match or int(https_match.group(1)) != 24:
+                errors.append(
+                    "signet_https_portal_start must set "
+                    "cfg.httpd.max_uri_handlers = 24"
+                )
+            if route_count > 24:
+                errors.append(
+                    f"register_portal_routes defines {route_count} routes, "
+                    "exceeding max_uri_handlers = 24"
+                )
+            if http_match and route_count > int(http_match.group(1)):
+                errors.append(
+                    f"register_portal_routes defines {route_count} routes, "
+                    "exceeding HTTP max_uri_handlers"
+                )
+            if https_match and route_count > int(https_match.group(1)):
+                errors.append(
+                    f"register_portal_routes defines {route_count} routes, "
+                    "exceeding HTTPS max_uri_handlers"
+                )
+
+
+def main() -> int:
+    try:
+        spec = load_spec()
+    except FileNotFoundError:
+        print(f"ERROR: missing spec file: {SPEC_PATH}", file=sys.stderr)
+        return 1
+    except (OSError, ValueError) as exc:
+        print(f"ERROR: cannot load {SPEC_PATH}: {exc}", file=sys.stderr)
+        return 1
+
+    errors: list[str] = []
+    tag_names = check_structure(spec, errors)
+    check_operations(spec, tag_names, errors)
+    check_refs(spec, errors)
+    check_guide(spec, errors)
+    check_ui(errors)
+    check_wiring(errors)
+
+    if errors:
+        for error in errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print("OK: API docs spec")
+    print("OK: API docs UI")
+    print("OK: API docs routes")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

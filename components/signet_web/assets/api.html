@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Signet One API</title>
+  <link rel="stylesheet" href="/api/docs.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="eye" aria-hidden="true"></span>
+      <div>
+        <h1>Signet One API</h1>
+        <p class="subtitle">Self-hosted <a href="/api/openapi.json">OpenAPI reference</a> and same-origin playground</p>
+      </div>
+    </div>
+    <div class="topbar-links">
+      <span class="base-label">Base URL <code id="api-base">/</code></span>
+      <a href="/">Portal</a>
+      <a href="/api/openapi.json">Raw spec</a>
+    </div>
+  </header>
+
+  <div id="api-app" class="api-layout">
+    <nav id="api-sidebar" class="sidebar" aria-label="API operations and guide"></nav>
+    <main id="api-main" class="main-content">
+      <div id="api-error" class="error-panel" role="alert" hidden></div>
+      <section id="api-operation" class="panel" aria-live="polite" hidden></section>
+      <article id="api-guide" class="panel" aria-live="polite" hidden></article>
+    </main>
+  </div>
+
+  <script src="/api/docs.js"></script>
+</body>
+</html>

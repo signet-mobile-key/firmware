@@ -5,9 +5,11 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#define SIGNET_CFG_SCHEMA_VERSION 2
+#define SIGNET_CFG_SCHEMA_VERSION 3
 #define SIGNET_WIFI_SSID_MAX 32
 #define SIGNET_WIFI_PASS_MAX 64
+#define SIGNET_WIFI_IDENTITY_MAX 64
+#define SIGNET_WIFI_MAX_NETWORKS 8
 #define SIGNET_HOSTNAME_MAX 32
 #define SIGNET_VPN_KEY_MAX 128
 #define SIGNET_VPN_URL_MAX 128
@@ -22,10 +24,26 @@ typedef enum {
     SIGNET_CFG_ERR_UNSUPPORTED,
 } signet_cfg_err_t;
 
+typedef enum {
+    SIGNET_WIFI_SECURITY_OPEN = 0,
+    SIGNET_WIFI_SECURITY_OWE,
+    SIGNET_WIFI_SECURITY_WPA2_PSK,
+    SIGNET_WIFI_SECURITY_WPA3_PSK,
+    SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE,
+    SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE,
+} signet_wifi_security_t;
+
+typedef struct {
+    char ssid[SIGNET_WIFI_SSID_MAX + 1];
+    char password[SIGNET_WIFI_PASS_MAX + 1];
+    char identity[SIGNET_WIFI_IDENTITY_MAX + 1];
+    uint8_t security; /* signet_wifi_security_t */
+} signet_wifi_network_t;
+
 typedef struct {
     uint16_t schema_version;
-    char wifi_ssid[SIGNET_WIFI_SSID_MAX + 1];
-    char wifi_password[SIGNET_WIFI_PASS_MAX + 1];
+    uint8_t wifi_count;
+    signet_wifi_network_t wifi_networks[SIGNET_WIFI_MAX_NETWORKS];
     char hostname[SIGNET_HOSTNAME_MAX + 1];
     bool vpn_enabled;
     char vpn_auth_key[SIGNET_VPN_KEY_MAX + 1];
@@ -36,6 +54,10 @@ typedef struct {
     bool web_tailnet_only;
     bool same_user_only;
 } signet_config_t;
+
+const char *signet_wifi_security_name(uint8_t security);
+bool signet_wifi_security_parse(const char *name, uint8_t *out);
+uint8_t signet_wifi_security_from_auth(int authmode);
 
 void signet_config_defaults(signet_config_t *out);
 signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, size_t err_cap);

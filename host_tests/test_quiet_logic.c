@@ -68,6 +68,41 @@ static void test_wake_on_usb_and_new_grace(void)
           SIGNET_QUIET_ACTION_SLEEP);
 }
 
+static void test_wake_on_portal_activity(void)
+{
+    signet_quiet_state_t st;
+    signet_quiet_init(&st, 0);
+    CHECK(signet_quiet_step(&st, 61000, 60000, false, false, false) ==
+          SIGNET_QUIET_ACTION_SLEEP);
+    CHECK(signet_quiet_is_quiet(&st));
+
+    signet_quiet_touch(&st, 70000);
+    CHECK(!signet_quiet_is_quiet(&st));
+    CHECK(signet_quiet_step(&st, 70000, 60000, false, false, false) ==
+          SIGNET_QUIET_ACTION_NONE);
+    CHECK(signet_quiet_step(&st, 129999, 60000, false, false, false) ==
+          SIGNET_QUIET_ACTION_NONE);
+    CHECK(signet_quiet_step(&st, 130000, 60000, false, false, false) ==
+          SIGNET_QUIET_ACTION_SLEEP);
+}
+
+static void test_wake_on_portal_busy_and_setup(void)
+{
+    for (unsigned i = 0; i < 2; i++) {
+        signet_quiet_state_t st;
+        signet_quiet_init(&st, 0);
+        CHECK(signet_quiet_step(&st, 61000, 60000, false, false, false) ==
+              SIGNET_QUIET_ACTION_SLEEP);
+        bool busy = (i == 0);
+        bool setup = (i == 1);
+        CHECK(signet_quiet_step(&st, 70000, 60000, false, busy, setup) ==
+              SIGNET_QUIET_ACTION_WAKE);
+        CHECK(!signet_quiet_is_quiet(&st));
+        CHECK(signet_quiet_step(&st, 70000, 60000, false, busy, setup) ==
+              SIGNET_QUIET_ACTION_NONE);
+    }
+}
+
 static void test_wrap_safe_elapsed(void)
 {
     signet_quiet_state_t st;
@@ -102,6 +137,8 @@ int main(void)
     test_touch_postpones_sleep();
     test_active_inputs_block_and_reset_grace();
     test_wake_on_usb_and_new_grace();
+    test_wake_on_portal_activity();
+    test_wake_on_portal_busy_and_setup();
     test_wrap_safe_elapsed();
     test_disabled_and_null_safe();
     printf("test_quiet_logic: all tests passed\n");

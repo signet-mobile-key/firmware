@@ -14,6 +14,7 @@ void signet_quiet_touch(signet_quiet_state_t *st, uint32_t now_ms)
 {
     if (st == NULL)
         return;
+    st->quiet = false;
     st->last_active_ms = now_ms;
 }
 
@@ -25,7 +26,7 @@ signet_quiet_action_t signet_quiet_step(signet_quiet_state_t *st, uint32_t now_m
         return SIGNET_QUIET_ACTION_NONE;
 
     if (st->quiet) {
-        if (!usb_present)
+        if (!usb_present && !portal_busy && !setup_active)
             return SIGNET_QUIET_ACTION_NONE;
         st->quiet = false;
         st->last_active_ms = now_ms;

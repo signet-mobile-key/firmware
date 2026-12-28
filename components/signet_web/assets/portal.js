@@ -19,6 +19,196 @@
   let consoleTimer = null;
   let consoleInFlight = false;
   let consoleController = null;
+  let busyState = false;
+  let wifiNetworks = [];
+  const WIFI_SECURITY = [
+    { value: 'open', label: 'Open (no security)' },
+    { value: 'owe', label: 'OWE (enhanced open)' },
+    { value: 'wpa2-psk', label: 'WPA2-Personal', needsPassword: true },
+    { value: 'wpa3-psk', label: 'WPA3-Personal', needsPassword: true },
+    { value: 'wpa2-enterprise', label: 'WPA2-Enterprise (802.1X)', needsPassword: true, needsIdentity: true },
+    { value: 'wpa3-enterprise', label: 'WPA3-Enterprise (802.1X)', needsPassword: true, needsIdentity: true }
+  ];
+
+  function securityDef(value) {
+    return WIFI_SECURITY.find((s) => s.value === value) || WIFI_SECURITY[2];
+  }
+  function newNetwork(ssid, security) {
+    return {
+      ssid: ssid || '',
+      security: securityDef(security).value,
+      identity: '',
+      password: '',
+      hasPassword: false,
+      savedSsid: ''
+    };
+  }
+  function loadNetworks(cfg) {
+    if (Array.isArray(cfg.wifi_networks) && cfg.wifi_networks.length) {
+      wifiNetworks = cfg.wifi_networks.map((net) => {
+        const saved = net || {};
+        return {
+          ssid: saved.ssid || '',
+          security: securityDef(saved.security).value,
+          identity: saved.identity || '',
+          password: '',
+          hasPassword: !!saved.has_password,
+          savedSsid: saved.ssid || ''
+        };
+      });
+      return;
+    }
+    if (cfg.wifi_ssid) {
+      wifiNetworks = [{
+        ssid: cfg.wifi_ssid,
+        security: cfg.has_wifi_password ? 'wpa2-psk' : 'open',
+        identity: '',
+        password: '',
+        hasPassword: !!cfg.has_wifi_password,
+        savedSsid: cfg.wifi_ssid
+      }];
+      return;
+    }
+    wifiNetworks = [newNetwork('', 'wpa2-psk')];
+  }
+  function networkPasswordPlaceholder(net, def) {
+    if (!def.needsPassword) return 'Not used by this security mode';
+    if (net.hasPassword && net.savedSsid === net.ssid) return 'Saved — leave blank to keep';
+    if (def.needsIdentity) return '802.1X password (required)';
+    return '8–63 characters (required)';
+  }
+  function syncNetworkCards() {
+    const cards = document.querySelectorAll('#wifi-networks .network-card');
+    cards.forEach((card, index) => {
+      const net = wifiNetworks[index];
+      if (!net) return;
+      const def = securityDef(net.security);
+      const ssid = card.querySelector('.net-ssid');
+      const security = card.querySelector('.net-security');
+      const identityRow = card.querySelector('.net-identity-row');
+      const identity = card.querySelector('.net-identity');
+      const password = card.querySelector('.net-password');
+      const up = card.querySelector('.net-up');
+      const down = card.querySelector('.net-down');
+      const remove = card.querySelector('.net-remove');
+      if (ssid) ssid.disabled = busyState;
+      if (security) security.disabled = busyState;
+      if (identityRow) identityRow.hidden = !def.needsIdentity;
+      if (identity) {
+        identity.disabled = busyState || !def.needsIdentity;
+        identity.required = !!def.needsIdentity;
+      }
+      if (password) {
+        password.disabled = busyState || !def.needsPassword;
+        password.maxLength = def.needsIdentity ? 64 : 63;
+        password.placeholder = networkPasswordPlaceholder(net, def);
+      }
+      if (up) up.disabled = busyState || index === 0;
+      if (down) down.disabled = busyState || index >= wifiNetworks.length - 1;
+      if (remove) remove.disabled = busyState || wifiNetworks.length <= 1;
+    });
+  }
+  function renderWifiNetworks() {
+    const container = $('wifi-networks');
+    container.textContent = '';
+    wifiNetworks.forEach((net, index) => {
+      const card = document.createElement('div');
+      card.className = 'network-card';
+
+      const head = document.createElement('div');
+      head.className = 'network-head';
+      const title = document.createElement('span');
+      title.className = 'network-title';
+      title.textContent = 'Priority ' + (index + 1);
+      const buttons = document.createElement('div');
+      buttons.className = 'network-buttons';
+      const makeButton = (cls, label) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'secondary ' + cls;
+        b.textContent = label;
+        return b;
+      };
+      const up = makeButton('net-up', 'Up');
+      const down = makeButton('net-down', 'Down');
+      const remove = makeButton('net-remove', 'Remove');
+      up.addEventListener('click', () => {
+        if (index <= 0) return;
+        [wifiNetworks[index - 1], wifiNetworks[index]] = [wifiNetworks[index], wifiNetworks[index - 1]];
+        renderWifiNetworks();
+      });
+      down.addEventListener('click', () => {
+        if (index >= wifiNetworks.length - 1) return;
+        [wifiNetworks[index + 1], wifiNetworks[index]] = [wifiNetworks[index], wifiNetworks[index + 1]];
+        renderWifiNetworks();
+      });
+      remove.addEventListener('click', () => {
+        if (wifiNetworks.length <= 1) return;
+        wifiNetworks.splice(index, 1);
+        renderWifiNetworks();
+      });
+      buttons.append(up, down, remove);
+      head.append(title, buttons);
+      card.appendChild(head);
+
+      const ssidLabel = document.createElement('label');
+      ssidLabel.textContent = 'Network name (SSID)';
+      const ssid = document.createElement('input');
+      ssid.className = 'net-ssid';
+      ssid.maxLength = 32;
+      ssid.required = true;
+      ssid.autocomplete = 'off';
+      ssid.value = net.ssid;
+      ssid.addEventListener('input', () => {
+        net.ssid = ssid.value;
+        syncNetworkCards();
+      });
+      card.append(ssidLabel, ssid);
+
+      const secLabel = document.createElement('label');
+      secLabel.textContent = 'Security';
+      const sec = document.createElement('select');
+      sec.className = 'net-security';
+      WIFI_SECURITY.forEach((opt) => {
+        const o = document.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        sec.appendChild(o);
+      });
+      sec.value = securityDef(net.security).value;
+      sec.addEventListener('change', () => {
+        net.security = sec.value;
+        syncNetworkCards();
+      });
+      card.append(secLabel, sec);
+
+      const identityRow = document.createElement('div');
+      identityRow.className = 'net-identity-row';
+      const identityLabel = document.createElement('label');
+      identityLabel.textContent = '802.1X identity';
+      const identity = document.createElement('input');
+      identity.className = 'net-identity';
+      identity.maxLength = 64;
+      identity.autocomplete = 'off';
+      identity.value = net.identity;
+      identity.addEventListener('input', () => { net.identity = identity.value; });
+      identityRow.append(identityLabel, identity);
+      card.appendChild(identityRow);
+
+      const passLabel = document.createElement('label');
+      passLabel.textContent = 'Password';
+      const pass = document.createElement('input');
+      pass.className = 'net-password';
+      pass.type = 'password';
+      pass.autocomplete = 'new-password';
+      pass.value = net.password;
+      pass.addEventListener('input', () => { net.password = pass.value; });
+      card.append(passLabel, pass);
+
+      container.appendChild(card);
+    });
+    syncNetworkCards();
+  }
 
   function say(text, kind) {
     banner.textContent = text;
@@ -43,10 +233,12 @@
     }
   }
   function busy(on) {
+    busyState = on;
     document.querySelectorAll('#form button, #form input, #form select').forEach((el) => {
       el.disabled = on;
     });
     if (!on) syncVpn();
+    syncNetworkCards();
   }
   async function jsonRequest(path, options) {
     const opts = Object.assign({ cache: 'no-store' }, options || {});
@@ -68,9 +260,8 @@
   function showConfig(cfg) {
     saved = cfg;
     $('version').textContent = cfg.firmware_version || $('version').textContent;
-    $('ssid').value = cfg.wifi_ssid || '';
-    $('password').value = '';
-    $('password').placeholder = cfg.has_wifi_password ? 'Saved — leave blank to keep' : 'Open network or 8–63 characters';
+    loadNetworks(cfg);
+    renderWifiNetworks();
     /* Legacy/live default hostname fallback; unchanged for DNS/ACME compatibility. */
     $('hostname').value = cfg.hostname || 'mira-one';
     $('vpn_enabled').checked = !!cfg.vpn_enabled;
@@ -338,7 +529,27 @@
         const a = document.createElement('span'); a.textContent = net.ssid;
         const r = document.createElement('span'); r.textContent = net.rssi + ' dBm';
         b.append(a, r);
-        b.addEventListener('click', () => { $('ssid').value = net.ssid; list.hidden = true; });
+        b.addEventListener('click', () => {
+          const security = securityDef(net.security).value;
+          const existing = wifiNetworks.find((n) => n.ssid === net.ssid);
+          if (existing) {
+            existing.security = security;
+          } else {
+            const blank = wifiNetworks.find((n) => n.ssid === '');
+            if (blank) {
+              blank.ssid = net.ssid;
+              blank.security = security;
+            } else if (wifiNetworks.length < 8) {
+              wifiNetworks.push(newNetwork(net.ssid, security));
+            } else {
+              say('Maximum of 8 Wi-Fi networks.', 'error');
+              return;
+            }
+          }
+          renderWifiNetworks();
+          list.hidden = true;
+          say('Added network. Enter credentials if needed.', 'ok');
+        });
         li.appendChild(b); list.appendChild(li);
       });
       list.hidden = false;
@@ -348,6 +559,14 @@
     } finally {
       busy(false);
     }
+  });
+  $('add-network').addEventListener('click', () => {
+    if (wifiNetworks.length >= 8) {
+      say('Maximum of 8 Wi-Fi networks.', 'error');
+      return;
+    }
+    wifiNetworks.push(newNetwork('', 'wpa2-psk'));
+    renderWifiNetworks();
   });
   $('vpn_type').addEventListener('change', syncVpn);
   $('vpn_enabled').addEventListener('change', syncVpn);
@@ -361,9 +580,41 @@
       say('Enter a pre-authentication key or choose Browser login.', 'error');
       return;
     }
+    if (!wifiNetworks.length) {
+      say('Add at least one Wi-Fi network.', 'error');
+      return;
+    }
+    const seenSsids = new Set();
+    for (const net of wifiNetworks) {
+      const def = securityDef(net.security);
+      if (!net.ssid) {
+        say('Enter a network name for every Wi-Fi entry.', 'error');
+        return;
+      }
+      if (seenSsids.has(net.ssid)) {
+        say('Each Wi-Fi network may appear only once.', 'error');
+        return;
+      }
+      seenSsids.add(net.ssid);
+      if (def.needsIdentity && !net.identity) {
+        say('Enter the 802.1X identity for ' + net.ssid + '.', 'error');
+        return;
+      }
+      if (def.needsPassword && !net.password && !(net.hasPassword && net.savedSsid === net.ssid)) {
+        say('Enter the Wi-Fi password for ' + net.ssid + '.', 'error');
+        return;
+      }
+    }
     busy(true);
+    const wifiPayload = wifiNetworks.map((net) => {
+      const def = securityDef(net.security);
+      const item = { ssid: net.ssid, security: def.value };
+      if (def.needsIdentity) item.identity = net.identity;
+      if (def.needsPassword && net.password !== '') item.password = net.password;
+      return item;
+    });
     const payload = {
-      wifi_ssid: $('ssid').value,
+      wifi_networks: wifiPayload,
       hostname: $('hostname').value,
       vpn_enabled: vpnEnabled,
       vpn_control_url: $('vpn_type').value === 'headscale' ? $('vpn_control_url').value : '',
@@ -373,8 +624,6 @@
       web_tailnet_only: $('web_tailnet_only').checked,
       same_user_only: $('same_user_only').checked
     };
-    const pass = $('password').value;
-    if (pass !== '') payload.wifi_password = pass;
     if (vpnEnabled) {
       if (loginMode) {
         payload.vpn_auth_key = null; /* clear any saved key for browser login */

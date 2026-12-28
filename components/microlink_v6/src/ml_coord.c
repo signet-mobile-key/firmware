@@ -1037,22 +1037,131 @@ static bool auth_url_ok(const char *url) {
     return true;
 }
 
-/* The IPv6 entry of a node's Addresses ("fd7a:.../128"), if any. */
-static bool addresses_ip6(const cJSON *addresses, uint8_t out[16]) {
+/* Parse one IP literal string, optionally with a "/cidr" or "[...]" wrapper,
+ * into either an IPv4 (host byte order) or IPv6 address. */
+static bool parse_ipv4_literal(const char *text, size_t len, uint32_t *out) {
+    if (!text || len == 0 || len >= 32) return false;
+    char buf[32];
+    memcpy(buf, text, len);
+    buf[len] = '\0';
+    unsigned a, b, c, d;
+    char tail;
+    if (sscanf(buf, "%u.%u.%u.%u%c", &a, &b, &c, &d, &tail) != 4) return false;
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    if (out) *out = (a << 24) | (b << 16) | (c << 8) | d;
+    return true;
+}
+
+static bool parse_ipv6_literal(const char *text, size_t len, uint8_t out[16]) {
+    if (!text || len == 0 || len >= 64) return false;
+    if (text[0] == '[') {
+        if (len < 3 || text[len - 1] != ']') return false;
+        text++;
+        len -= 2;
+    }
+    char buf[64];
+    memcpy(buf, text, len);
+    buf[len] = '\0';
+    ip6_addr_t ip6;
+    if (!ip6addr_aton(buf, &ip6)) return false;
+    if (out) memcpy(out, ip6.addr, 16);
+    return true;
+}
+
+/* Scan every entry of a node's Addresses array (Tailscale may put IPv6 first)
+ * for an IPv4 and/or IPv6 tailnet address. CIDR suffixes are ignored. */
+static void parse_addresses(const cJSON *addresses, uint32_t *v4_out,
+                            uint8_t v6_out[16], bool *has_v4, bool *has_v6) {
+    bool found_v4 = false, found_v6 = false;
+    if (has_v4) *has_v4 = false;
+    if (has_v6) *has_v6 = false;
+    if (!addresses || !cJSON_IsArray(addresses)) return;
     const cJSON *a;
     cJSON_ArrayForEach(a, addresses) {
-        if (!cJSON_IsString(a) || !strchr(a->valuestring, ':')) continue;
-        char buf[48];
-        size_t n = strcspn(a->valuestring, "/");
-        if (n == 0 || n >= sizeof(buf)) continue;
-        memcpy(buf, a->valuestring, n);
-        buf[n] = '\0';
-        ip6_addr_t ip6;
-        if (!ip6addr_aton(buf, &ip6)) continue;
-        memcpy(out, ip6.addr, 16);
-        return true;
+        if (!cJSON_IsString(a) || !a->valuestring) continue;
+        const char *s = a->valuestring;
+        size_t n = strcspn(s, "/");
+        if (!found_v4) {
+            uint32_t ip4 = 0;
+            if (parse_ipv4_literal(s, n, &ip4)) {
+                found_v4 = true;
+                if (v4_out) *v4_out = ip4;
+            }
+        }
+        if (!found_v6 && memchr(s, ':', n)) {
+            uint8_t ip6[16];
+            if (parse_ipv6_literal(s, n, ip6) && ml_addr_usable_v6(ip6)) {
+                found_v6 = true;
+                if (v6_out) memcpy(v6_out, ip6, 16);
+            }
+        }
     }
-    return false;
+    if (has_v4) *has_v4 = found_v4;
+    if (has_v6) *has_v6 = found_v6;
+}
+
+/* Parse a Tailscale endpoint string ("1.2.3.4:41641" or
+ * "[fd7a:...]:41641"). */
+static bool parse_endpoint_text(const char *text, uint32_t *ip_out,
+                                uint8_t ip6_out[16], uint16_t *port_out,
+                                bool *is_ipv6_out) {
+    if (!text || !text[0]) return false;
+    const char *host = text;
+    size_t host_len;
+    const char *port_s;
+    if (text[0] == '[') {
+        const char *close = strchr(text, ']');
+        if (!close || close[1] != ':') return false;
+        host = text + 1;
+        host_len = (size_t)(close - host);
+        port_s = close + 2;
+    } else {
+        const char *colon = strrchr(text, ':');
+        if (!colon) return false;
+        /* Bare IPv6 without brackets has multiple colons; not a valid endpoint
+         * string as emitted by Tailscale. */
+        if (strchr(text, ':') != colon) return false;
+        host = text;
+        host_len = (size_t)(colon - text);
+        port_s = colon + 1;
+    }
+    unsigned long port = 0;
+    int digits = 0;
+    for (const char *p = port_s; *p; p++, digits++) {
+        if (*p < '0' || *p > '9' || digits >= 5) return false;
+        port = port * 10 + (unsigned)(*p - '0');
+    }
+    if (digits == 0 || port == 0 || port > 65535) return false;
+
+    if (host[0] == '[' || (host_len && memchr(host, ':', host_len))) {
+        uint8_t ip6[16];
+        if (!parse_ipv6_literal(host, host_len, ip6)) return false;
+        if (ip6_out) memcpy(ip6_out, ip6, 16);
+        if (ip_out) *ip_out = 0;
+        if (is_ipv6_out) *is_ipv6_out = true;
+    } else {
+        uint32_t ip4 = 0;
+        if (!parse_ipv4_literal(host, host_len, &ip4)) return false;
+        if (ip_out) *ip_out = ip4;
+        if (is_ipv6_out) *is_ipv6_out = false;
+    }
+    if (port_out) *port_out = (uint16_t)port;
+    return true;
+}
+
+/* Preferred DERP region advertised to the control plane. Resolve the
+ * server-assigned home region against the parsed DERPMap (skip avoided and
+ * non-DERP regions); if the server home region is missing from the map, use
+ * the first usable region it actually handed out instead of a hardcoded id. */
+static uint16_t preferred_derp_region(const microlink_t *ml) {
+    uint16_t preferred = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+    ml_derp_choice_t choice;
+    if (ml->derp_region_count > 0 &&
+        ml_derp_select_region(ml->derp_regions, ml->derp_region_count,
+                              preferred, false, &choice)) {
+        return choice.region_id;
+    }
+    return preferred;
 }
 
 /* Hostinfo, sent in RegisterRequest and every MapRequest. The control plane
@@ -1070,7 +1179,7 @@ static void add_hostinfo(microlink_t *ml, cJSON *root) {
 
     cJSON *netinfo = cJSON_CreateObject();
     if (netinfo) {
-        cJSON_AddNumberToObject(netinfo, "PreferredDERP", ML_DERP_REGION);
+        cJSON_AddNumberToObject(netinfo, "PreferredDERP", preferred_derp_region(ml));
         if (ml->stun_nat_checked) {
             cJSON_AddBoolToObject(netinfo, "MappingVariesByDestIP", ml->nat_mapping_varies);
         }
@@ -1409,23 +1518,24 @@ static int do_register(microlink_t *ml, ml_noise_state_t *noise) {
         set_auth_url(ml, NULL);
     }
 
-    /* Extract our VPN IP from Node.Addresses */
+    /* Extract our VPN IP(s) from Node.Addresses (scan all entries: IPv6 may
+     * be listed before IPv4, or be the only family assigned). */
     cJSON *node = cJSON_GetObjectItem(resp_json, "Node");
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
-            cJSON *first = cJSON_GetArrayItem(addresses, 0);
-            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    char ip_str[16];
-                    microlink_ip_to_str(ml->vpn_ip, ip_str);
-                    ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
-                }
-            }
+        uint32_t vpn_ip = 0;
+        uint8_t vpn_ip6[16];
+        bool has_v4 = false, has_v6 = false;
+        parse_addresses(addresses, &vpn_ip, vpn_ip6, &has_v4, &has_v6);
+        if (has_v4) {
+            ml->vpn_ip = vpn_ip;
+            char ip_str[16];
+            microlink_ip_to_str(ml->vpn_ip, ip_str);
+            ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+        }
+        if (has_v6) {
+            memcpy(ml->vpn_ip6, vpn_ip6, 16);
+            ml->has_vpn_ip6 = true;
         }
         /* Parse self-node DERP region — try modern HomeDERP (int) first,
          * then fall back to legacy DERP string (format: "127.3.3.40:REGION") */
@@ -1569,19 +1679,15 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             update->disco_valid = parse_key32(hex, update->disco_key);
         }
 
-        /* VPN IP from Addresses */
+        /* VPN IPs from Addresses (scan every entry, both families) */
         cJSON *addresses = cJSON_GetObjectItem(peer, "Addresses");
-        if (addresses) update->has_ip6 = addresses_ip6(addresses, update->vpn_ip6);
-        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
-            cJSON *first = cJSON_GetArrayItem(addresses, 0);
-            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
-            if (addr) {
-                unsigned a, b, c, d;
-                /* Handle CIDR notation (e.g., "100.64.1.2/32") */
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    update->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                }
-            }
+        if (addresses) {
+            update->addresses_valid = true;
+            bool has_v4 = false, has_v6 = false;
+            parse_addresses(addresses, &update->vpn_ip, update->vpn_ip6,
+                            &has_v4, &has_v6);
+            update->has_ip6 = has_v6;
+            if (!has_v4) update->vpn_ip = 0;
         }
 
         /* Online is the control plane's own liveness view. A full peer record
@@ -1605,7 +1711,7 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             }
         }
 
-        /* Endpoints */
+        /* Endpoints (IPv4 and bracketed IPv6) */
         cJSON *endpoints = cJSON_GetObjectItem(peer, "Endpoints");
         if (endpoints) {
             int ep_count = 0;
@@ -1613,13 +1719,16 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             cJSON_ArrayForEach(ep, endpoints) {
                 if (ep_count >= ML_MAX_ENDPOINTS) break;
                 if (cJSON_IsString(ep) && ep->valuestring) {
-                    unsigned ea, eb, ec, ed, eport;
-                    if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
-                               &ea, &eb, &ec, &ed, &eport) == 5) {
-                        update->endpoints[ep_count].ip =
-                            (ea << 24) | (eb << 16) | (ec << 8) | ed;
-                        update->endpoints[ep_count].port = (uint16_t)eport;
-                        update->endpoints[ep_count].is_ipv6 = false;
+                    uint32_t ep_ip = 0;
+                    uint16_t ep_port = 0;
+                    bool ep_v6 = false;
+                    uint8_t ep_ip6[16];
+                    if (parse_endpoint_text(ep->valuestring, &ep_ip, ep_ip6,
+                                            &ep_port, &ep_v6)) {
+                        update->endpoints[ep_count].ip = ep_ip;
+                        if (ep_v6) memcpy(update->endpoints[ep_count].ip6, ep_ip6, 16);
+                        update->endpoints[ep_count].port = ep_port;
+                        update->endpoints[ep_count].is_ipv6 = ep_v6;
                         ep_count++;
                     }
                 }
@@ -1627,8 +1736,16 @@ static void parse_peers_from_map_response(microlink_t *ml, cJSON *root) {
             update->endpoint_count = ep_count;
         }
 
-        char ip_str[16];
-        microlink_ip_to_str(update->vpn_ip, ip_str);
+        char ip_str[46];
+        if (update->vpn_ip != 0) {
+            char ip4_str[16];
+            microlink_ip_to_str(update->vpn_ip, ip4_str);
+            strlcpy(ip_str, ip4_str, sizeof(ip_str));
+        } else if (update->has_ip6) {
+            inet_ntop(AF_INET6, update->vpn_ip6, ip_str, sizeof(ip_str));
+        } else {
+            strlcpy(ip_str, "none", sizeof(ip_str));
+        }
         ESP_LOGI(TAG, "  Peer: %s (%s) derp=%d eps=%d",
                  update->hostname, ip_str, update->derp_region, update->endpoint_count);
 
@@ -1763,6 +1880,17 @@ check_removed:
                         }
                     }
 
+                    /* Parse addresses if present (patch may omit them) */
+                    cJSON *paddresses = cJSON_GetObjectItem(patch, "Addresses");
+                    if (paddresses) {
+                        update->addresses_valid = true;
+                        bool has_v4 = false, has_v6 = false;
+                        parse_addresses(paddresses, &update->vpn_ip, update->vpn_ip6,
+                                        &has_v4, &has_v6);
+                        update->has_ip6 = has_v6;
+                        if (!has_v4) update->vpn_ip = 0;
+                    }
+
                     /* Parse endpoints if present */
                     cJSON *endpoints = cJSON_GetObjectItem(patch, "Endpoints");
                     if (endpoints) {
@@ -1771,13 +1899,16 @@ check_removed:
                         cJSON_ArrayForEach(ep, endpoints) {
                             if (ep_count >= ML_MAX_ENDPOINTS) break;
                             if (cJSON_IsString(ep) && ep->valuestring) {
-                                unsigned ea, eb, ec, ed, eport;
-                                if (sscanf(ep->valuestring, "%u.%u.%u.%u:%u",
-                                           &ea, &eb, &ec, &ed, &eport) == 5) {
-                                    update->endpoints[ep_count].ip =
-                                        (ea << 24) | (eb << 16) | (ec << 8) | ed;
-                                    update->endpoints[ep_count].port = (uint16_t)eport;
-                                    update->endpoints[ep_count].is_ipv6 = false;
+                                uint32_t ep_ip = 0;
+                                uint16_t ep_port = 0;
+                                bool ep_v6 = false;
+                                uint8_t ep_ip6[16];
+                                if (parse_endpoint_text(ep->valuestring, &ep_ip, ep_ip6,
+                                                        &ep_port, &ep_v6)) {
+                                    update->endpoints[ep_count].ip = ep_ip;
+                                    if (ep_v6) memcpy(update->endpoints[ep_count].ip6, ep_ip6, 16);
+                                    update->endpoints[ep_count].port = ep_port;
+                                    update->endpoints[ep_count].is_ipv6 = ep_v6;
                                     ep_count++;
                                 }
                             }
@@ -1993,21 +2124,26 @@ static void parse_self_node_from_map(microlink_t *ml, cJSON *map_json) {
         ml->self_user_valid = true;
     }
 
-    /* Extract VPN IP if not already set */
-    if (ml->vpn_ip == 0) {
-        cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
-            cJSON *first = cJSON_GetArrayItem(addresses, 0);
-            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    ml->vpn_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    char ip_str[16];
-                    microlink_ip_to_str(ml->vpn_ip, ip_str);
-                    ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
-                }
+    /* Extract VPN IP(s) from Addresses (always parse IPv6 too, even when the
+     * IPv4 address was already known: IPv6 may be assigned/listed later). */
+    cJSON *self_addresses = cJSON_GetObjectItem(node, "Addresses");
+    if (self_addresses) {
+        uint32_t vpn_ip = 0;
+        uint8_t vpn_ip6[16];
+        bool has_v4 = false, has_v6 = false;
+        parse_addresses(self_addresses, &vpn_ip, vpn_ip6, &has_v4, &has_v6);
+        if (has_v4 && ml->vpn_ip == 0) {
+            ml->vpn_ip = vpn_ip;
+            char ip_str[16];
+            microlink_ip_to_str(ml->vpn_ip, ip_str);
+            ESP_LOGI(TAG, "Our VPN IP: %s", ip_str);
+        }
+        if (has_v6 && (!ml->has_vpn_ip6 || memcmp(ml->vpn_ip6, vpn_ip6, 16) != 0)) {
+            memcpy(ml->vpn_ip6, vpn_ip6, 16);
+            ml->has_vpn_ip6 = true;
+            char ip6_str[46];
+            if (inet_ntop(AF_INET6, vpn_ip6, ip6_str, sizeof(ip6_str))) {
+                ESP_LOGI(TAG, "Our VPN IPv6: %s", ip6_str);
             }
         }
     }
@@ -2165,6 +2301,23 @@ static void parse_derp_map_from_map(microlink_t *ml, cJSON *map_json) {
         ml->derp_region_count++;
     }
     ESP_LOGI(TAG, "DERPMap: parsed %d regions", ml->derp_region_count);
+    ml_derp_choice_t choice;
+    if (ml->derp_region_count > 0 &&
+        ml_derp_select_region(ml->derp_regions, ml->derp_region_count,
+                              ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION,
+                              false, &choice)) {
+        uint16_t preferred = ml->derp_home_region ? ml->derp_home_region : ML_DERP_REGION;
+        if (choice.region_id != preferred) {
+            ESP_LOGI(TAG, "DERPMap: Home DERP region %u not usable/present; selecting region %u",
+                     preferred, choice.region_id);
+            /* Version >= 68 control planes ignore Hostinfo in Stream=true
+             * MapRequests. Queue a non-streaming Hostinfo update so the server
+             * updates Node.HomeDERP to the region we can actually reach. Do
+             * not queue it when the server already agrees, or every netmap
+             * refresh would trigger another Hostinfo echo. */
+            ml->coord_st.hostinfo_update_pending = true;
+        }
+    }
 }
 
 /* MapResponse bodies are a 4-byte length (little-endian; big-endian also
@@ -2644,23 +2797,23 @@ static void lp_handle_message(microlink_t *ml, const char *json, size_t len) {
     log_map_health(update_json);
     parse_self_node_from_map(ml, update_json);
 
-    /* Update VPN IP if present */
+    /* Update VPN IP(s) if present */
     cJSON *node = cJSON_GetObjectItem(update_json, "Node");
     if (node) {
         cJSON *addresses = cJSON_GetObjectItem(node, "Addresses");
-        if (addresses && addresses_ip6(addresses, ml->vpn_ip6)) ml->has_vpn_ip6 = true;
-        if (addresses && cJSON_IsArray(addresses) && cJSON_GetArraySize(addresses) > 0) {
-            cJSON *first = cJSON_GetArrayItem(addresses, 0);
-            const char *addr = (first && cJSON_IsString(first)) ? first->valuestring : NULL;
-            if (addr) {
-                unsigned a, b, c, d;
-                if (sscanf(addr, "%u.%u.%u.%u", &a, &b, &c, &d) == 4) {
-                    uint32_t new_ip = (a << 24) | (b << 16) | (c << 8) | d;
-                    if (new_ip != ml->vpn_ip) {
-                        ml->vpn_ip = new_ip;
-                        ESP_LOGI(TAG, "VPN IP updated via long-poll");
-                    }
-                }
+        if (addresses) {
+            uint32_t new_ip = 0;
+            uint8_t new_ip6[16];
+            bool has_v4 = false, has_v6 = false;
+            parse_addresses(addresses, &new_ip, new_ip6, &has_v4, &has_v6);
+            if (has_v4 && new_ip != ml->vpn_ip) {
+                ml->vpn_ip = new_ip;
+                ESP_LOGI(TAG, "VPN IP updated via long-poll");
+            }
+            if (has_v6 && (!ml->has_vpn_ip6 || memcmp(ml->vpn_ip6, new_ip6, 16) != 0)) {
+                memcpy(ml->vpn_ip6, new_ip6, 16);
+                ml->has_vpn_ip6 = true;
+                ESP_LOGI(TAG, "VPN IPv6 updated via long-poll");
             }
         }
     }
@@ -3002,18 +3155,19 @@ static int do_read_initial_netmap(microlink_t *ml, ml_noise_state_t *noise) {
     return 0;
 }
 
-/* Send a "lite" endpoint update to the control plane.
- * This is a non-streaming MapRequest (Stream=false, OmitPeers=true) that
- * only updates our endpoints and hostinfo. Required because Version >= 68
- * means the control plane IGNORES Endpoints in streaming (Stream=true)
- * MapRequests. The reference client uses a dedicated "updateRoutine" for this.
+/* Send a "lite" control-plane update (non-streaming MapRequest with
+ * Stream=false and OmitPeers=true). Version >= 68 control planes ignore
+ * Endpoints and Hostinfo in Stream=true MapRequests, so endpoint changes and
+ * the post-DERPMap PreferredDERP update need this separate request. The
+ * reference client uses a dedicated "updateRoutine" for this.
  *
- * Uses H2 stream 7. Response body is discarded (only HTTP status matters).
- * Returns 0 on success, -1 on send failure. */
-static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
-    if (ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
+ * Uses an incrementing odd H2 stream id (>= 7). Response body is discarded;
+ * only the HTTP status matters. Returns 0 on success, -1 on send failure. */
+static int do_send_map_update(microlink_t *ml, ml_noise_state_t *noise,
+                              bool include_endpoints, bool require_endpoints) {
+    if (require_endpoints && ml->stun_public_ip == 0 && !ml->stun_has_ipv6) {
         ESP_LOGD(TAG, "No STUN endpoints yet, skipping endpoint update");
-        return 0;  /* Nothing to send */
+        return 0;
     }
 
     cJSON *root = cJSON_CreateObject();
@@ -3030,30 +3184,32 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
     snprintf(key_str, sizeof(key_str), "discokey:%s", key_hex);
     cJSON_AddStringToObject(root, "DiscoKey", key_str);
 
-    /* Stream=false so control plane PROCESSES our endpoints (Version >= 68) */
+    /* Stream=false so control plane PROCESSES Hostinfo/Endpoints (Version >= 68) */
     cJSON_AddBoolToObject(root, "Stream", false);
     cJSON_AddBoolToObject(root, "KeepAlive", true);
-    /* OmitPeers=true — we don't need peers back, just updating our endpoints */
+    /* OmitPeers=true — we don't need peers back, just updating our data */
     cJSON_AddBoolToObject(root, "OmitPeers", true);
     cJSON_AddStringToObject(root, "Compress", "");
 
-    /* Hostinfo (required — control plane reads NetInfo from here) */
+    /* Hostinfo (required — control plane reads NetInfo.PreferredDERP here) */
     add_hostinfo(ml, root);
 
-    /* Endpoints + EndpointTypes */
-    int ep_count = add_endpoints_to_json(ml, root);
+    int ep_count = 0;
+    if (include_endpoints) {
+        ep_count = add_endpoints_to_json(ml, root);
+    }
 
     char *json_str = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!json_str) return -1;
 
     size_t json_len = strlen(json_str);
-    ESP_LOGI(TAG, "Endpoint update: %d bytes, %d endpoints (Stream=false, OmitPeers=true)",
-             (int)json_len, ep_count);
+    ESP_LOGI(TAG, "%s update: %d bytes, %d endpoints (Stream=false, OmitPeers=true)",
+             include_endpoints ? "Endpoint" : "Hostinfo", (int)json_len, ep_count);
 
     /* Use incrementing odd stream IDs (H2 client-initiated = odd).
      * Streams 1, 3, 5 are used by register, fetch peers, and long-poll.
-     * Start at 7, increment by 2 for each endpoint update.
+     * Start at 7, increment by 2 for each update.
      * Reset to 7 on reconnect (h2_next_stream_id initialized in connect). */
     if (ml->h2_next_stream_id < 7) ml->h2_next_stream_id = 7;
     uint32_t sid = ml->h2_next_stream_id;
@@ -3079,16 +3235,27 @@ static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
 
     if (noise_send(ml, noise, h2_buf, h2_pos) < 0) {
         free(h2_buf);
-        ESP_LOGE(TAG, "Failed to send endpoint update");
+        ESP_LOGE(TAG, "Failed to send control-plane update");
         return -1;
     }
     free(h2_buf);
 
-    ESP_LOGD(TAG, "Endpoint update sent on H2 stream %lu", (unsigned long)sid);
+    /* Any control update carries the current Hostinfo, so it satisfies a
+     * pending post-DERPMap PreferredDERP refresh too. */
+    ml->coord_st.hostinfo_update_pending = false;
+    ESP_LOGD(TAG, "Control update sent on H2 stream %lu", (unsigned long)sid);
     /* Response body is discarded — server may send empty response or
      * we'll consume it in the next poll_map_update() iteration.
      * Only the HTTP status code matters (200 = success). */
     return 0;
+}
+
+static int do_send_endpoint_update(microlink_t *ml, ml_noise_state_t *noise) {
+    return do_send_map_update(ml, noise, true, true);
+}
+
+static int do_send_hostinfo_update(microlink_t *ml, ml_noise_state_t *noise) {
+    return do_send_map_update(ml, noise, false, false);
 }
 
 static int poll_map_update(microlink_t *ml, ml_noise_state_t *noise) {
@@ -3391,6 +3558,13 @@ void ml_coord_task(void *arg) {
              * (STUN runs concurrently and may have results by now.) */
             if (ml->stun_public_ip != 0 || ml->stun_has_ipv6) {
                 do_send_endpoint_update(ml, &noise);
+            } else if (ml->coord_st.hostinfo_update_pending) {
+                do_send_hostinfo_update(ml, &noise);
+            }
+            /* A DERPMap parsed by the initial fetch still needs its Hostinfo
+             * update even when STUN has not produced endpoints yet. */
+            if (ml->coord_st.hostinfo_update_pending) {
+                do_send_hostinfo_update(ml, &noise);
             }
 
             /* Send initial HTTP/2 PING immediately to keep connection active
@@ -3658,6 +3832,14 @@ void ml_coord_task(void *arg) {
                     ESP_LOGW(TAG, "Long-poll connection lost");
                     state = COORD_RECONNECTING;
                     break;
+                }
+
+                /* A long-poll DERPMap update changed the reachable preferred
+                 * DERP region: push Hostinfo on a non-streaming stream. */
+                if (ml->coord_st.hostinfo_update_pending) {
+                    if (do_send_hostinfo_update(ml, &noise) < 0) {
+                        ESP_LOGW(TAG, "Failed to send Hostinfo update after DERPMap change");
+                    }
                 }
 
                 /* No extra sleep: poll_map_update() already blocked in select() */

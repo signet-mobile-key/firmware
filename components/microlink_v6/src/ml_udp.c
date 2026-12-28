@@ -64,14 +64,18 @@ static const char *TAG = "ml_udp";
  * ========================================================================== */
 
 typedef struct {
+    bool src_is_ipv6;
     uint32_t src_ip;
+    uint8_t src_ip6[16];
     uint16_t src_port;
     uint16_t len;
     uint8_t data[UDP_MAX_PKT_SIZE];
 } udp_rx_pkt_t;
 
 typedef struct {
+    bool is_ipv6;
     uint32_t ip;
+    uint8_t ip6[16];
     uint64_t last_ms;       /* 0 = never triggered */
 } udp_hs_slot_t;
 
@@ -99,6 +103,7 @@ struct microlink_udp_socket {
      * call of the previous callback has finished. */
     SemaphoreHandle_t cb_lock;
     microlink_udp_rx_cb_t rx_cb;
+    microlink_udp_rx_addr_cb_t rx_addr_cb;
     void *rx_cb_data;
 
     /* Dedicated RX task and shutdown handshake */
@@ -128,12 +133,47 @@ static void ip_to_lwip(uint32_t ml_ip, ip_addr_t *out) {
 }
 
 static uint32_t lwip_to_ip(const ip_addr_t *addr) {
-    if (addr->type != IPADDR_TYPE_V4) return 0;
+    if (!addr || addr->type != IPADDR_TYPE_V4) return 0;
     uint32_t ip = ip4_addr_get_u32(&addr->u_addr.ip4);
     return ((ip & 0xFF) << 24) |
            (((ip >> 8) & 0xFF) << 16) |
            (((ip >> 16) & 0xFF) << 8) |
            ((ip >> 24) & 0xFF);
+}
+
+#if LWIP_IPV6
+static void ip6_to_lwip(const uint8_t ip6[16], ip_addr_t *out) {
+    memset(out, 0, sizeof(*out));
+    IP_SET_TYPE_VAL(*out, IPADDR_TYPE_V6);
+    memcpy(ip_2_ip6(out)->addr, ip6, 16);
+}
+#endif
+
+/* Decode a lwIP source address into the packet metadata. IPv4-mapped IPv6
+ * addresses are normalised to IPv4 so legacy callers keep working. */
+static void lwip_to_source(const ip_addr_t *addr, bool *is_ipv6,
+                           uint32_t *ip4_out, uint8_t ip6_out[16]) {
+    *is_ipv6 = false;
+    *ip4_out = 0;
+    memset(ip6_out, 0, 16);
+    if (!addr) return;
+#if LWIP_IPV6
+    if (IP_IS_V6(addr)) {
+        const uint8_t *a = (const uint8_t *)ip_2_ip6(addr)->addr;
+        static const uint8_t mapped_prefix[12] = {
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff
+        };
+        if (memcmp(a, mapped_prefix, sizeof(mapped_prefix)) == 0) {
+            *ip4_out = ((uint32_t)a[12] << 24) | ((uint32_t)a[13] << 16) |
+                       ((uint32_t)a[14] << 8) | (uint32_t)a[15];
+            return;
+        }
+        memcpy(ip6_out, a, 16);
+        *is_ipv6 = true;
+        return;
+    }
+#endif
+    *ip4_out = lwip_to_ip(addr);
 }
 
 /* Run fn(arg) on tcpip_thread and return its result. tcpip_api_call() takes
@@ -205,7 +245,7 @@ static void udp_recv_cb(void *arg, struct udp_pcb *pcb, struct pbuf *p,
         return;
     }
 
-    pkt->src_ip = lwip_to_ip(addr);
+    lwip_to_source(addr, &pkt->src_is_ipv6, &pkt->src_ip, pkt->src_ip6);
     pkt->src_port = port;
     pkt->len = (p->tot_len > UDP_MAX_PKT_SIZE) ? UDP_MAX_PKT_SIZE : p->tot_len;
     pbuf_copy_partial(p, pkt->data, pkt->len, 0);
@@ -234,7 +274,7 @@ static void udp_rx_task(void *arg) {
 
         for (;;) {
             xSemaphoreTakeRecursive(sock->cb_lock, portMAX_DELAY);
-            if (sock->rx_stop || !sock->rx_cb) {
+            if (sock->rx_stop || (!sock->rx_cb && !sock->rx_addr_cb)) {
                 /* Stopping, or no callback: leave packets for
                  * microlink_udp_recv() */
                 xSemaphoreGiveRecursive(sock->cb_lock);
@@ -250,8 +290,14 @@ static void udp_rx_task(void *arg) {
                 xSemaphoreGiveRecursive(sock->cb_lock);
                 continue;
             }
-            sock->rx_cb(sock, pkt->src_ip, pkt->src_port,
-                        pkt->data, pkt->len, sock->rx_cb_data);
+            if (sock->rx_addr_cb) {
+                sock->rx_addr_cb(sock, pkt->src_is_ipv6, pkt->src_ip,
+                                 pkt->src_ip6, pkt->src_port,
+                                 pkt->data, pkt->len, sock->rx_cb_data);
+            } else {
+                sock->rx_cb(sock, pkt->src_ip, pkt->src_port,
+                            pkt->data, pkt->len, sock->rx_cb_data);
+            }
             xQueueSend(sock->free_q, &pkt, 0);
             xSemaphoreGiveRecursive(sock->cb_lock);
         }
@@ -287,7 +333,14 @@ static err_t udp_open_in_tcpip(void *arg) {
     microlink_udp_socket_t *sock = a->sock;
     microlink_t *ml = sock->ml;
 
+#if LWIP_IPV6
+    /* Dual-stack PCB: IPv4-only, IPv6-only and dual-stack tailnets can all
+     * use the same socket. Source addresses are selected from the WG netif
+     * (and its assigned tailnet address family). */
+    struct udp_pcb *pcb = udp_new_ip_type(IPADDR_TYPE_ANY);
+#else
     struct udp_pcb *pcb = udp_new();
+#endif
     if (!pcb) return ERR_MEM;
 
     /* Bind to WG netif */
@@ -295,10 +348,16 @@ static err_t udp_open_in_tcpip(void *arg) {
         udp_bind_netif(pcb, (struct netif *)ml->wg_netif);
     }
 
-    /* Bind to VPN IP + port */
+    /* Bind to any address of the WG netif on the requested port. Binding a
+     * concrete IPv4 address would reject IPv6 sends and leave IPv6-only
+     * tailnets unable to select a source address. */
+#if LWIP_IPV6
+    err_t err = udp_bind(pcb, IP_ANY_TYPE, a->local_port);
+#else
     ip_addr_t local_ip;
     ip_to_lwip(ml->vpn_ip, &local_ip);
     err_t err = udp_bind(pcb, &local_ip, a->local_port);
+#endif
     if (err != ERR_OK) {
         udp_remove(pcb);
         return err;
@@ -343,8 +402,9 @@ static err_t udp_send_in_tcpip(void *arg) {
     return err;
 }
 
-/* True if a handshake retrigger toward dest_ip is due for this socket */
-static bool udp_hs_retrigger_due(microlink_udp_socket_t *sock, uint32_t dest_ip) {
+/* True if a handshake retrigger toward dest is due for this socket */
+static bool udp_hs_retrigger_due(microlink_udp_socket_t *sock, uint32_t dest_ip,
+                                 const uint8_t dest_ip6[16], bool is_ipv6) {
     uint64_t now = ml_get_time_ms();
     bool due = false;
 
@@ -352,7 +412,11 @@ static bool udp_hs_retrigger_due(microlink_udp_socket_t *sock, uint32_t dest_ip)
     udp_hs_slot_t *slot = NULL;
     udp_hs_slot_t *oldest = &sock->hs_slots[0];
     for (int i = 0; i < UDP_HS_SLOTS; i++) {
-        if (sock->hs_slots[i].ip == dest_ip) {
+        bool match = sock->hs_slots[i].is_ipv6 == is_ipv6 &&
+                     (is_ipv6
+                          ? memcmp(sock->hs_slots[i].ip6, dest_ip6, 16) == 0
+                          : sock->hs_slots[i].ip == dest_ip);
+        if (match) {
             slot = &sock->hs_slots[i];
             break;
         }
@@ -362,7 +426,10 @@ static bool udp_hs_retrigger_due(microlink_udp_socket_t *sock, uint32_t dest_ip)
     }
     if (!slot) {
         slot = oldest;
-        slot->ip = dest_ip;
+        slot->is_ipv6 = is_ipv6;
+        slot->ip = is_ipv6 ? 0 : dest_ip;
+        memset(slot->ip6, 0, sizeof(slot->ip6));
+        if (is_ipv6) memcpy(slot->ip6, dest_ip6, 16);
         slot->last_ms = 0;
     }
     if (slot->last_ms == 0 || now - slot->last_ms > UDP_HS_RETRIGGER_MS) {
@@ -433,9 +500,34 @@ microlink_udp_socket_t *microlink_udp_create(microlink_t *ml, uint16_t local_por
         return NULL;
     }
 
-    char ip_buf[16];
-    microlink_ip_to_str(ml->vpn_ip, ip_buf);
-    ESP_LOGI(TAG, "UDP socket: %s:%u", ip_buf, sock->local_port);
+    char ip_buf[64];
+    if (ml->vpn_ip != 0) {
+        char ip4_buf[16];
+        microlink_ip_to_str(ml->vpn_ip, ip4_buf);
+        strlcpy(ip_buf, ip4_buf, sizeof(ip_buf));
+#if LWIP_IPV6
+        if (ml->has_vpn_ip6) {
+            char ip6_buf[46];
+            ip6_addr_t a6;
+            memcpy(a6.addr, ml->vpn_ip6, 16);
+            ip6addr_ntoa_r(&a6, ip6_buf, sizeof(ip6_buf));
+            size_t used = strlen(ip_buf);
+            snprintf(ip_buf + used, sizeof(ip_buf) - used, ",%s", ip6_buf);
+        }
+#endif
+    } else {
+#if LWIP_IPV6
+        if (ml->has_vpn_ip6) {
+            ip6_addr_t a6;
+            memcpy(a6.addr, ml->vpn_ip6, 16);
+            ip6addr_ntoa_r(&a6, ip_buf, sizeof(ip_buf));
+        } else
+#endif
+        {
+            strlcpy(ip_buf, "none", sizeof(ip_buf));
+        }
+    }
+    ESP_LOGI(TAG, "UDP socket (dual-stack): %s:%u", ip_buf, sock->local_port);
 
     /* Trigger CallMeMaybe to all peers for WG handshake establishment.
      * Runs (paced) on the wg_mgr task, which owns the peer table. */
@@ -480,6 +572,7 @@ void microlink_udp_close(microlink_udp_socket_t *sock) {
              * are that callback), then make sure it can't be called again. */
             if (xSemaphoreTakeRecursive(sock->cb_lock, pdMS_TO_TICKS(UDP_CLOSE_JOIN_MS)) == pdTRUE) {
                 sock->rx_cb = NULL;
+                sock->rx_addr_cb = NULL;
                 sock->rx_cb_data = NULL;
                 xSemaphoreGiveRecursive(sock->cb_lock);
             } else {
@@ -530,16 +623,28 @@ void microlink_udp_close(microlink_udp_socket_t *sock) {
     ESP_LOGI(TAG, "UDP socket closed");
 }
 
-esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
-                              uint16_t dest_port, const void *data, size_t len) {
+static esp_err_t udp_send_common(microlink_udp_socket_t *sock,
+                                  uint32_t dest_ip, const uint8_t dest_ip6[16],
+                                  bool is_ipv6, uint16_t dest_port,
+                                  const void *data, size_t len) {
     if (!sock || !data || len == 0) return ESP_ERR_INVALID_ARG;
     if (len > UDP_MAX_PKT_SIZE) return ESP_ERR_INVALID_SIZE;
+    if (is_ipv6 && !dest_ip6) return ESP_ERR_INVALID_ARG;
     if (!udp_api_enter(sock)) return ESP_ERR_INVALID_STATE;
 
     udp_send_args_t send_args = {
         .sock = sock, .dest_port = dest_port, .data = data, .len = len,
     };
-    ip_to_lwip(dest_ip, &send_args.dest);
+    if (is_ipv6) {
+#if LWIP_IPV6
+        ip6_to_lwip(dest_ip6, &send_args.dest);
+#else
+        udp_api_leave(sock);
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+    } else {
+        ip_to_lwip(dest_ip, &send_args.dest);
+    }
 
     esp_err_t ret = ESP_OK;
     err_t err = udp_tcpip_call(udp_send_in_tcpip, &send_args);
@@ -552,8 +657,10 @@ esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
          * and destination: without this, high-frequency heartbeats each
          * trigger a full WG handshake initiation + CallMeMaybe, flooding the
          * DERP TX queue. The work runs on the wg_mgr task. */
-        if (sock->ml && udp_hs_retrigger_due(sock, dest_ip)) {
-            ml_wg_mgr_post_request(sock->ml, ML_PEER_REQ_HANDSHAKE, dest_ip);
+        if (sock->ml && udp_hs_retrigger_due(sock, dest_ip, dest_ip6, is_ipv6)) {
+            ml_wg_mgr_post_request_addr(sock->ml, ML_PEER_REQ_HANDSHAKE,
+                                         is_ipv6 ? 0 : dest_ip,
+                                         is_ipv6 ? dest_ip6 : NULL, is_ipv6);
         }
         ret = ESP_FAIL;
     }
@@ -562,9 +669,25 @@ esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
     return ret;
 }
 
-esp_err_t microlink_udp_recv(microlink_udp_socket_t *sock, uint32_t *src_ip,
-                              uint16_t *src_port, void *buffer, size_t *len,
-                              uint32_t timeout_ms) {
+esp_err_t microlink_udp_send(microlink_udp_socket_t *sock, uint32_t dest_ip,
+                              uint16_t dest_port, const void *data, size_t len) {
+    if (!sock || dest_ip == 0) return ESP_ERR_INVALID_ARG;
+    return udp_send_common(sock, dest_ip, NULL, false, dest_port, data, len);
+}
+
+esp_err_t microlink_udp_send_ip6(microlink_udp_socket_t *sock,
+                                  const uint8_t dest_ip6[16], uint16_t dest_port,
+                                  const void *data, size_t len) {
+    if (!sock || !dest_ip6 || !ml_addr_usable_v6(dest_ip6)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    return udp_send_common(sock, 0, dest_ip6, true, dest_port, data, len);
+}
+
+static esp_err_t udp_recv_common(microlink_udp_socket_t *sock,
+                                  bool *src_is_ipv6, uint32_t *src_ip,
+                                  uint8_t src_ip6[16], uint16_t *src_port,
+                                  void *buffer, size_t *len, uint32_t timeout_ms) {
     if (!sock || !buffer || !len || *len == 0) return ESP_ERR_INVALID_ARG;
     if (!udp_api_enter(sock)) return ESP_ERR_INVALID_STATE;
 
@@ -584,15 +707,37 @@ esp_err_t microlink_udp_recv(microlink_udp_socket_t *sock, uint32_t *src_ip,
     size_t copy = (pkt->len < *len) ? pkt->len : *len;
     memcpy(buffer, pkt->data, copy);
     *len = copy;
+    if (src_is_ipv6) *src_is_ipv6 = pkt->src_is_ipv6;
     if (src_ip) *src_ip = pkt->src_ip;
+    if (src_ip6) {
+        memcpy(src_ip6, pkt->src_is_ipv6 ? pkt->src_ip6 : (uint8_t[16]){0}, 16);
+    }
     if (src_port) *src_port = pkt->src_port;
     xQueueSend(sock->free_q, &pkt, 0);
     udp_api_leave(sock);
     return ESP_OK;
 }
 
-esp_err_t microlink_udp_set_rx_callback(microlink_udp_socket_t *sock,
-                                         microlink_udp_rx_cb_t cb, void *user_data) {
+esp_err_t microlink_udp_recv(microlink_udp_socket_t *sock, uint32_t *src_ip,
+                              uint16_t *src_port, void *buffer, size_t *len,
+                              uint32_t timeout_ms) {
+    return udp_recv_common(sock, NULL, src_ip, NULL, src_port, buffer, len,
+                           timeout_ms);
+}
+
+esp_err_t microlink_udp_recv_from(microlink_udp_socket_t *sock,
+                                   bool *src_is_ipv6, uint32_t *src_ip,
+                                   uint8_t src_ip6[16], uint16_t *src_port,
+                                   void *buffer, size_t *len,
+                                   uint32_t timeout_ms) {
+    return udp_recv_common(sock, src_is_ipv6, src_ip, src_ip6, src_port,
+                           buffer, len, timeout_ms);
+}
+
+static esp_err_t udp_set_rx_callback_common(microlink_udp_socket_t *sock,
+                                             microlink_udp_rx_cb_t cb,
+                                             microlink_udp_rx_addr_cb_t addr_cb,
+                                             void *user_data) {
     if (!sock) return ESP_ERR_INVALID_ARG;
     if (!udp_api_enter(sock)) return ESP_ERR_INVALID_STATE;
 
@@ -613,13 +758,25 @@ esp_err_t microlink_udp_set_rx_callback(microlink_udp_socket_t *sock,
         return ESP_ERR_INVALID_STATE;
     }
     sock->rx_cb = cb;
+    sock->rx_addr_cb = addr_cb;
     sock->rx_cb_data = user_data;
     xSemaphoreGiveRecursive(sock->cb_lock);
 
     /* Deliver anything that queued up while there was no callback */
-    if (cb) xTaskNotifyGive(sock->rx_task);
+    if (cb || addr_cb) xTaskNotifyGive(sock->rx_task);
     udp_api_leave(sock);
     return ESP_OK;
+}
+
+esp_err_t microlink_udp_set_rx_callback(microlink_udp_socket_t *sock,
+                                         microlink_udp_rx_cb_t cb, void *user_data) {
+    return udp_set_rx_callback_common(sock, cb, NULL, user_data);
+}
+
+esp_err_t microlink_udp_set_rx_callback_addr(microlink_udp_socket_t *sock,
+                                              microlink_udp_rx_addr_cb_t cb,
+                                              void *user_data) {
+    return udp_set_rx_callback_common(sock, NULL, cb, user_data);
 }
 
 uint16_t microlink_udp_get_local_port(const microlink_udp_socket_t *sock) {

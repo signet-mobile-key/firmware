@@ -75,7 +75,24 @@ button:disabled { opacity: .5; cursor: wait; }
 .actions button { flex: 1 1 180px; }
 .scan { list-style: none; padding: 0; margin: 8px 0 0; }
 .scan li { margin: 5px 0; }
-.scan button { width: 100%; text-align: left; display: flex; justify-content: space-between; background: #152a43; }
+.scan button { width: 100%; text-align: left; display: flex; justify-content: space-between; gap: 12px; background: #152a43; }
+.wifi-intro { flex: 1; margin: 0; }
+.wifi-actions { display: flex; flex-wrap: wrap; gap: 8px; flex: none; }
+.wifi-networks { display: grid; gap: 12px; margin-top: 12px; }
+.network-card {
+  border: 1px solid #314866; border-radius: 11px; padding: 12px;
+  background: rgba(9, 21, 36, .72);
+}
+.network-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.network-title { font-weight: 600; color: var(--cyan); }
+.network-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.network-buttons button { min-height: 34px; padding: 5px 9px; font-size: .82rem; }
+.network-card label { margin-top: 9px; }
+@media (max-width: 520px) {
+  .row.wifi-row { align-items: stretch; flex-direction: column; }
+  .wifi-actions { width: 100%; }
+  .wifi-actions button { flex: 1; }
+}
 .console-output {
   margin: 12px 0 0; padding: 12px; min-height: 160px; max-height: 360px;
   overflow: auto; border: 1px solid #39506c; border-radius: 9px;

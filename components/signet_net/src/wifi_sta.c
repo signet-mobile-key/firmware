@@ -9,6 +9,10 @@
 #include "esp_netif.h"
 #include "esp_wifi.h"
 #include "esp_wifi_default.h"
+#include "sdkconfig.h"
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+#include "esp_eap_client.h"
+#endif
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "signet_ui.h"
@@ -17,7 +21,6 @@
 #include "signet_ota_health.h"
 #include "signet_vpn.h"
 #include "signet_cert.h"
-#include "sdkconfig.h"
 
 #define WIFI_BIT_START BIT0
 #define WIFI_BIT_GOT_IP BIT1
@@ -132,6 +135,136 @@ static uint32_t now_ms(void)
     return (uint32_t)(esp_timer_get_time() / 1000ULL);
 }
 
+static bool network_is_enterprise(uint8_t security)
+{
+    return security == SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE ||
+           security == SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE;
+}
+
+static esp_err_t apply_network_config(const signet_wifi_network_t *net,
+                                      bool *eap_enabled)
+{
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+    if (*eap_enabled) {
+        esp_err_t derr = esp_wifi_sta_enterprise_disable();
+        if (derr != ESP_OK && derr != ESP_ERR_INVALID_STATE) {
+            return derr;
+        }
+        *eap_enabled = false;
+    }
+#else
+    (void)eap_enabled;
+#endif
+    if (!net) return ESP_ERR_INVALID_ARG;
+
+    wifi_config_t wc;
+    memset(&wc, 0, sizeof wc);
+    size_t ssid_len = strlen(net->ssid);
+    if (ssid_len > sizeof wc.sta.ssid) ssid_len = sizeof wc.sta.ssid;
+    memcpy(wc.sta.ssid, net->ssid, ssid_len);
+    wc.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+
+    bool enterprise = network_is_enterprise(net->security);
+    switch (net->security) {
+    case SIGNET_WIFI_SECURITY_OPEN:
+        wc.sta.threshold.authmode = WIFI_AUTH_OPEN;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = false;
+        break;
+    case SIGNET_WIFI_SECURITY_OWE:
+        wc.sta.threshold.authmode = WIFI_AUTH_OWE;
+        wc.sta.owe_enabled = 1;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = true;
+        break;
+    case SIGNET_WIFI_SECURITY_WPA2_PSK:
+        strlcpy((char *)wc.sta.password, net->password, sizeof wc.sta.password);
+        wc.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = false;
+        break;
+    case SIGNET_WIFI_SECURITY_WPA3_PSK:
+        strlcpy((char *)wc.sta.password, net->password, sizeof wc.sta.password);
+        wc.sta.threshold.authmode = WIFI_AUTH_WPA3_PSK;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = true;
+        break;
+    case SIGNET_WIFI_SECURITY_WPA2_ENTERPRISE:
+        wc.sta.threshold.authmode = WIFI_AUTH_WPA2_ENTERPRISE;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = false;
+        break;
+    case SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE:
+        wc.sta.threshold.authmode = WIFI_AUTH_WPA3_ENTERPRISE;
+        wc.sta.pmf_cfg.capable = true;
+        wc.sta.pmf_cfg.required = true;
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    esp_err_t err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err != ESP_OK) return err;
+
+    if (enterprise) {
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+        int id_len = (int)strlen(net->identity);
+        int pass_len = (int)strlen(net->password);
+        err = esp_eap_client_set_identity((const unsigned char *)net->identity, id_len);
+        if (err == ESP_OK) {
+            err = esp_eap_client_set_username((const unsigned char *)net->identity, id_len);
+        }
+        if (err == ESP_OK) {
+            err = esp_eap_client_set_password((const unsigned char *)net->password, pass_len);
+        }
+        if (err == ESP_OK) {
+            err = esp_eap_client_set_phase2_method(ESP_EAP_PHASE2_MSCHAPV2);
+        }
+        if (err == ESP_OK) {
+            err = esp_eap_client_set_eap_methods(ESP_EAP_TYPE_PEAP);
+        }
+        if (err == ESP_OK) {
+            err = esp_wifi_sta_enterprise_enable();
+        }
+        if (err != ESP_OK) return err;
+        *eap_enabled = true;
+#else
+        return ESP_ERR_NOT_SUPPORTED;
+#endif
+    }
+    return ESP_OK;
+}
+
+static void cleanup_enterprise(bool *eap_enabled)
+{
+#if CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT
+    if (eap_enabled && *eap_enabled) {
+        esp_err_t err = esp_wifi_sta_enterprise_disable();
+        if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "enterprise disable: %s", esp_err_to_name(err));
+        }
+        *eap_enabled = false;
+    }
+#else
+    (void)eap_enabled;
+#endif
+}
+
+static void schedule_next_network(unsigned *idx, unsigned *round_attempt,
+                                  unsigned count, uint32_t now, uint32_t *retry_at)
+{
+    unsigned next = (*idx + 1u) % count;
+    uint32_t delay;
+    if (next == 0) {
+        delay = signet_net_logic_backoff_ms(*round_attempt);
+        if (*round_attempt < 1000u) (*round_attempt)++;
+    } else {
+        delay = 1000u;
+    }
+    *idx = next;
+    *retry_at = now + delay;
+}
+
 static void sta_cleanup(bool wifi_started, bool destroy_netif)
 {
     signet_https_portal_stop();
@@ -158,11 +291,15 @@ static void station_task(void *arg)
     if (start_ms == 0) start_ms = now_ms();
     signet_recovery_t recovery;
     signet_recovery_init(&recovery, start_ms);
-    unsigned attempt = 0;
+    unsigned round_attempt = 0;
+    unsigned net_idx = 0;
     uint32_t retry_at = 0;
     bool retry_pending = false;
     bool recovery_triggered = false;
     bool connected = false;
+    bool connecting = false;
+    uint32_t attempt_deadline = 0;
+    bool eap_enabled = false;
     bool wifi_started = false;
     bool setup_coexist = signet_net_setup_active();
     bool owns_wifi = false;
@@ -216,21 +353,22 @@ static void station_task(void *arg)
     }
 
     esp_wifi_set_storage(WIFI_STORAGE_RAM);
-    wifi_config_t wc;
-    memset(&wc, 0, sizeof wc);
-    strlcpy((char *)wc.sta.ssid, s_cfg.wifi_ssid, sizeof wc.sta.ssid);
-    strlcpy((char *)wc.sta.password, s_cfg.wifi_password, sizeof wc.sta.password);
-    wc.sta.threshold.authmode = s_cfg.wifi_password[0] ? WIFI_AUTH_WPA2_PSK
-                                                       : WIFI_AUTH_OPEN;
-    wc.sta.pmf_cfg.capable = true;
-    wc.sta.pmf_cfg.required = false;
 
     /* A login probe runs alongside the captive setup AP, so preserve APSTA
      * and leave the already-started Wi-Fi driver/AP under the setup owner. */
     setup_coexist = signet_net_setup_active();
     err = esp_wifi_set_mode(setup_coexist ? WIFI_MODE_APSTA : WIFI_MODE_STA);
-    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_STA, &wc);
+    if (err == ESP_OK) {
+        ESP_LOGI(TAG, "trying Wi-Fi network %s (%s)", s_cfg.wifi_networks[0].ssid,
+                 signet_wifi_security_name(s_cfg.wifi_networks[0].security));
+        err = apply_network_config(&s_cfg.wifi_networks[0], &eap_enabled);
+    }
     if (err == ESP_OK && !setup_coexist) err = esp_wifi_start();
+    /* This device is wall/USB powered and must stay reachable for HTTP,
+     * Tailscale and OTA. Modem sleep delays inbound packets until the AP's
+     * DTIM beacon (observed 200-700 ms RTT at this site), which stalls TLS,
+     * DISCO/DERP and large OTA uploads. */
+    if (err == ESP_OK) err = esp_wifi_set_ps(WIFI_PS_NONE);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "starting station failed: %s", esp_err_to_name(err));
         goto fail;
@@ -251,6 +389,9 @@ static void station_task(void *arg)
 
     set_wifi_phase(SIGNET_WIFI_CONNECTING);
     publish_status();
+    connecting = true;
+    attempt_deadline = now_ms() + 10000u;
+    xEventGroupClearBits(s_events, WIFI_BIT_GOT_IP | WIFI_BIT_DISCONNECTED);
     err = esp_wifi_connect();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "first connect: %s", esp_err_to_name(err));
@@ -266,8 +407,10 @@ static void station_task(void *arg)
 
         if (bits & WIFI_BIT_GOT_IP) {
             connected = true;
+            connecting = false;
             retry_pending = false;
-            attempt = 0;
+            round_attempt = 0;
+            ESP_LOGI(TAG, "Wi-Fi connected to %s", s_cfg.wifi_networks[net_idx].ssid);
             if (!s_cfg.vpn_enabled) {
                 signet_recovery_on_progress(&recovery);
             }
@@ -295,25 +438,44 @@ static void station_task(void *arg)
 #endif
         }
 
+        bool connection_failed = false;
         if (bits & WIFI_BIT_DISCONNECTED) {
+            if (connected || connecting) {
+                connection_failed = true;
+            }
+        }
+        if (!connection_failed && !connected && connecting &&
+            (int32_t)(now - attempt_deadline) >= 0) {
+            connecting = false;
+            (void)esp_wifi_disconnect();
+            connection_failed = true;
+        }
+        if (connection_failed) {
             if (connected) {
 #if CONFIG_SIGNET_VPN_ENABLED
                 if (s_cfg.vpn_enabled) signet_vpn_stop();
 #endif
-                connected = false;
             }
-            if (recovery_triggered) continue;
-            if (!signet_net_setup_active() && signet_recovery_on_failure(&recovery, now)) {
-                recovery_triggered = true;
-                retry_pending = false;
-                ESP_LOGW(TAG, "60 s of Wi-Fi failures; requesting setup mode");
-                signet_boot_request_setup();
-            } else {
-                uint32_t delay = signet_net_logic_backoff_ms(attempt);
-                if (attempt < 1000) attempt++;
-                retry_at = now + delay;
-                retry_pending = true;
-                ESP_LOGW(TAG, "Wi-Fi disconnected; retrying in %u ms", (unsigned)delay);
+            connected = false;
+            connecting = false;
+            if (!recovery_triggered) {
+                if (!signet_net_setup_active() &&
+                    signet_recovery_on_failure(&recovery, now)) {
+                    recovery_triggered = true;
+                    retry_pending = false;
+                    ESP_LOGW(TAG, "60 s of Wi-Fi failures; requesting setup mode");
+                    signet_boot_request_setup();
+                } else {
+                    unsigned prev_idx = net_idx;
+                    schedule_next_network(&net_idx, &round_attempt, s_cfg.wifi_count,
+                                          now, &retry_at);
+                    retry_pending = true;
+                    ESP_LOGW(TAG, "Wi-Fi %s failed; trying %s (%s) in %u ms",
+                             s_cfg.wifi_networks[prev_idx].ssid,
+                             s_cfg.wifi_networks[net_idx].ssid,
+                             signet_wifi_security_name(s_cfg.wifi_networks[net_idx].security),
+                             (unsigned)(retry_at - now));
+                }
             }
             set_wifi_phase(SIGNET_WIFI_ERROR);
             set_vpn_phase(SIGNET_VPN_DISABLED);
@@ -344,12 +506,35 @@ static void station_task(void *arg)
         if (!connected && !recovery_triggered && retry_pending &&
             (int32_t)(now - retry_at) >= 0) {
             retry_pending = false;
-            set_wifi_phase(SIGNET_WIFI_CONNECTING);
-            publish_status();
-            esp_err_t cerr = esp_wifi_connect();
+            const signet_wifi_network_t *net = &s_cfg.wifi_networks[net_idx];
+            ESP_LOGI(TAG, "trying Wi-Fi network %s (%s)", net->ssid,
+                     signet_wifi_security_name(net->security));
+            esp_err_t cerr = apply_network_config(net, &eap_enabled);
+            if (cerr == ESP_OK) {
+                set_wifi_phase(SIGNET_WIFI_CONNECTING);
+                publish_status();
+                connecting = true;
+                attempt_deadline = now + 10000u;
+                xEventGroupClearBits(s_events, WIFI_BIT_GOT_IP | WIFI_BIT_DISCONNECTED);
+                cerr = esp_wifi_connect();
+            }
             if (cerr != ESP_OK) {
-                ESP_LOGW(TAG, "reconnect: %s", esp_err_to_name(cerr));
-                xEventGroupSetBits(s_events, WIFI_BIT_DISCONNECTED);
+                ESP_LOGW(TAG, "connect %s: %s", net->ssid, esp_err_to_name(cerr));
+                connecting = false;
+                if (!recovery_triggered) {
+                    unsigned prev_idx = net_idx;
+                    schedule_next_network(&net_idx, &round_attempt, s_cfg.wifi_count,
+                                          now, &retry_at);
+                    retry_pending = true;
+                    ESP_LOGW(TAG, "Wi-Fi %s failed; trying %s (%s) in %u ms",
+                             s_cfg.wifi_networks[prev_idx].ssid,
+                             s_cfg.wifi_networks[net_idx].ssid,
+                             signet_wifi_security_name(s_cfg.wifi_networks[net_idx].security),
+                             (unsigned)(retry_at - now));
+                    set_wifi_phase(SIGNET_WIFI_ERROR);
+                    set_vpn_phase(SIGNET_VPN_DISABLED);
+                    publish_status();
+                }
             }
         }
 
@@ -396,6 +581,7 @@ static void station_task(void *arg)
     }
 
 done:
+    cleanup_enterprise(&eap_enabled);
     sta_cleanup(owns_wifi && wifi_started, owns_sta_netif);
     portENTER_CRITICAL(&s_lock);
     s_status.wifi = SIGNET_WIFI_IDLE;
@@ -406,6 +592,7 @@ done:
 fail:
     set_wifi_phase(SIGNET_WIFI_ERROR);
     publish_status();
+    cleanup_enterprise(&eap_enabled);
     sta_cleanup(owns_wifi && wifi_started, owns_sta_netif);
 
 finish:

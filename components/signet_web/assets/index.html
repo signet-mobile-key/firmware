@@ -29,15 +29,17 @@
 
     <form id="form" autocomplete="off">
       <section>
-        <h2>Wi-Fi</h2>
-        <div class="row">
-          <label for="ssid">Network name (SSID)</label>
-          <button type="button" id="scan" class="secondary">Scan</button>
+        <h2>Wi-Fi <small>priority order</small></h2>
+        <div class="row wifi-row">
+          <p class="hint wifi-intro">Networks are tried from top to bottom. Passwords are never shown again after saving; leave a saved password blank to keep it.</p>
+          <div class="wifi-actions">
+            <button type="button" id="scan" class="secondary">Scan</button>
+            <button type="button" id="add-network" class="secondary">Add network</button>
+          </div>
         </div>
-        <input id="ssid" name="wifi_ssid" maxlength="32" required>
         <ul id="scan-list" class="scan" hidden></ul>
-        <label for="password">Password <small>blank keeps existing</small></label>
-        <input id="password" name="wifi_password" type="password" maxlength="63" autocomplete="new-password">
+        <div id="wifi-networks" class="wifi-networks"></div>
+        <p class="hint">WPA2/WPA3-Enterprise uses 802.1X PEAP/MSCHAPv2 with identity and password. OWE and open networks need no credentials.</p>
         <label for="hostname">Device hostname</label>
         <input id="hostname" name="hostname" maxlength="32" pattern="[A-Za-z0-9-]+" required>
       </section>

@@ -46,6 +46,8 @@ python3 "$ROOT/host_tests/test_device_web.py"
 python3 "$ROOT/host_tests/check_nvs_security.py"
 python3 "$ROOT/host_tests/check_ui_stack.py"
 python3 "$ROOT/host_tests/check_boot_ui_owner.py"
+python3 "$ROOT/host_tests/check_net_source.py"
+python3 "$ROOT/host_tests/check_api_docs.py"
 
 echo "==> firmware glyph metadata check"
 python3 "$ROOT/tools/gen_glyphs.py" --check
