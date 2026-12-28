@@ -12,23 +12,62 @@ static bool s_netif_ready;
 static bool s_wifi_ready;
 static bool s_ap_started;
 static esp_netif_t *s_ap_netif;
-static char s_ssid[20];
+static char s_ssid[SIGNET_WIFI_SSID_MAX + 1];
+
+static bool bounded_str_len(const char *s, size_t cap, size_t *out_len)
+{
+    if (!s || cap == 0) return false;
+    const char *nul = memchr(s, '\0', cap);
+    if (!nul) return false;
+    *out_len = (size_t)(nul - s);
+    return true;
+}
+
+static bool setup_ap_fields_valid(const signet_config_t *cfg)
+{
+    if (!cfg) return false;
+    size_t ssid_len = 0;
+    if (!bounded_str_len(cfg->setup_ap_ssid, sizeof cfg->setup_ap_ssid, &ssid_len) ||
+        ssid_len > SIGNET_WIFI_SSID_MAX) {
+        return false;
+    }
+    for (size_t i = 0; i < ssid_len; i++) {
+        unsigned char c = (unsigned char)cfg->setup_ap_ssid[i];
+        if (c < 0x20 || c > 0x7e) return false;
+    }
+    size_t pass_len = 0;
+    if (!bounded_str_len(cfg->setup_ap_password, sizeof cfg->setup_ap_password, &pass_len) ||
+        pass_len < 8 || pass_len > 63) {
+        return false;
+    }
+    for (size_t i = 0; i < pass_len; i++) {
+        unsigned char c = (unsigned char)cfg->setup_ap_password[i];
+        if (c < 0x20 || c > 0x7e) return false;
+    }
+    return cfg->setup_ap_security <= SIGNET_AP_SECURITY_WPA3_PSK;
+}
 
 esp_err_t signet_softap_start(const signet_config_t *existing, const char **ssid_out)
 {
-    (void)existing;
     if (s_ap_started) {
         if (ssid_out) *ssid_out = s_ssid;
         return ESP_OK;
     }
-    static const char setup_psk[] = CONFIG_SIGNET_SETUP_AP_PASSPHRASE;
-    size_t psk_len = sizeof(setup_psk) - 1;
-    if (psk_len < 8 || psk_len > 63) {
+    signet_config_t defaults;
+    const signet_config_t *cfg = existing;
+    if (!cfg || (signet_config_validate(cfg, NULL, 0) != SIGNET_CFG_OK &&
+                 !setup_ap_fields_valid(cfg))) {
+        signet_config_defaults(&defaults);
+        cfg = &defaults;
+    }
+    size_t psk_len = 0;
+    if (!bounded_str_len(cfg->setup_ap_password, sizeof cfg->setup_ap_password, &psk_len) ||
+        psk_len < 8 || psk_len > 63) {
         return ESP_ERR_INVALID_ARG;
     }
     for (size_t i = 0; i < psk_len; i++) {
-        unsigned char c = (unsigned char)setup_psk[i];
-        if (c < 0x20 || c >= 0x7f) return ESP_ERR_INVALID_ARG;
+        unsigned char c = (unsigned char)cfg->setup_ap_password[i];
+        if (c < 0x20 || c > 0x7e) return ESP_ERR_INVALID_ARG;
     }
     esp_err_t err = ESP_OK;
     if (!s_netif_ready) {
@@ -55,17 +94,35 @@ esp_err_t signet_softap_start(const signet_config_t *existing, const char **ssid
     memset(&wc, 0, sizeof wc);
     uint8_t mac[6] = {0};
     esp_wifi_get_mac(WIFI_IF_AP, mac);
-    signet_net_format_setup_ssid(mac, s_ssid);
-    strlcpy((char *)wc.ap.ssid, s_ssid, sizeof wc.ap.ssid);
-    wc.ap.ssid_len = (uint8_t)strlen(s_ssid);
+    signet_net_resolve_setup_ssid(mac, cfg->setup_ap_ssid, s_ssid);
+    size_t ssid_len = strlen(s_ssid);
+    if (ssid_len > sizeof wc.ap.ssid) ssid_len = sizeof wc.ap.ssid;
+    memcpy(wc.ap.ssid, s_ssid, ssid_len);
+    wc.ap.ssid_len = (uint8_t)ssid_len;
     /* psk_len is validated as 8..63 printable ASCII above. */
-    memcpy(wc.ap.password, setup_psk, psk_len);
+    memcpy(wc.ap.password, cfg->setup_ap_password, psk_len);
     wc.ap.password[psk_len] = '\0';
     wc.ap.channel = 1;
     wc.ap.max_connection = 4;
-    wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
-    wc.ap.pmf_cfg.capable = true;
-    wc.ap.pmf_cfg.required = false;
+    switch (cfg->setup_ap_security) {
+    case SIGNET_AP_SECURITY_WPA2_PSK:
+        wc.ap.authmode = WIFI_AUTH_WPA2_PSK;
+        wc.ap.pmf_cfg.capable = true;
+        wc.ap.pmf_cfg.required = false;
+        break;
+    case SIGNET_AP_SECURITY_WPA2_WPA3_PSK:
+        wc.ap.authmode = WIFI_AUTH_WPA2_WPA3_PSK;
+        wc.ap.pmf_cfg.capable = true;
+        wc.ap.pmf_cfg.required = true;
+        break;
+    case SIGNET_AP_SECURITY_WPA3_PSK:
+        wc.ap.authmode = WIFI_AUTH_WPA3_PSK;
+        wc.ap.pmf_cfg.capable = true;
+        wc.ap.pmf_cfg.required = true;
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
 
     err = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &wc);

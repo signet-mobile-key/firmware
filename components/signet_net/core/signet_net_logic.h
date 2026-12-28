@@ -2,6 +2,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "signet_config.h"
 #include "signet_ui.h"
 #include "signet_vpn.h"
 
@@ -40,6 +41,8 @@ void signet_boot_button_init(signet_boot_button_t *b);
 bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed);
 bool signet_boot_should_enter_setup(bool config_valid);
 void signet_net_format_setup_ssid(const uint8_t mac[6], char out[20]);
+void signet_net_resolve_setup_ssid(const uint8_t mac[6], const char *custom_ssid,
+                                   char out[SIGNET_WIFI_SSID_MAX + 1]);
 
 /* True for Tailscale/Headscale tailnet addresses: 100.64.0.0/10 and
  * fd7a:115c:a1e0::/48. Used to keep the normal config UI tailnet-only. */

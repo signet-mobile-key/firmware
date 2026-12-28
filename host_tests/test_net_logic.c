@@ -101,6 +101,44 @@ static void test_setup_decision_and_ssid(void)
     CHECK(strcmp(out, "SIGNET-ONE-040A") == 0);
 }
 
+static void test_resolve_setup_ssid(void)
+{
+    const uint8_t mac[6] = {0xAA, 0xBB, 0xCC, 0xDD, 0xAB, 0x12};
+    char out[SIGNET_WIFI_SSID_MAX + 1];
+
+    memset(out, 'x', sizeof out);
+    signet_net_resolve_setup_ssid(mac, NULL, out);
+    CHECK(strcmp(out, "SIGNET-ONE-AB12") == 0);
+
+    memset(out, 'x', sizeof out);
+    signet_net_resolve_setup_ssid(mac, "", out);
+    CHECK(strcmp(out, "SIGNET-ONE-AB12") == 0);
+
+    memset(out, 'x', sizeof out);
+    signet_net_resolve_setup_ssid(mac, "MySetup", out);
+    CHECK(strcmp(out, "MySetup") == 0);
+
+    char cc[sizeof out + 4];
+    memset(cc, 'x', sizeof cc);
+    const char *custom32 = "0123456789abcdef0123456789abcdef";
+    CHECK(strlen(custom32) == SIGNET_WIFI_SSID_MAX);
+    signet_net_resolve_setup_ssid(mac, custom32, cc);
+    CHECK(strcmp(cc, custom32) == 0);
+    CHECK(cc[SIGNET_WIFI_SSID_MAX] == '\0');
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(cc[SIGNET_WIFI_SSID_MAX + 1 + i] == 'x');
+    }
+
+    memset(cc, 'x', sizeof cc);
+    const char *too_long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    signet_net_resolve_setup_ssid(mac, too_long, cc);
+    CHECK(strlen(cc) == SIGNET_WIFI_SSID_MAX);
+    CHECK(strncmp(cc, too_long, SIGNET_WIFI_SSID_MAX) == 0);
+    for (size_t i = 0; i < 4; i++) {
+        CHECK(cc[SIGNET_WIFI_SSID_MAX + 1 + i] == 'x');
+    }
+}
+
 static void test_tailnet_addresses(void)
 {
     const uint8_t v4_ok[][4] = {{100, 64, 0, 1}, {100, 100, 1, 2}, {100, 127, 255, 254}};
@@ -124,6 +162,7 @@ int main(void)
     test_recovery_and_setup_timeout();
     test_boot_button_requires_three_seconds_after_start();
     test_setup_decision_and_ssid();
+    test_resolve_setup_ssid();
     test_tailnet_addresses();
     printf("test_net_logic: all tests passed\n");
     return 0;
