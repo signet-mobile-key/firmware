@@ -3,7 +3,7 @@
   "info": {
     "title": "Signet One API",
     "version": "0.1.0",
-    "description": "Self-hosted OpenAPI reference for the Signet One ESP32-S3 firmware portal. It documents the eight existing device endpoints available on the setup access-point portal and the normal tailnet HTTPS portal, including shared portal guards, CSRF headers, configuration schema v4, console cursor semantics, OTA upload rules and SSH-agent frame relay. No external services or credentials are required to use the portal."
+    "description": "Self-hosted OpenAPI reference for the Signet One ESP32-S3 firmware portal. It documents the nine device API operations available across the setup access-point portal and the normal tailnet HTTPS portal, including shared portal guards, CSRF headers, configuration schema version 5 with fallback setup-AP settings, console cursor semantics, OTA upload rules, SSH-agent frame relay and the normal-portal tailnet-only factory reset. No external services or credentials are required to use the portal."
   },
   "servers": [
     {
@@ -28,7 +28,7 @@
     },
     {
       "name": "Configuration",
-      "description": "Read and update device configuration, and reboot the device."
+      "description": "Read and update device configuration, and reboot or factory-reset the device."
     },
     {
       "name": "Wi-Fi",
@@ -218,7 +218,7 @@
         ],
         "operationId": "getConfig",
         "summary": "Read public configuration",
-        "description": "Return the current public configuration using schema version 4. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Secrets are write-only: Wi-Fi passwords and vpn_auth_key are never returned; only has_password and has_vpn_auth_key flags are exposed. wifi_networks is priority ordered with up to 8 entries, and first-network convenience wifi_ssid/has_wifi_password mirror the first network. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
+        "description": "Return the current public configuration using schema version 5. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Secrets are write-only: Wi-Fi passwords, setup_ap_password and vpn_auth_key are never returned; only has_password, has_setup_ap_password and has_vpn_auth_key flags are exposed. setup_ap_ssid is the configured setup SoftAP SSID (empty means the automatic SIGNET-ONE-XXXX name), setup_ap_security is one of wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and has_setup_ap_password reports whether a setup AP password is stored. wifi_networks is priority ordered with up to 8 entries, and first-network convenience wifi_ssid/has_wifi_password mirror the first network. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
         "responses": {
           "200": {
             "description": "Public configuration without secret values.",
@@ -228,10 +228,10 @@
                   "$ref": "#/components/schemas/ConfigPublic"
                 },
                 "examples": {
-                  "schema_v4": {
+                  "schema_v5": {
                     "summary": "Configuration with two priority-ordered networks and write-only secrets indicated by flags",
                     "value": {
-                      "schema_version": 4,
+                      "schema_version": 5,
                       "wifi_networks": [
                         {
                           "ssid": "Lab Wi-Fi",
@@ -259,7 +259,10 @@
                       "same_user_only": false,
                       "led_brightness": 15,
                       "quiet_enabled": true,
-                      "quiet_grace_seconds": 60
+                      "quiet_grace_seconds": 60,
+                      "setup_ap_ssid": "",
+                      "setup_ap_security": "wpa2-psk",
+                      "has_setup_ap_password": true
                     }
                   }
                 }
@@ -300,18 +303,18 @@
         ],
         "operationId": "updateConfig",
         "summary": "Update configuration",
-        "description": "Apply a partial configuration update (schema version 4). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read. On the setup portal a login-mode update can return login true without rebooting; other updates return reboot true and schedule a restart after about 800 ms.",
+        "description": "Apply a partial configuration update (schema version 5). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. setup_ap_ssid configures the setup SoftAP SSID (empty keeps the automatic SIGNET-ONE-XXXX name), setup_ap_security accepts only wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and setup_ap_password is write-only: blank or omitted preserves the stored password, a non-empty value must be 8-63 printable characters, and the password is never returned. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read. On the setup portal a login-mode update can return login true without rebooting; other updates return reboot true and schedule a restart after about 800 ms.",
         "x-signet-confirm": "Applying configuration can restart or disconnect the device. On the normal portal the JSON response is sent before an approximately 800 ms delayed reboot; saving can also change Wi-Fi, VPN, HTTPS, hostname or tailnet-only availability and lock out the current connection.",
         "requestBody": {
           "required": true,
-          "description": "Partial configuration object in schema version 4. Secrets are write-only.",
+          "description": "Partial configuration object in schema version 5. Secrets are write-only.",
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ConfigUpdate"
               },
               "example": {
-                "schema_version": 4,
+                "schema_version": 5,
                 "wifi_networks": [
                   {
                     "ssid": "Lab Wi-Fi",
@@ -334,7 +337,10 @@
                 "same_user_only": false,
                 "led_brightness": 15,
                 "quiet_enabled": true,
-                "quiet_grace_seconds": 60
+                "quiet_grace_seconds": 60,
+                "setup_ap_ssid": "",
+                "setup_ap_security": "wpa2-wpa3-psk",
+                "setup_ap_password": ""
               }
             }
           }
@@ -522,6 +528,92 @@
                 },
                 "example": {
                   "error": "forbidden request"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/factory-reset": {
+      "post": {
+        "tags": [
+          "Configuration"
+        ],
+        "operationId": "factoryReset",
+        "summary": "Erase all device state and reboot",
+        "description": "Erase the full NVS partition (configuration, Wi-Fi and VPN credentials, display and setup-AP settings, certificates, ACME and VPN state, and setup flags) and restart into the default setup access point. Normal-mode only: registered only on the normal portal over tailnet HTTPS; it is not available on the setup portal, which exposes no software factory-reset endpoint or button. Setup-mode recovery is a physical BOOT hold for 8 seconds (8-second hold) while the setup portal is active. Even when web_tailnet_only is false, only a tailnet peer is allowed; a non-tailnet peer receives 403. Mutating POSTs require the canonical X-Signet-Request: 1 header, an exact same-host Origin when the browser sends one, and Content-Type: application/json. The request body must be exactly {\"confirm\":\"factory-reset\"} with no trailing or extra bytes; any other body returns 400. The success response is sent before the device schedules the deferred full-NVS erase and reboot about 500 ms later, so the connection may drop before the response is read. A busy portal returns 409 Conflict during another OTA or agent operation.",
+        "x-signet-confirm": "Factory reset permanently erases all configuration, Wi-Fi and VPN credentials, certificates and settings, then reboots into the default setup AP. The response is sent before the deferred erase and restart; the connection may drop before the response is read. This action cannot be undone.",
+        "requestBody": {
+          "required": true,
+          "description": "Exact confirmation JSON object with no trailing or extra bytes.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactoryResetRequest"
+              },
+              "example": {
+                "confirm": "factory-reset"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Factory reset scheduled; the response is sent before the deferred full-NVS erase and reboot.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactoryResetResult"
+                },
+                "examples": {
+                  "factory_reset_scheduled": {
+                    "summary": "Device will erase NVS and restart into the setup AP after about 500 ms",
+                    "value": {
+                      "ok": true,
+                      "factory_reset": true,
+                      "reboot": true
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Missing, oversized or malformed body, or the body is not the exact confirmation {\"confirm\":\"factory-reset\"} with no trailing or extra bytes.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "invalid confirmation"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Normal portal tailnet restriction (non-tailnet peer, even when web_tailnet_only is false) or POST protection failure (missing or invalid X-Signet-Request header, wrong Content-Type, or bad Origin). This route is registered only on the normal portal, so setup-portal requests never reach this check.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "forbidden request"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another OTA or agent operation holds the portal busy lock.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "busy"
                 }
               }
             }
@@ -937,12 +1029,12 @@
       },
       "ConfigPublic": {
         "type": "object",
-        "description": "Public configuration response (schema version 4). Secret values are never returned.",
+        "description": "Public configuration response (schema version 5). Secret values are never returned.",
         "properties": {
           "schema_version": {
             "type": "integer",
-            "const": 4,
-            "description": "Configuration schema version; always 4."
+            "const": 5,
+            "description": "Configuration schema version; always 5."
           },
           "wifi_networks": {
             "type": "array",
@@ -960,6 +1052,25 @@
           "has_wifi_password": {
             "type": "boolean",
             "description": "First-network convenience flag equivalent to the first network has_password."
+          },
+          "setup_ap_ssid": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "Configured setup SoftAP SSID, or empty to derive the default SIGNET-ONE-XXXX name from the AP MAC."
+          },
+          "setup_ap_security": {
+            "type": "string",
+            "enum": [
+              "wpa2-psk",
+              "wpa2-wpa3-psk",
+              "wpa3-psk"
+            ],
+            "default": "wpa2-psk",
+            "description": "Setup SoftAP security mode; open mode is not supported."
+          },
+          "has_setup_ap_password": {
+            "type": "boolean",
+            "description": "True when a setup AP password is stored. The password itself is never returned."
           },
           "hostname": {
             "type": "string",
@@ -1026,6 +1137,9 @@
           "wifi_networks",
           "wifi_ssid",
           "has_wifi_password",
+          "setup_ap_ssid",
+          "setup_ap_security",
+          "has_setup_ap_password",
           "hostname",
           "vpn_enabled",
           "vpn_control_url",
@@ -1040,7 +1154,7 @@
           "quiet_grace_seconds"
         ],
         "example": {
-          "schema_version": 4,
+          "schema_version": 5,
           "wifi_networks": [
             {
               "ssid": "Lab Wi-Fi",
@@ -1068,7 +1182,10 @@
           "same_user_only": false,
           "led_brightness": 15,
           "quiet_enabled": true,
-          "quiet_grace_seconds": 60
+          "quiet_grace_seconds": 60,
+          "setup_ap_ssid": "",
+          "setup_ap_security": "wpa2-psk",
+          "has_setup_ap_password": true
         }
       },
       "WifiNetworkInput": {
@@ -1116,12 +1233,12 @@
       },
       "ConfigUpdate": {
         "type": "object",
-        "description": "Partial configuration update (schema version 4). Omitted fields keep stored values; secrets are write-only.",
+        "description": "Partial configuration update (schema version 5). Omitted fields keep stored values; secrets are write-only.",
         "properties": {
           "schema_version": {
             "type": "integer",
-            "const": 4,
-            "description": "Configuration schema version; when present it must be 4."
+            "const": 5,
+            "description": "Configuration schema version; when present it must be 5."
           },
           "wifi_networks": {
             "type": "array",
@@ -1141,6 +1258,27 @@
             "type": "string",
             "maxLength": 64,
             "description": "First-network convenience password. Blank preserves the stored secret; a non-empty password with an open/OWE first network switches that network to wpa2-psk."
+          },
+          "setup_ap_ssid": {
+            "type": "string",
+            "maxLength": 32,
+            "description": "Setup SoftAP SSID. Empty keeps the automatic SIGNET-ONE-XXXX name derived from the AP MAC."
+          },
+          "setup_ap_security": {
+            "type": "string",
+            "enum": [
+              "wpa2-psk",
+              "wpa2-wpa3-psk",
+              "wpa3-psk"
+            ],
+            "default": "wpa2-psk",
+            "description": "Setup SoftAP security mode. Only wpa2-psk, wpa2-wpa3-psk and wpa3-psk are supported; no open mode."
+          },
+          "setup_ap_password": {
+            "type": "string",
+            "maxLength": 63,
+            "writeOnly": true,
+            "description": "Write-only setup SoftAP password (8-63 printable characters). Blank or omitted preserves the stored password; the password is never returned."
           },
           "hostname": {
             "type": "string",
@@ -1207,7 +1345,7 @@
           }
         },
         "example": {
-          "schema_version": 4,
+          "schema_version": 5,
           "wifi_networks": [
             {
               "ssid": "Lab Wi-Fi",
@@ -1230,7 +1368,10 @@
           "same_user_only": false,
           "led_brightness": 15,
           "quiet_enabled": true,
-          "quiet_grace_seconds": 60
+          "quiet_grace_seconds": 60,
+          "setup_ap_ssid": "",
+          "setup_ap_security": "wpa2-wpa3-psk",
+          "setup_ap_password": ""
         }
       },
       "ConfigUpdateResult": {
@@ -1416,6 +1557,55 @@
         "minLength": 5,
         "maxLength": 4096,
         "description": "Raw SSH-agent response frame produced by the device for the request (for example an identities answer or failure message), at most 4096 bytes."
+      },
+      "FactoryResetRequest": {
+        "type": "object",
+        "description": "Exact confirmation body for POST /api/factory-reset. No extra or trailing bytes are accepted.",
+        "properties": {
+          "confirm": {
+            "type": "string",
+            "const": "factory-reset",
+            "description": "Must be the exact string factory-reset."
+          }
+        },
+        "required": [
+          "confirm"
+        ],
+        "additionalProperties": false,
+        "example": {
+          "confirm": "factory-reset"
+        }
+      },
+      "FactoryResetResult": {
+        "type": "object",
+        "description": "Acknowledgement that a full NVS erase and reboot were scheduled.",
+        "properties": {
+          "ok": {
+            "type": "boolean",
+            "const": true,
+            "description": "True when the factory reset was scheduled."
+          },
+          "factory_reset": {
+            "type": "boolean",
+            "const": true,
+            "description": "Always true; the device schedules a full NVS wipe."
+          },
+          "reboot": {
+            "type": "boolean",
+            "const": true,
+            "description": "Always true; the device erases NVS and restarts shortly after responding."
+          }
+        },
+        "required": [
+          "ok",
+          "factory_reset",
+          "reboot"
+        ],
+        "example": {
+          "ok": true,
+          "factory_reset": true,
+          "reboot": true
+        }
       }
     }
   },
@@ -1427,7 +1617,7 @@
         "body": [
           "Signet One serves the same API on two portals. The setup portal is available at http://192.168.4.1 while the device runs its setup access point (including the login-probe mode used for Tailscale browser login). Setup requests are accepted only from the 192.168.4.0/24 setup AP subnet reaching destination 192.168.4.1; the setup portal is unauthenticated and must never be reachable on the station/LAN address.",
           "The normal portal is served over tailnet HTTPS at https://<device-fqdn> using the device's MagicDNS/FQDN and ACME certificate. GET /api/status reports fqdn, https_url and cert_status; use --cafile with the issuing CA (or system trust) rather than disabling TLS verification. When web_tailnet_only is enabled, peers outside the tailnet receive 403 from every route.",
-          "All endpoints and the /api documentation assets share the same portal request guard. Setup vs normal availability matters: POST /api/ota and POST /api/agent/request exist only on the normal portal and are unavailable on the setup portal."
+          "All endpoints and the /api documentation assets share the same portal request guard. Setup vs normal availability matters: POST /api/ota, POST /api/agent/request and POST /api/factory-reset exist only on the normal portal and are unavailable on the setup portal. The setup portal registers no software factory-reset endpoint or button; physical BOOT recovery is an 8-second BOOT hold while setup mode is active (a 3-second hold enters setup when setup is inactive)."
         ],
         "code": [
           {
@@ -1441,8 +1631,8 @@
         "id": "guards-and-headers",
         "title": "Request guards, headers and Origin rules",
         "body": [
-          "Every state-changing POST requires X-Signet-Request: 1 with the exact value 1; no other request-guard header is accepted. When a browser sends an Origin header it must match the request Host and scheme exactly (http://192.168.4.1 on setup, https://<device-fqdn> on the normal portal); requests without Origin are allowed.",
-          "JSON POSTs (POST /api/config, POST /api/scan and POST /api/reboot) require Content-Type: application/json, even for the empty-body scan and reboot requests. Binary POSTs require Content-Type: application/octet-stream plus an exact decimal Content-Length. POST /api/agent/request returns 400 for missing protection headers, while config/scan/reboot/OTA protection failures return 403.",
+          "Every state-changing POST requires the canonical X-Signet-Request: 1 header with the exact value 1; no other request-guard header is accepted. When a browser sends an Origin header it must match the request Host and scheme exactly (http://192.168.4.1 on setup, https://<device-fqdn> on the normal portal); requests without Origin are allowed.",
+          "JSON POSTs (POST /api/config, POST /api/scan, POST /api/reboot and POST /api/factory-reset) require Content-Type: application/json, even for the empty-body scan and reboot requests. POST /api/factory-reset also requires the exact body {\"confirm\":\"factory-reset\"} with no trailing or extra bytes, and only a tailnet peer is allowed even when web_tailnet_only is false. Binary POSTs require Content-Type: application/octet-stream plus an exact decimal Content-Length. POST /api/agent/request returns 400 for missing protection headers, while config/scan/reboot/factory-reset/OTA protection failures return 403.",
           "All responses carry strict security headers including Cache-Control: no-store and a self-only Content-Security-Policy. Unknown GET /api paths return a JSON 404 instead of the main portal HTML."
         ],
         "code": [
@@ -1459,12 +1649,12 @@
         ]
       },
       {
-        "id": "config-schema-v4",
-        "title": "Configuration schema v4 and secret handling",
+        "id": "config-schema-v5",
+        "title": "Configuration schema v5 and secret handling",
         "body": [
-          "GET /api/config returns schema version 4 (schema_version 4) plus wifi_networks (up to 8 priority-ordered entries with ssid, security, has_password and identity), the first-network convenience wifi_ssid and has_wifi_password fields, hostname, vpn_enabled, vpn_control_url, vpn_control_public_key, vpn_hostname, has_vpn_auth_key, web_https, web_tailnet_only, same_user_only, led_brightness, quiet_enabled and quiet_grace_seconds. Passwords and the VPN auth key are write-only; responses only expose has_password and has_vpn_auth_key booleans.",
-          "POST /api/config accepts a partial ConfigUpdate object. Omitted fields keep their stored values, while schema_version (when present) must be 4. wifi_networks has 1..8 priority-ordered entries; each requires ssid (max 32) and security (open, owe, wpa2-psk, wpa3-psk, wpa2-enterprise or wpa3-enterprise), with optional password (max 64) and identity (max 64). A blank password or omitted identity preserves the previously saved secret for a matching SSID. Open/OWE entries store no credentials (any supplied credentials are discarded); PSK requires an 8-63 character password and no identity; enterprise requires a printable identity and printable non-empty password.",
-          "The schema-4 display settings are led_brightness (integer percent 0..100, default 15; 0 turns LED output off), quiet_enabled (boolean, default true; false keeps the display on), and quiet_grace_seconds (integer seconds 5..86400, default 60; inactivity before display-only quiet mode while Wi-Fi/VPN/HTTPS stay online). The embedded portal exposes them in its Device & display section, disables/dims the grace input while quiet mode is off, and submits all three in POST /api/config. Invalid types or out-of-range values reject the update without mutating live configuration.",
+          "GET /api/config returns schema version 5 (schema_version 5) plus wifi_networks (up to 8 priority-ordered entries with ssid, security, has_password and identity), the first-network convenience wifi_ssid and has_wifi_password fields, setup_ap_ssid (configured setup SoftAP SSID; empty means the automatic SIGNET-ONE-XXXX name), setup_ap_security (wpa2-psk, wpa2-wpa3-psk or wpa3-psk), has_setup_ap_password, hostname, vpn_enabled, vpn_control_url, vpn_control_public_key, vpn_hostname, has_vpn_auth_key, web_https, web_tailnet_only, same_user_only, led_brightness, quiet_enabled and quiet_grace_seconds. Passwords and the VPN auth key are write-only; responses only expose has_password, has_setup_ap_password and has_vpn_auth_key booleans, and setup_ap_password is never returned. The setup AP supports no open mode.",
+          "POST /api/config accepts a partial ConfigUpdate object. Omitted fields keep their stored values, while schema_version (when present) must be 5. wifi_networks has 1..8 priority-ordered entries; each requires ssid (max 32) and security (open, owe, wpa2-psk, wpa3-psk, wpa2-enterprise or wpa3-enterprise), with optional password (max 64) and identity (max 64). A blank password or omitted identity preserves the previously saved secret for a matching SSID. Open/OWE entries store no credentials (any supplied credentials are discarded); PSK requires an 8-63 character password and no identity; enterprise requires a printable identity and printable non-empty password. setup_ap_ssid sets the setup SoftAP SSID (empty keeps the automatic name), setup_ap_security accepts only wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and setup_ap_password is write-only and blank preserves the stored password; a non-empty password must be 8-63 printable characters and is never returned.",
+          "The schema-5 display settings are led_brightness (integer percent 0..100, default 15; 0 turns LED output off), quiet_enabled (boolean, default true; false keeps the display on), and quiet_grace_seconds (integer seconds 5..86400, default 60; inactivity before display-only quiet mode while Wi-Fi/VPN/HTTPS stay online). The embedded portal exposes them in its Device & display section, disables/dims the grace input while quiet mode is off, and submits all three in POST /api/config. Invalid types or out-of-range values reject the update without mutating live configuration.",
           "vpn_auth_key is string-or-null: null clears the stored key, blank or omitted preserves it, and a non-empty value replaces it. An empty stored VPN auth key is valid and requests an interactive browser login URL. Hostname and vpn_hostname allow letters, digits and inner hyphens (max 32 and 64); vpn_control_url is empty or http(s) with max 128 characters.",
           "On the normal portal a successful save returns ConfigUpdateResult {ok, reboot} and schedules a restart after about 800 ms; browser-login VPN configurations also return setup_login: true so the next boot keeps the setup portal available for the AuthURL. On the setup portal a login configuration can return {ok: true, reboot: false, login: true}; other setup updates return {ok: true, reboot: true}. The HTTP response is sent before rebooting, so clients should tolerate a disconnect. Use X-Signet-Request: 1, a same-host Origin header and Content-Type: application/json."
         ],
@@ -1480,14 +1670,14 @@
             "text": "curl --fail --cacert ca.pem \\\n  -H 'X-Signet-Request: 1' \\\n  -H 'Content-Type: application/json' \\\n  -H 'Origin: https://mira-one.tailnet.ts.net' \\\n  -d @config-update.json \\\n  https://mira-one.tailnet.ts.net/api/config"
           },
           {
-            "title": "Config update example (schema_version 4, blank password keeps stored secret, null clears VPN key)",
+            "title": "Config update example (schema_version 5, blank password keeps stored secret, null clears VPN key)",
             "language": "json",
-            "text": "{\n  \"schema_version\": 4,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"password\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\"\n    }\n  ],\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"vpn_auth_key\": null,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60\n}"
+            "text": "{\n  \"schema_version\": 5,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"password\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\"\n    }\n  ],\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"vpn_auth_key\": null,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60,\n  \"setup_ap_ssid\": \"\",\n  \"setup_ap_security\": \"wpa2-wpa3-psk\",\n  \"setup_ap_password\": \"\"\n}"
           },
           {
             "title": "Public configuration response example",
             "language": "json",
-            "text": "{\n  \"schema_version\": 4,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"has_password\": true,\n      \"identity\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\",\n      \"has_password\": false,\n      \"identity\": \"\"\n    }\n  ],\n  \"wifi_ssid\": \"Lab Wi-Fi\",\n  \"has_wifi_password\": true,\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"has_vpn_auth_key\": true,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60\n}"
+            "text": "{\n  \"schema_version\": 5,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"has_password\": true,\n      \"identity\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\",\n      \"has_password\": false,\n      \"identity\": \"\"\n    }\n  ],\n  \"wifi_ssid\": \"Lab Wi-Fi\",\n  \"has_wifi_password\": true,\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"has_vpn_auth_key\": true,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60,\n  \"setup_ap_ssid\": \"\",\n  \"setup_ap_security\": \"wpa2-psk\",\n  \"has_setup_ap_password\": true\n}"
           },
           {
             "title": "Config update response examples",
@@ -1539,6 +1729,27 @@
         ]
       },
       {
+        "id": "factory-reset",
+        "title": "Factory reset and recovery",
+        "body": [
+          "POST /api/factory-reset is available only on the normal portal over tailnet HTTPS and is not available on the setup portal; the setup portal registers no software factory-reset endpoint or button. Even when web_tailnet_only is false, the client must be a tailnet peer or the request is rejected with 403. It requires the canonical X-Signet-Request: 1 header, a same-host Origin when present, Content-Type: application/json, and the exact confirmation body {\"confirm\":\"factory-reset\"} with no trailing or extra bytes.",
+          "A successful request returns 200 FactoryResetResult {ok: true, factory_reset: true, reboot: true} before the device schedules a deferred full NVS partition erase and restart about 500 ms later; the connection may drop before the response is read. The wipe removes configuration, Wi-Fi and VPN credentials, display and setup-AP settings, certificates, ACME and VPN state and setup flags, then boots into the default setup access point; eFuse is untouched. A busy portal returns 409 Conflict during another OTA or agent operation.",
+          "Setup-mode recovery is a physical BOOT hold for 8 seconds (8-second hold) while setup mode is active; a 3-second BOOT hold while setup is inactive enters setup. A missing or non-exact confirmation body returns 400, and non-tailnet peers or protection failures return 403."
+        ],
+        "code": [
+          {
+            "title": "Factory reset from the normal tailnet portal",
+            "language": "bash",
+            "text": "curl --fail --cacert ca.pem \\\n  -H 'X-Signet-Request: 1' \\\n  -H 'Content-Type: application/json' \\\n  -d '{\"confirm\":\"factory-reset\"}' \\\n  https://mira-one.tailnet.ts.net/api/factory-reset"
+          },
+          {
+            "title": "Factory reset success response",
+            "language": "json",
+            "text": "{\n  \"ok\": true,\n  \"factory_reset\": true,\n  \"reboot\": true\n}"
+          }
+        ]
+      },
+      {
         "id": "agent",
         "title": "SSH-agent request relay",
         "body": [
@@ -1575,7 +1786,7 @@
         "body": [
           "The /api page (also /api/) is a self-hosted OpenAPI viewer and request playground served from the same portal and guarded by the same setup/tailnet rules. It loads /api/openapi.json same-origin and uses only /api/docs.css and /api/docs.js; there are no CDNs, external fonts, telemetry, inline scripts or inline styles, and all spec/guide text is rendered with DOM text nodes and textContent so response or spec content cannot inject HTML.",
           "The playground builds requests against the current origin only, resolves query parameters, and automatically adds X-Signet-Request: 1 for mutating requests when the caller has not supplied it (the prepared request preview shows headers and a copyable curl command). JSON operations get an editable body prefilled from examples; application/octet-stream operations use a file picker and refuse to send an empty or malformed body when no file is selected. OTA uploads use a long timeout (180 seconds); other playground requests time out after 30 seconds.",
-          "Operations that reboot or disconnect (POST /api/reboot, POST /api/config in normal mode and POST /api/ota) prompt for confirmation first, and a dropped connection or timeout is shown as a 'device may be restarting' state rather than a generic failure. Raw binary responses show size and can be downloaded. If /api/openapi.json cannot be loaded, the page shows a visible error and a link to fetch the raw spec instead of rendering an empty or partially injected page."
+          "Operations that reboot or disconnect (POST /api/reboot, POST /api/config in normal mode, POST /api/ota and POST /api/factory-reset) prompt for confirmation first, and a dropped connection or timeout is shown as a 'device may be restarting' state rather than a generic failure. Raw binary responses show size and can be downloaded. If /api/openapi.json cannot be loaded, the page shows a visible error and a link to fetch the raw spec instead of rendering an empty or partially injected page."
         ],
         "code": [
           {

@@ -893,6 +893,33 @@ static esp_err_t reboot_post(httpd_req_t *req)
     return e;
 }
 
+/* POST /api/factory-reset: schedule a full NVS wipe and reboot. Registered
+ * only on the normal HTTPS portal, and restricted to a tailnet peer even when
+ * web_tailnet_only is disabled. The handler never erases NVS itself. */
+static esp_err_t factory_reset_post(httpd_req_t *req)
+{
+    if (!guard_request(req)) return ESP_OK;
+    if (!require_post_protection(req)) return send_forbidden(req);
+    if (!is_normal_request(req)) return send_forbidden(req);
+    if (!tailnet_peer_allowed(httpd_req_to_sockfd(req))) {
+        return send_json_error(req, "403 Forbidden",
+                               "factory reset is only available to tailnet peers");
+    }
+    if (signet_portal_busy_active() != SIGNET_PORTAL_OP_NONE) {
+        return send_json_error(req, "409 Conflict", "busy");
+    }
+    char *body = NULL;
+    if (!read_body(req, &body)) return send_error(req, "invalid body");
+    bool confirmed = strcmp(body, "{\"confirm\":\"factory-reset\"}") == 0;
+    signet_portal_secure_zero(body, req->content_len + 1);
+    free(body);
+    if (!confirmed) return send_error(req, "invalid confirmation");
+    esp_err_t e = send_json(req, NULL,
+                            "{\"ok\":true,\"factory_reset\":true,\"reboot\":true}");
+    signet_net_schedule_factory_reset(500);
+    return e;
+}
+
 static esp_err_t redirect_handler(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
@@ -926,6 +953,7 @@ static esp_err_t register_portal_routes(httpd_handle_t server, bool normal)
         {"/api/config", HTTP_POST, config_post, false},
         {"/api/scan", HTTP_POST, scan_post, false},
         {"/api/reboot", HTTP_POST, reboot_post, false},
+        {"/api/factory-reset", HTTP_POST, factory_reset_post, true},
         {"/api/ota", HTTP_POST, ota_post, true},
         {"/api/agent/request", HTTP_POST, agent_request_post, true},
         {"/api", HTTP_GET, api_asset_handler, false},

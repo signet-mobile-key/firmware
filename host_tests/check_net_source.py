@@ -14,6 +14,7 @@ NET_SERVICE_SOURCE = ROOT / "components/signet_net/src/net_service.c"
 NET_LOGIC_HEADER = ROOT / "components/signet_net/core/signet_net_logic.h"
 NET_LOGIC_SOURCE = ROOT / "components/signet_net/core/signet_net_logic.c"
 APP_MAIN_SOURCE = ROOT / "main/app_main.c"
+PORTAL_SOURCE = ROOT / "components/signet_net/src/http_portal.c"
 
 
 def strip_c_comments(text: str) -> str:
@@ -306,6 +307,139 @@ def check_factory_reset(
     return errors
 
 
+def check_portal_factory_reset(portal_text: str) -> list[str]:
+    errors: list[str] = []
+
+    route_matches = list(
+        re.finditer(
+            r'\{\s*"/api/factory-reset"\s*,\s*HTTP_POST\s*,\s*'
+            r"factory_reset_post\s*,\s*(true|false)\s*\}",
+            portal_text,
+        )
+    )
+    if len(route_matches) != 1 or route_matches[0].group(1) != "true":
+        errors.append(
+            "register_portal_routes must define exactly one normal-only "
+            "POST /api/factory-reset -> factory_reset_post"
+        )
+    else:
+        wildcard = re.search(r'\{\s*"/api/\*"', portal_text)
+        if wildcard and route_matches[0].start() >= wildcard.start():
+            errors.append(
+                "POST /api/factory-reset route must precede /api/*"
+            )
+
+    body = function_body(portal_text, "factory_reset_post")
+    if body is None:
+        errors.append("http_portal.c must define factory_reset_post")
+        return errors
+
+    if not re.search(
+        r"if\s*\(\s*!guard_request\s*\(\s*req\s*\)\s*\)\s*"
+        r"return\s+ESP_OK\s*;",
+        body,
+    ):
+        errors.append("factory_reset_post must call guard_request(req)")
+    if not re.search(
+        r"if\s*\(\s*!require_post_protection\s*\(\s*req\s*\)\s*\)\s*"
+        r"return\s+send_forbidden\s*\(\s*req\s*\)\s*;",
+        body,
+    ):
+        errors.append(
+            "factory_reset_post must call require_post_protection(req) and "
+            "return 403"
+        )
+    if not re.search(
+        r"if\s*\(\s*!is_normal_request\s*\(\s*req\s*\)\s*\)\s*\{?\s*"
+        r"return\s+send_forbidden\s*\(\s*req\s*\)\s*;",
+        body,
+    ):
+        errors.append(
+            "factory_reset_post must reject setup-portal requests with 403"
+        )
+    tailnet = re.search(
+        r"if\s*\(\s*!tailnet_peer_allowed\s*\(\s*"
+        r"httpd_req_to_sockfd\s*\(\s*req\s*\)\s*\)\s*\)",
+        body,
+    )
+    if tailnet is None:
+        errors.append(
+            "factory_reset_post must require tailnet_peer_allowed("
+            "httpd_req_to_sockfd(req)) directly"
+        )
+    else:
+        tailnet_window = body[tailnet.start() : tailnet.start() + 400]
+        if not re.search(r"403 Forbidden", tailnet_window):
+            errors.append(
+                "factory_reset_post must return 403 for non-tailnet peers"
+            )
+    if "web_tailnet_only" in body:
+        errors.append(
+            "factory_reset_post tailnet check must be independent of "
+            "web_tailnet_only"
+        )
+    if not re.search(r"\bsignet_portal_busy_active\s*\(", body):
+        errors.append(
+            "factory_reset_post must reject busy portal operations"
+        )
+    if "409 Conflict" not in body:
+        errors.append(
+            "factory_reset_post must return 409 Conflict when the portal is busy"
+        )
+    read_body = re.search(
+        r"if\s*\(\s*!read_body\s*\(\s*req\s*,\s*&body\s*\)\s*\)", body
+    )
+    if read_body is None:
+        errors.append("factory_reset_post must read the request body")
+    exact_confirm = re.search(
+        r'strcmp\s*\(\s*body\s*,\s*"\{\\"confirm\\":\\"factory-reset\\"\}"\s*\)',
+        body,
+    )
+    if exact_confirm is None:
+        errors.append(
+            "factory_reset_post must compare the body exactly with "
+            '{"confirm":"factory-reset"}'
+        )
+    if re.search(r"\b(strstr|strncmp|strcasecmp)\s*\(", body):
+        errors.append(
+            "factory_reset_post confirmation must use an exact full-body match"
+        )
+    if r'{\"ok\":true,\"factory_reset\":true,\"reboot\":true}' not in body:
+        errors.append(
+            "factory_reset_post must return "
+            '{"ok":true,"factory_reset":true,"reboot":true}'
+        )
+    schedule = re.search(
+        r"\bsignet_net_schedule_factory_reset\s*\(\s*500\s*\)\s*;", body
+    )
+    if schedule is None:
+        errors.append(
+            "factory_reset_post must call signet_net_schedule_factory_reset(500)"
+        )
+    if re.search(
+        r"\b(nvs_flash_erase|nvs_erase_all|esp_restart|"
+        r"signet_net_perform_factory_reset|signet_net_request_factory_reset|"
+        r"signet_net_schedule_reboot)\b",
+        body,
+    ):
+        errors.append(
+            "factory_reset_post must schedule the deferred reset instead of "
+            "erasing NVS or restarting directly"
+        )
+    success = body.find(r'{\"ok\":true,\"factory_reset\":true,\"reboot\":true}')
+    if schedule is not None and success != -1 and success >= schedule.start():
+        errors.append(
+            "factory_reset_post must send the success response before "
+            "scheduling the deferred factory reset"
+        )
+    if tailnet is not None and read_body is not None and tailnet.start() > read_body.start():
+        errors.append(
+            "factory_reset_post must enforce the tailnet peer check before "
+            "reading the request body"
+        )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     text = strip_c_comments(WIFI_SOURCE.read_text(encoding="utf-8"))
@@ -333,6 +467,11 @@ def main() -> int:
             strip_c_comments(NET_LOGIC_SOURCE.read_text(encoding="utf-8")),
             strip_c_comments(NET_SERVICE_SOURCE.read_text(encoding="utf-8")),
             strip_c_comments(APP_MAIN_SOURCE.read_text(encoding="utf-8")),
+        )
+    )
+    errors.extend(
+        check_portal_factory_reset(
+            strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
         )
     )
 

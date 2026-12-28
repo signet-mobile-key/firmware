@@ -31,6 +31,7 @@ REQUIRED_OPERATIONS = {
     ("post", "/api/reboot"),
     ("post", "/api/ota"),
     ("post", "/api/agent/request"),
+    ("post", "/api/factory-reset"),
 }
 
 HTTP_METHODS = {
@@ -52,9 +53,17 @@ REQUIRED_GUIDE_TERMS = [
     "origin",
     "curl",
     "schema_version",
-    "schema version 4",
+    "schema version 5",
     "wifi_networks",
     "vpn_auth_key",
+    "setup_ap_ssid",
+    "setup_ap_security",
+    "setup_ap_password",
+    "has_setup_ap_password",
+    "wpa2-wpa3-psk",
+    "wpa3-psk",
+    "blank preserves",
+    "no open mode",
     "led_brightness",
     "quiet_enabled",
     "quiet_grace_seconds",
@@ -64,9 +73,21 @@ REQUIRED_GUIDE_TERMS = [
     "application/octet-stream",
     "active_partition",
     "agent",
+    "factory-reset",
+    "factory reset",
+    "physical boot",
+    "8-second",
+    "tailnet peer",
+    "even when web_tailnet_only is false",
     "409",
     "device_web.py",
     "192.168.4.1",
+]
+
+SETUP_AP_SECURITY_MODES = [
+    "wpa2-psk",
+    "wpa2-wpa3-psk",
+    "wpa3-psk",
 ]
 
 DISPLAY_SETTINGS = {
@@ -276,10 +297,84 @@ def check_operations(
                 )
 
         if op_id in ("getConfig", "updateConfig"):
-            if "schema version 4" not in lower_desc:
+            if "schema version 5" not in lower_desc:
                 errors.append(
-                    f"{label}: description must mention configuration schema version 4"
+                    f"{label}: description must mention configuration schema version 5"
                 )
+
+        if (method, path) == ("post", "/api/factory-reset"):
+            if op_id != "factoryReset":
+                errors.append(f"{label}: operationId must be 'factoryReset'")
+            for phrase in (
+                "not available on the setup portal",
+                "physical boot",
+                "8-second",
+                "tailnet peer",
+                "even when web_tailnet_only is false",
+                "x-signet-request: 1",
+                "application/json",
+                '{"confirm":"factory-reset"}',
+                "no trailing",
+            ):
+                if phrase not in lower_desc:
+                    errors.append(
+                        f"{label}: description must mention {phrase!r}"
+                    )
+            if not non_empty_str(operation.get("x-signet-confirm")):
+                errors.append(f"{label}: x-signet-confirm must be non-empty")
+            request_body = operation.get("requestBody")
+            if not isinstance(request_body, dict) or request_body.get("required") is not True:
+                errors.append(f"{label}: requestBody must be required")
+            else:
+                content = request_body.get("content")
+                json_content = content.get("application/json") if isinstance(content, dict) else None
+                schema = json_content.get("schema") if isinstance(json_content, dict) else None
+                if isinstance(schema, dict) and "$ref" in schema:
+                    found_ref, schema = resolve_json_pointer(spec, schema["$ref"])
+                    if not found_ref:
+                        schema = None
+                props = schema.get("properties") if isinstance(schema, dict) else None
+                confirm = props.get("confirm") if isinstance(props, dict) else None
+                if not isinstance(confirm, dict) or confirm.get("const") != "factory-reset":
+                    errors.append(
+                        f"{label}: application/json request schema must require "
+                        "confirm const 'factory-reset'"
+                    )
+                required = schema.get("required") if isinstance(schema, dict) else None
+                if not isinstance(required, list) or "confirm" not in required:
+                    errors.append(f"{label}: request schema must require 'confirm'")
+                if isinstance(schema, dict) and schema.get("additionalProperties") is not False:
+                    errors.append(
+                        f"{label}: request schema must set additionalProperties=false"
+                    )
+            responses = operation.get("responses")
+            if isinstance(responses, dict):
+                for status in ("200", "400", "403", "409"):
+                    if status not in responses:
+                        errors.append(f"{label}: missing response {status}")
+                ok_response = responses.get("200")
+                if isinstance(ok_response, dict):
+                    content = ok_response.get("content")
+                    json_content = content.get("application/json") if isinstance(content, dict) else None
+                    schema = json_content.get("schema") if isinstance(json_content, dict) else None
+                    if not isinstance(schema, dict) or schema.get("$ref") != "#/components/schemas/FactoryResetResult":
+                        errors.append(
+                            f"{label}: 200 response must reference FactoryResetResult"
+                        )
+                forbidden = responses.get("403")
+                if isinstance(forbidden, dict):
+                    desc = str(forbidden.get("description", "")).lower()
+                    if "tailnet" not in desc or "setup" not in desc:
+                        errors.append(
+                            f"{label}: 403 description must mention tailnet and setup"
+                        )
+                bad = responses.get("400")
+                if isinstance(bad, dict):
+                    desc = str(bad.get("description", "")).lower()
+                    if "confirm" not in desc:
+                        errors.append(
+                            f"{label}: 400 description must mention exact confirmation"
+                        )
 
 
 def check_config_example(
@@ -294,19 +389,46 @@ def check_config_example(
         if looks_like_config:
             if not isinstance(schema_version, int) or isinstance(schema_version, bool):
                 errors.append(
-                    f"{location}: config example schema_version must be integer 4 "
+                    f"{location}: config example schema_version must be integer 5 "
                     f"(found {schema_version!r})"
                 )
-            elif schema_version != 4:
+            elif schema_version != 5:
                 errors.append(
-                    f"{location}: schema_version example must be 4 "
+                    f"{location}: schema_version example must be 5 "
                     f"(found {schema_version!r})"
                 )
             for field in DISPLAY_SETTINGS:
                 if field not in node:
                     errors.append(
-                        f"{location}: schema_version 4 example is missing {field!r}"
+                        f"{location}: schema_version 5 example is missing {field!r}"
                     )
+            for field in ("setup_ap_ssid", "setup_ap_security"):
+                if field not in node:
+                    errors.append(
+                        f"{location}: schema_version 5 example is missing {field!r}"
+                    )
+            security = node.get("setup_ap_security")
+            if security is not None and security not in SETUP_AP_SECURITY_MODES:
+                errors.append(
+                    f"{location}: setup_ap_security example must be one of "
+                    f"{SETUP_AP_SECURITY_MODES!r}"
+                )
+            if "setup_ap_password" in node:
+                if node.get("setup_ap_password") != "":
+                    errors.append(
+                        f"{location}: setup_ap_password example must be blank "
+                        "(write-only, blank preserves)"
+                    )
+                if "has_setup_ap_password" in node:
+                    errors.append(
+                        f"{location}: config example must not mix public "
+                        "has_setup_ap_password and write-only setup_ap_password"
+                    )
+            elif "has_setup_ap_password" not in node:
+                errors.append(
+                    f"{location}: config example must include setup_ap_password "
+                    "(update) or has_setup_ap_password (public)"
+                )
         for key, value in node.items():
             check_config_example(value, f"{location}.{key}", errors)
     elif isinstance(node, list):
@@ -336,8 +458,8 @@ def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
         else:
             if schema_version.get("type") != "integer":
                 errors.append(f"{label}.schema_version must be an integer schema")
-            if schema_version.get("const") != 4:
-                errors.append(f"{label}.schema_version const must be 4")
+            if schema_version.get("const") != 5:
+                errors.append(f"{label}.schema_version const must be 5")
         for field, expected in DISPLAY_SETTINGS.items():
             prop = properties.get(field)
             if not isinstance(prop, dict):
@@ -352,23 +474,154 @@ def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
                     errors.append(
                         f"{label}.{field}.{key} must be {expected[key]!r}"
                     )
+        ap_ssid = properties.get("setup_ap_ssid")
+        if not isinstance(ap_ssid, dict):
+            errors.append(f"{label}.properties.setup_ap_ssid is missing")
+        elif ap_ssid.get("type") != "string" or ap_ssid.get("maxLength") != 32:
+            errors.append(
+                f"{label}.setup_ap_ssid must be a string with maxLength 32"
+            )
+        ap_security = properties.get("setup_ap_security")
+        if not isinstance(ap_security, dict):
+            errors.append(f"{label}.properties.setup_ap_security is missing")
+        else:
+            if ap_security.get("type") != "string":
+                errors.append(f"{label}.setup_ap_security must be a string schema")
+            if ap_security.get("enum") != SETUP_AP_SECURITY_MODES:
+                errors.append(
+                    f"{label}.setup_ap_security enum must be exactly "
+                    f"{SETUP_AP_SECURITY_MODES!r}"
+                )
         example = schema.get("example")
         if not isinstance(example, dict):
             errors.append(f"{label}.example must be an object")
         else:
-            if example.get("schema_version") != 4:
-                errors.append(f"{label}.example.schema_version must be 4")
+            if example.get("schema_version") != 5:
+                errors.append(f"{label}.example.schema_version must be 5")
             for field in DISPLAY_SETTINGS:
                 if field not in example:
                     errors.append(f"{label}.example is missing {field!r}")
+            for field in ("setup_ap_ssid", "setup_ap_security"):
+                if field not in example:
+                    errors.append(f"{label}.example is missing {field!r}")
         if schema_name == "ConfigPublic":
+            has_pw = properties.get("has_setup_ap_password")
+            if not isinstance(has_pw, dict):
+                errors.append(
+                    f"{label}.properties.has_setup_ap_password is missing"
+                )
+            elif has_pw.get("type") != "boolean":
+                errors.append(
+                    f"{label}.has_setup_ap_password must be a boolean schema"
+                )
+            if "setup_ap_password" in properties:
+                errors.append(
+                    f"{label} must not expose write-only setup_ap_password"
+                )
+            if isinstance(example, dict):
+                if "has_setup_ap_password" not in example:
+                    errors.append(
+                        f"{label}.example is missing 'has_setup_ap_password'"
+                    )
+                if "setup_ap_password" in example:
+                    errors.append(
+                        f"{label}.example must not expose setup_ap_password"
+                    )
             required = schema.get("required")
             if not isinstance(required, list):
                 errors.append(f"{label}.required must be a list")
             else:
-                for field in ("schema_version", *DISPLAY_SETTINGS):
+                for field in (
+                    "schema_version",
+                    *DISPLAY_SETTINGS,
+                    "setup_ap_ssid",
+                    "setup_ap_security",
+                    "has_setup_ap_password",
+                ):
                     if field not in required:
                         errors.append(f"{label}.required is missing {field!r}")
+        if schema_name == "ConfigUpdate":
+            ap_password = properties.get("setup_ap_password")
+            if not isinstance(ap_password, dict):
+                errors.append(
+                    f"{label}.properties.setup_ap_password is missing"
+                )
+            else:
+                if ap_password.get("type") != "string":
+                    errors.append(
+                        f"{label}.setup_ap_password must be a string schema"
+                    )
+                if ap_password.get("writeOnly") is not True:
+                    errors.append(
+                        f"{label}.setup_ap_password must be writeOnly: true"
+                    )
+                if ap_password.get("maxLength") != 63:
+                    errors.append(
+                        f"{label}.setup_ap_password maxLength must be 63"
+                    )
+                desc = str(ap_password.get("description", "")).lower()
+                if "blank" not in desc or "preserv" not in desc:
+                    errors.append(
+                        f"{label}.setup_ap_password must document blank-preserves"
+                    )
+            if isinstance(example, dict):
+                if example.get("setup_ap_password") != "":
+                    errors.append(
+                        f"{label}.example.setup_ap_password must be present and blank"
+                    )
+                if "has_setup_ap_password" in example:
+                    errors.append(
+                        f"{label}.example must not include has_setup_ap_password"
+                    )
+
+    result = schemas.get("FactoryResetResult")
+    result_label = "components.schemas.FactoryResetResult"
+    if not isinstance(result, dict):
+        errors.append(f"{result_label} is missing")
+    else:
+        properties = result.get("properties")
+        if not isinstance(properties, dict):
+            errors.append(f"{result_label}.properties must be an object")
+        else:
+            for field in ("ok", "factory_reset", "reboot"):
+                prop = properties.get(field)
+                if not isinstance(prop, dict):
+                    errors.append(f"{result_label}.properties.{field} is missing")
+                elif prop.get("type") != "boolean" or prop.get("const") is not True:
+                    errors.append(
+                        f"{result_label}.{field} must be boolean const true"
+                    )
+        required = result.get("required")
+        if not isinstance(required, list):
+            errors.append(f"{result_label}.required must be a list")
+        else:
+            for field in ("ok", "factory_reset", "reboot"):
+                if field not in required:
+                    errors.append(f"{result_label}.required is missing {field!r}")
+        example = result.get("example")
+        if not isinstance(example, dict) or example != {
+            "ok": True,
+            "factory_reset": True,
+            "reboot": True,
+        }:
+            errors.append(
+                f"{result_label}.example must be "
+                '{"ok": true, "factory_reset": true, "reboot": true}'
+            )
+    confirmation = schemas.get("FactoryResetRequest")
+    confirm_label = "components.schemas.FactoryResetRequest"
+    if not isinstance(confirmation, dict):
+        errors.append(f"{confirm_label} is missing")
+    else:
+        if confirmation.get("additionalProperties") is not False:
+            errors.append(f"{confirm_label}.additionalProperties must be false")
+        confirm_prop = (confirmation.get("properties") or {}).get("confirm")
+        if not isinstance(confirm_prop, dict) or confirm_prop.get("const") != "factory-reset":
+            errors.append(
+                f"{confirm_label}.properties.confirm const must be 'factory-reset'"
+            )
+        if "confirm" not in (confirmation.get("required") or []):
+            errors.append(f"{confirm_label}.required must include 'confirm'")
 
     check_config_example(spec, "spec", errors)
 
@@ -1022,6 +1275,27 @@ def check_wiring(errors: list[str]) -> None:
                     )
                 else:
                     indices[expected_uri] = matches[0]
+
+            factory_routes = [
+                (index, route)
+                for index, route in enumerate(matched_routes)
+                if route[0] == "/api/factory-reset"
+            ]
+            expected_factory = (
+                "/api/factory-reset",
+                "HTTP_POST",
+                "factory_reset_post",
+                True,
+            )
+            if len(factory_routes) != 1 or factory_routes[0][1] != expected_factory:
+                errors.append(
+                    "register_portal_routes must define exactly one "
+                    "POST /api/factory-reset -> factory_reset_post (normal_only=true)"
+                )
+            elif "/api/*" in indices and factory_routes[0][0] >= indices["/api/*"]:
+                errors.append(
+                    "route '/api/factory-reset' must precede /api/*"
+                )
 
             if len(indices) == len(DOC_ROUTES):
                 wildcard_index = indices["/api/*"]
