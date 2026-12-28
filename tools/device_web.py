@@ -243,7 +243,6 @@ def cmd_ota(opener, base, image):
         "Content-Type": "application/octet-stream",
         "Content-Length": str(len(body)),
         "X-Signet-Request": "1",
-        "X-MIRA-Request": "1",
     }
     try:
         with do_request(opener, base + "/api/ota", method="POST", data=body,

@@ -66,28 +66,21 @@ static void test_content_type_json(void)
     CHECK(!signet_portal_content_type_json(NULL));
 }
 
-static void test_request_guard_accepts_signet_and_legacy_headers(void)
+static void test_request_guard_requires_canonical_signet_header(void)
 {
-    /* Canonical new header only. */
-    CHECK(signet_portal_request_headers_ok(true, "1", false, ""));
-    /* Legacy X-MIRA-Request only (older clients still work). */
-    CHECK(signet_portal_request_headers_ok(false, "", true, "1"));
-    /* Transition clients send both. */
-    CHECK(signet_portal_request_headers_ok(true, "1", true, "1"));
-    /* Missing both, empty, or wrong values are rejected. */
-    CHECK(!signet_portal_request_headers_ok(false, "", false, ""));
-    CHECK(!signet_portal_request_headers_ok(true, "", false, ""));
-    CHECK(!signet_portal_request_headers_ok(false, "", true, ""));
-    CHECK(!signet_portal_request_headers_ok(true, "0", false, ""));
-    CHECK(!signet_portal_request_headers_ok(false, "", true, "0"));
-    CHECK(!signet_portal_request_headers_ok(true, "true", false, ""));
-    CHECK(!signet_portal_request_headers_ok(false, "", true, "1 "));
-    CHECK(!signet_portal_request_headers_ok(true, "00000001", true, "1"));
-    CHECK(!signet_portal_request_headers_ok(true, "1", true, "00000001"));
-    CHECK(!signet_portal_request_headers_ok(true, "0", true, "1"));
-    CHECK(!signet_portal_request_headers_ok(true, "1", true, "0"));
-    CHECK(!signet_portal_request_headers_ok(true, NULL, false, ""));
-    CHECK(!signet_portal_request_headers_ok(false, "", true, NULL));
+    /* Canonical header with the exact value "1" is the only accepted guard. */
+    CHECK(signet_portal_request_headers_ok(true, "1"));
+    /* Absent, empty, malformed, padded or numeric-alias values are rejected. */
+    CHECK(!signet_portal_request_headers_ok(false, NULL));
+    CHECK(!signet_portal_request_headers_ok(false, ""));
+    CHECK(!signet_portal_request_headers_ok(false, "1"));
+    CHECK(!signet_portal_request_headers_ok(true, NULL));
+    CHECK(!signet_portal_request_headers_ok(true, ""));
+    CHECK(!signet_portal_request_headers_ok(true, "0"));
+    CHECK(!signet_portal_request_headers_ok(true, "true"));
+    CHECK(!signet_portal_request_headers_ok(true, " 1"));
+    CHECK(!signet_portal_request_headers_ok(true, "1 "));
+    CHECK(!signet_portal_request_headers_ok(true, "00000001"));
 }
 
 static void test_origin_matches_host(void)
@@ -156,7 +149,7 @@ int main(void)
     RUN_TEST(test_builder_truncation_fails_without_underflow);
     RUN_TEST(test_json_escaping_and_utf8);
     RUN_TEST(test_content_type_json);
-    RUN_TEST(test_request_guard_accepts_signet_and_legacy_headers);
+    RUN_TEST(test_request_guard_requires_canonical_signet_header);
     RUN_TEST(test_origin_matches_host);
     RUN_TEST(test_console_query_and_header_format);
     printf("test_portal_logic: all tests passed\n");

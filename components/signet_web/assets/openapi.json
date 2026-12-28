@@ -3,7 +3,7 @@
   "info": {
     "title": "Signet One API",
     "version": "0.1.0",
-    "description": "Self-hosted OpenAPI reference for the Signet One ESP32-S3 firmware portal. It documents the eight existing device endpoints available on the setup access-point portal and the normal tailnet HTTPS portal, including shared portal guards, CSRF headers, configuration schema v3, console cursor semantics, OTA upload rules and SSH-agent frame relay. No external services or credentials are required to use the portal."
+    "description": "Self-hosted OpenAPI reference for the Signet One ESP32-S3 firmware portal. It documents the eight existing device endpoints available on the setup access-point portal and the normal tailnet HTTPS portal, including shared portal guards, CSRF headers, configuration schema v4, console cursor semantics, OTA upload rules and SSH-agent frame relay. No external services or credentials are required to use the portal."
   },
   "servers": [
     {
@@ -55,7 +55,7 @@
         ],
         "operationId": "getStatus",
         "summary": "Read device status",
-        "description": "Return firmware version, portal mode, Wi-Fi/VPN phases, login-probe state, FQDN, ACME certificate state, HTTPS availability and the running OTA partition. Available on the setup portal (HTTP at 192.168.4.1, only from the setup AP subnet 192.168.4.0/24) and on the normal portal over tailnet HTTPS; when web_tailnet_only is enabled, a non-tailnet peer can receive 403. The setup boolean reports which portal served this request. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
+        "description": "Return firmware version, portal mode, Wi-Fi/VPN phases, login-probe state, FQDN, ACME certificate state, HTTPS availability and the running OTA partition. Available on the setup portal (HTTP at 192.168.4.1, only from the setup AP subnet 192.168.4.0/24) and on the normal portal over tailnet HTTPS; when web_tailnet_only is enabled, a non-tailnet peer can receive 403. The setup boolean reports which portal served this request. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
         "responses": {
           "200": {
             "description": "Current device status as a JSON object.",
@@ -130,7 +130,7 @@
         ],
         "operationId": "getConsole",
         "summary": "Read serial console log mirror",
-        "description": "Read the RAM-only ESP_LOG ring mirror as text/plain; charset=utf-8. Available on the setup portal (host 192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. With no after parameter the response is the full current ring snapshot (up to 8192 bytes), X-Signet-Console-Cursor is the latest device cursor and X-Signet-Console-Dropped is 0. Pass the returned cursor as after on the next poll to receive only newer bytes; if after is older than the retained window, all retained bytes are returned and X-Signet-Console-Dropped reports the overwritten gap. An after cursor ahead of the device (for example after a reboot) resynchronizes to the full retained snapshot, and cursors wrap modulo 2^32. An invalid after value returns 400. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
+        "description": "Read the RAM-only ESP_LOG ring mirror as text/plain; charset=utf-8. Available on the setup portal (host 192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. With no after parameter the response is the full current ring snapshot (up to 8192 bytes), X-Signet-Console-Cursor is the latest device cursor and X-Signet-Console-Dropped is 0. Pass the returned cursor as after on the next poll to receive only newer bytes; if after is older than the retained window, all retained bytes are returned and X-Signet-Console-Dropped reports the overwritten gap. An after cursor ahead of the device (for example after a reboot) resynchronizes to the full retained snapshot, and cursors wrap modulo 2^32. An invalid after value returns 400. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
         "parameters": [
           {
             "name": "after",
@@ -218,7 +218,7 @@
         ],
         "operationId": "getConfig",
         "summary": "Read public configuration",
-        "description": "Return the current public configuration using schema version 3. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Secrets are write-only: Wi-Fi passwords and vpn_auth_key are never returned; only has_password and has_vpn_auth_key flags are exposed. wifi_networks is priority ordered with up to 8 entries, and legacy wifi_ssid/has_wifi_password mirror the first network. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
+        "description": "Return the current public configuration using schema version 4. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Secrets are write-only: Wi-Fi passwords and vpn_auth_key are never returned; only has_password and has_vpn_auth_key flags are exposed. wifi_networks is priority ordered with up to 8 entries, and first-network convenience wifi_ssid/has_wifi_password mirror the first network. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
         "responses": {
           "200": {
             "description": "Public configuration without secret values.",
@@ -228,10 +228,10 @@
                   "$ref": "#/components/schemas/ConfigPublic"
                 },
                 "examples": {
-                  "schema_v3": {
+                  "schema_v4": {
                     "summary": "Configuration with two priority-ordered networks and write-only secrets indicated by flags",
                     "value": {
-                      "schema_version": 3,
+                      "schema_version": 4,
                       "wifi_networks": [
                         {
                           "ssid": "Lab Wi-Fi",
@@ -256,7 +256,10 @@
                       "has_vpn_auth_key": true,
                       "web_https": true,
                       "web_tailnet_only": true,
-                      "same_user_only": false
+                      "same_user_only": false,
+                      "led_brightness": 15,
+                      "quiet_enabled": true,
+                      "quiet_grace_seconds": 60
                     }
                   }
                 }
@@ -297,18 +300,18 @@
         ],
         "operationId": "updateConfig",
         "summary": "Update configuration",
-        "description": "Apply a partial configuration update (schema version 3). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read. On the setup portal a login-mode update can return login true without rebooting; other updates return reboot true and schedule a restart after about 800 ms.",
+        "description": "Apply a partial configuration update (schema version 4). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read. On the setup portal a login-mode update can return login true without rebooting; other updates return reboot true and schedule a restart after about 800 ms.",
         "x-signet-confirm": "Applying configuration can restart or disconnect the device. On the normal portal the JSON response is sent before an approximately 800 ms delayed reboot; saving can also change Wi-Fi, VPN, HTTPS, hostname or tailnet-only availability and lock out the current connection.",
         "requestBody": {
           "required": true,
-          "description": "Partial configuration object in schema version 3. Secrets are write-only.",
+          "description": "Partial configuration object in schema version 4. Secrets are write-only.",
           "content": {
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/ConfigUpdate"
               },
               "example": {
-                "schema_version": 3,
+                "schema_version": 4,
                 "wifi_networks": [
                   {
                     "ssid": "Lab Wi-Fi",
@@ -328,7 +331,10 @@
                 "vpn_auth_key": null,
                 "web_https": true,
                 "web_tailnet_only": true,
-                "same_user_only": false
+                "same_user_only": false,
+                "led_brightness": 15,
+                "quiet_enabled": true,
+                "quiet_grace_seconds": 60
               }
             }
           }
@@ -401,7 +407,7 @@
             }
           },
           "403": {
-            "description": "Portal guard or POST protection rejected the request (wrong Origin, missing X-Signet-Request or legacy X-MIRA-Request header, wrong Content-Type, or access restriction).",
+            "description": "Portal guard or POST protection rejected the request (wrong Origin, missing or invalid X-Signet-Request header, wrong Content-Type, or access restriction).",
             "content": {
               "application/json": {
                 "schema": {
@@ -423,7 +429,7 @@
         ],
         "operationId": "scanWifi",
         "summary": "Scan nearby Wi-Fi networks",
-        "description": "Run a blocking Wi-Fi scan and return up to 16 visible non-empty SSIDs sorted strongest RSSI first. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), an exact same-host Origin when the browser sends one, and Content-Type: application/json. Send an empty request body; the JSON Content-Type header is still required by the protection check. If the scan cannot start the endpoint returns 200 with an empty networks array.",
+        "description": "Run a blocking Wi-Fi scan and return up to 16 visible non-empty SSIDs sorted strongest RSSI first. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Send an empty request body; the JSON Content-Type header is still required by the protection check. If the scan cannot start the endpoint returns 200 with an empty networks array.",
         "responses": {
           "200": {
             "description": "Scan results sorted by descending RSSI (at most 16 networks).",
@@ -485,7 +491,7 @@
         ],
         "operationId": "rebootDevice",
         "summary": "Reboot the device",
-        "description": "Schedule a device restart. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), an exact same-host Origin when the browser sends one, and Content-Type: application/json. Send an empty request body; the JSON Content-Type header is still required by the protection check. The JSON response is sent before the connection drops, about 500 ms later.",
+        "description": "Schedule a device restart. Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Send an empty request body; the JSON Content-Type header is still required by the protection check. The JSON response is sent before the connection drops, about 500 ms later.",
         "x-signet-confirm": "Rebooting disconnects the portal and any active console, OTA or agent session. The HTTP response is sent before the restart, but the device may disconnect before the client reads it.",
         "responses": {
           "200": {
@@ -530,7 +536,7 @@
         ],
         "operationId": "uploadOta",
         "summary": "Upload firmware to the inactive OTA slot",
-        "description": "Stream an ESP-IDF application image into the inactive OTA partition. Normal-mode only: registered only on the normal portal over tailnet HTTPS; it is not available on the setup portal (192.168.4.1, only accepted from the setup AP subnet 192.168.4.0/24), and web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted) and an exact same-host Origin when the browser sends one. Send Content-Type: application/octet-stream with an exact decimal Content-Length equal to the body size; Content-Length must be between 1 and 0x1F0000 bytes (2031616 bytes, the application slot size). Upload the raw app image build/signet_one.bin, not the merged image (dist/signet_one-<version>.bin or build/signet_one_merged.bin). A successful upload writes the slot, returns 200 OtaResult and schedules a restart about 1 second later, so the connection may drop before the response is read. A busy portal returns 409 Conflict during another OTA or agent operation. While uploading, the device display shows progress; after boot, rollback/health confirmation protects against an unconfirmed or bad image. Verify the new firmware with GET /api/status (version and active_partition).",
+        "description": "Stream an ESP-IDF application image into the inactive OTA partition. Normal-mode only: registered only on the normal portal over tailnet HTTPS; it is not available on the setup portal (192.168.4.1, only accepted from the setup AP subnet 192.168.4.0/24), and web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 and an exact same-host Origin when the browser sends one. Send Content-Type: application/octet-stream with an exact decimal Content-Length equal to the body size; Content-Length must be between 1 and 0x1F0000 bytes (2031616 bytes, the application slot size). Upload the raw app image build/signet_one.bin, not the merged image (dist/signet_one-<version>.bin or build/signet_one_merged.bin). A successful upload writes the slot, returns 200 OtaResult and schedules a restart about 1 second later, so the connection may drop before the response is read. A busy portal returns 409 Conflict during another OTA or agent operation. While uploading, the device display shows progress; after boot, rollback/health confirmation protects against an unconfirmed or bad image. Verify the new firmware with GET /api/status (version and active_partition).",
         "x-signet-confirm": "Uploading firmware writes the inactive OTA slot and restarts the device about 1 second after a successful response; the connection may drop before the response is read. Confirm the file is the raw app image build/signet_one.bin, not the merged image, and avoid power loss during the upload.",
         "requestBody": {
           "required": true,
@@ -596,7 +602,7 @@
             }
           },
           "403": {
-            "description": "Normal portal tailnet restriction (non-tailnet peer with web_tailnet_only) or POST protection failure (missing X-Signet-Request/legacy header or bad Origin). This route is registered only on the normal portal, so setup-portal requests never reach this check.",
+            "description": "Normal portal tailnet restriction (non-tailnet peer with web_tailnet_only) or POST protection failure (missing or invalid X-Signet-Request header or bad Origin). This route is registered only on the normal portal, so setup-portal requests never reach this check.",
             "content": {
               "application/json": {
                 "schema": {
@@ -657,7 +663,7 @@
         ],
         "operationId": "agentRequest",
         "summary": "Relay one SSH-agent request frame",
-        "description": "Relay one bounded SSH-agent request to the USB HID agent runtime and return its raw response frame. Normal-mode only: registered only on the normal portal over tailnet HTTPS; it is not available on the setup portal (192.168.4.1, only accepted from the setup AP subnet 192.168.4.0/24), and web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted) and an exact same-host Origin when the browser sends one; missing protection headers return 400 on this endpoint. Send Content-Type: application/octet-stream with an exact Content-Length between 5 and 4096 bytes containing one 4-byte big-endian length-prefixed SSH-agent frame (the 4-byte length counts the 1-byte message type plus its payload). The response is the raw SSH-agent response frame as application/octet-stream. A busy portal returns 409 Conflict, a stalled upload can return 408 Request Timeout, bad headers/length return 400 and agent failures return 500. Host clients normally use the standalone bridge client in signet-bridge/tools/signet_ssh_agent_bridge/ (described in README.md) rather than calling this endpoint directly.",
+        "description": "Relay one bounded SSH-agent request to the USB HID agent runtime and return its raw response frame. Normal-mode only: registered only on the normal portal over tailnet HTTPS; it is not available on the setup portal (192.168.4.1, only accepted from the setup AP subnet 192.168.4.0/24), and web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1 and an exact same-host Origin when the browser sends one; missing protection headers return 400 on this endpoint. Send Content-Type: application/octet-stream with an exact Content-Length between 5 and 4096 bytes containing one 4-byte big-endian length-prefixed SSH-agent frame (the 4-byte length counts the 1-byte message type plus its payload). The response is the raw SSH-agent response frame as application/octet-stream. A busy portal returns 409 Conflict, a stalled upload can return 408 Request Timeout, bad headers/length return 400 and agent failures return 500. Host clients normally use the standalone bridge client in signet-bridge/tools/signet_ssh_agent_bridge/ (described in README.md) rather than calling this endpoint directly.",
         "requestBody": {
           "required": true,
           "description": "One complete SSH-agent protocol frame: 4-byte big-endian payload length (counting the type byte plus payload) followed by the type byte and payload, 5..4096 bytes total.",
@@ -931,12 +937,12 @@
       },
       "ConfigPublic": {
         "type": "object",
-        "description": "Public configuration response (schema version 3). Secret values are never returned.",
+        "description": "Public configuration response (schema version 4). Secret values are never returned.",
         "properties": {
           "schema_version": {
             "type": "integer",
-            "const": 3,
-            "description": "Configuration schema version; always 3."
+            "const": 4,
+            "description": "Configuration schema version; always 4."
           },
           "wifi_networks": {
             "type": "array",
@@ -949,11 +955,11 @@
           "wifi_ssid": {
             "type": "string",
             "maxLength": 32,
-            "description": "Legacy first-network SSID, or empty when no network is stored."
+            "description": "First-network convenience SSID, or empty when no network is stored."
           },
           "has_wifi_password": {
             "type": "boolean",
-            "description": "Legacy flag equivalent to first network has_password."
+            "description": "First-network convenience flag equivalent to the first network has_password."
           },
           "hostname": {
             "type": "string",
@@ -994,6 +1000,25 @@
           "same_user_only": {
             "type": "boolean",
             "description": "Whether tag-based same-user filtering is required."
+          },
+          "led_brightness": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "default": 15,
+            "description": "Persisted status-LED brightness in percent (0 turns LED output off)."
+          },
+          "quiet_enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Whether display-only quiet mode is enabled; false keeps the display on."
+          },
+          "quiet_grace_seconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 86400,
+            "default": 60,
+            "description": "Inactivity seconds before quiet mode starts while Wi-Fi/VPN/HTTPS remain online."
           }
         },
         "required": [
@@ -1009,10 +1034,13 @@
           "has_vpn_auth_key",
           "web_https",
           "web_tailnet_only",
-          "same_user_only"
+          "same_user_only",
+          "led_brightness",
+          "quiet_enabled",
+          "quiet_grace_seconds"
         ],
         "example": {
-          "schema_version": 3,
+          "schema_version": 4,
           "wifi_networks": [
             {
               "ssid": "Lab Wi-Fi",
@@ -1037,7 +1065,10 @@
           "has_vpn_auth_key": true,
           "web_https": true,
           "web_tailnet_only": true,
-          "same_user_only": false
+          "same_user_only": false,
+          "led_brightness": 15,
+          "quiet_enabled": true,
+          "quiet_grace_seconds": 60
         }
       },
       "WifiNetworkInput": {
@@ -1085,12 +1116,12 @@
       },
       "ConfigUpdate": {
         "type": "object",
-        "description": "Partial configuration update (schema version 3). Omitted fields keep stored values; secrets are write-only.",
+        "description": "Partial configuration update (schema version 4). Omitted fields keep stored values; secrets are write-only.",
         "properties": {
           "schema_version": {
             "type": "integer",
-            "const": 3,
-            "description": "Configuration schema version; when present it must be 3."
+            "const": 4,
+            "description": "Configuration schema version; when present it must be 4."
           },
           "wifi_networks": {
             "type": "array",
@@ -1104,12 +1135,12 @@
           "wifi_ssid": {
             "type": "string",
             "maxLength": 32,
-            "description": "Legacy first-network SSID. Prefer wifi_networks for schema version 3."
+            "description": "First-network convenience SSID. Prefer wifi_networks."
           },
           "wifi_password": {
             "type": "string",
             "maxLength": 64,
-            "description": "Legacy first-network password. Blank preserves the stored secret; a non-empty password with an open/OWE first network switches that network to wpa2-psk."
+            "description": "First-network convenience password. Blank preserves the stored secret; a non-empty password with an open/OWE first network switches that network to wpa2-psk."
           },
           "hostname": {
             "type": "string",
@@ -1154,10 +1185,29 @@
           "same_user_only": {
             "type": "boolean",
             "description": "Require same-user tag matching."
+          },
+          "led_brightness": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100,
+            "default": 15,
+            "description": "Set the persisted status-LED brightness in percent 0..100 (0 turns LED output off)."
+          },
+          "quiet_enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable or disable display-only quiet mode; false keeps the display on."
+          },
+          "quiet_grace_seconds": {
+            "type": "integer",
+            "minimum": 5,
+            "maximum": 86400,
+            "default": 60,
+            "description": "Set the inactivity grace in seconds before quiet mode starts."
           }
         },
         "example": {
-          "schema_version": 3,
+          "schema_version": 4,
           "wifi_networks": [
             {
               "ssid": "Lab Wi-Fi",
@@ -1177,7 +1227,10 @@
           "vpn_auth_key": null,
           "web_https": true,
           "web_tailnet_only": true,
-          "same_user_only": false
+          "same_user_only": false,
+          "led_brightness": 15,
+          "quiet_enabled": true,
+          "quiet_grace_seconds": 60
         }
       },
       "ConfigUpdateResult": {
@@ -1388,7 +1441,7 @@
         "id": "guards-and-headers",
         "title": "Request guards, headers and Origin rules",
         "body": [
-          "Every state-changing POST requires X-Signet-Request: 1. The legacy X-MIRA-Request: 1 header is also accepted; if both are present each must be 1. When a browser sends an Origin header it must match the request Host and scheme exactly (http://192.168.4.1 on setup, https://<device-fqdn> on the normal portal); requests without Origin are allowed.",
+          "Every state-changing POST requires X-Signet-Request: 1 with the exact value 1; no other request-guard header is accepted. When a browser sends an Origin header it must match the request Host and scheme exactly (http://192.168.4.1 on setup, https://<device-fqdn> on the normal portal); requests without Origin are allowed.",
           "JSON POSTs (POST /api/config, POST /api/scan and POST /api/reboot) require Content-Type: application/json, even for the empty-body scan and reboot requests. Binary POSTs require Content-Type: application/octet-stream plus an exact decimal Content-Length. POST /api/agent/request returns 400 for missing protection headers, while config/scan/reboot/OTA protection failures return 403.",
           "All responses carry strict security headers including Cache-Control: no-store and a self-only Content-Security-Policy. Unknown GET /api paths return a JSON 404 instead of the main portal HTML."
         ],
@@ -1406,11 +1459,12 @@
         ]
       },
       {
-        "id": "config-schema-v3",
-        "title": "Configuration schema v3 and secret handling",
+        "id": "config-schema-v4",
+        "title": "Configuration schema v4 and secret handling",
         "body": [
-          "GET /api/config returns schema_version 3 plus wifi_networks (up to 8 priority-ordered entries with ssid, security, has_password and identity), the legacy first-network wifi_ssid and has_wifi_password fields, hostname, vpn_enabled, vpn_control_url, vpn_control_public_key, vpn_hostname, has_vpn_auth_key, web_https, web_tailnet_only and same_user_only. Passwords and the VPN auth key are write-only; responses only expose has_password and has_vpn_auth_key booleans.",
-          "POST /api/config accepts a partial ConfigUpdate object. Omitted fields keep their stored values, while schema_version (when present) must be 3. wifi_networks has 1..8 priority-ordered entries; each requires ssid (max 32) and security (open, owe, wpa2-psk, wpa3-psk, wpa2-enterprise or wpa3-enterprise), with optional password (max 64) and identity (max 64). A blank password or omitted identity preserves the previously saved secret for a matching SSID. Open/OWE entries store no credentials (any supplied credentials are discarded); PSK requires an 8-63 character password and no identity; enterprise requires a printable identity and printable non-empty password.",
+          "GET /api/config returns schema version 4 (schema_version 4) plus wifi_networks (up to 8 priority-ordered entries with ssid, security, has_password and identity), the first-network convenience wifi_ssid and has_wifi_password fields, hostname, vpn_enabled, vpn_control_url, vpn_control_public_key, vpn_hostname, has_vpn_auth_key, web_https, web_tailnet_only, same_user_only, led_brightness, quiet_enabled and quiet_grace_seconds. Passwords and the VPN auth key are write-only; responses only expose has_password and has_vpn_auth_key booleans.",
+          "POST /api/config accepts a partial ConfigUpdate object. Omitted fields keep their stored values, while schema_version (when present) must be 4. wifi_networks has 1..8 priority-ordered entries; each requires ssid (max 32) and security (open, owe, wpa2-psk, wpa3-psk, wpa2-enterprise or wpa3-enterprise), with optional password (max 64) and identity (max 64). A blank password or omitted identity preserves the previously saved secret for a matching SSID. Open/OWE entries store no credentials (any supplied credentials are discarded); PSK requires an 8-63 character password and no identity; enterprise requires a printable identity and printable non-empty password.",
+          "The schema-4 display settings are led_brightness (integer percent 0..100, default 15; 0 turns LED output off), quiet_enabled (boolean, default true; false keeps the display on), and quiet_grace_seconds (integer seconds 5..86400, default 60; inactivity before display-only quiet mode while Wi-Fi/VPN/HTTPS stay online). The embedded portal exposes them in its Device & display section, disables/dims the grace input while quiet mode is off, and submits all three in POST /api/config. Invalid types or out-of-range values reject the update without mutating live configuration.",
           "vpn_auth_key is string-or-null: null clears the stored key, blank or omitted preserves it, and a non-empty value replaces it. An empty stored VPN auth key is valid and requests an interactive browser login URL. Hostname and vpn_hostname allow letters, digits and inner hyphens (max 32 and 64); vpn_control_url is empty or http(s) with max 128 characters.",
           "On the normal portal a successful save returns ConfigUpdateResult {ok, reboot} and schedules a restart after about 800 ms; browser-login VPN configurations also return setup_login: true so the next boot keeps the setup portal available for the AuthURL. On the setup portal a login configuration can return {ok: true, reboot: false, login: true}; other setup updates return {ok: true, reboot: true}. The HTTP response is sent before rebooting, so clients should tolerate a disconnect. Use X-Signet-Request: 1, a same-host Origin header and Content-Type: application/json."
         ],
@@ -1426,19 +1480,19 @@
             "text": "curl --fail --cacert ca.pem \\\n  -H 'X-Signet-Request: 1' \\\n  -H 'Content-Type: application/json' \\\n  -H 'Origin: https://mira-one.tailnet.ts.net' \\\n  -d @config-update.json \\\n  https://mira-one.tailnet.ts.net/api/config"
           },
           {
-            "title": "Config update example (schema_version 3, blank password keeps stored secret, null clears VPN key)",
+            "title": "Config update example (schema_version 4, blank password keeps stored secret, null clears VPN key)",
             "language": "json",
-            "text": "{\n  \"schema_version\": 3,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"password\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\"\n    }\n  ],\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"vpn_auth_key\": null,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false\n}"
+            "text": "{\n  \"schema_version\": 4,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"password\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\"\n    }\n  ],\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"vpn_auth_key\": null,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60\n}"
           },
           {
             "title": "Public configuration response example",
             "language": "json",
-            "text": "{\n  \"schema_version\": 3,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"has_password\": true,\n      \"identity\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\",\n      \"has_password\": false,\n      \"identity\": \"\"\n    }\n  ],\n  \"wifi_ssid\": \"Lab Wi-Fi\",\n  \"has_wifi_password\": true,\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"has_vpn_auth_key\": true,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false\n}"
+            "text": "{\n  \"schema_version\": 4,\n  \"wifi_networks\": [\n    {\n      \"ssid\": \"Lab Wi-Fi\",\n      \"security\": \"wpa2-psk\",\n      \"has_password\": true,\n      \"identity\": \"\"\n    },\n    {\n      \"ssid\": \"Guest\",\n      \"security\": \"open\",\n      \"has_password\": false,\n      \"identity\": \"\"\n    }\n  ],\n  \"wifi_ssid\": \"Lab Wi-Fi\",\n  \"has_wifi_password\": true,\n  \"hostname\": \"mira-one\",\n  \"vpn_enabled\": true,\n  \"vpn_control_url\": \"https://control.example.ts.net\",\n  \"vpn_control_public_key\": \"REDACTED_CONTROL_PUBLIC_KEY\",\n  \"vpn_hostname\": \"mira-one.tailnet.ts.net\",\n  \"has_vpn_auth_key\": true,\n  \"web_https\": true,\n  \"web_tailnet_only\": true,\n  \"same_user_only\": false,\n  \"led_brightness\": 15,\n  \"quiet_enabled\": true,\n  \"quiet_grace_seconds\": 60\n}"
           },
           {
             "title": "Config update response examples",
             "language": "json",
-            "text": "[\n  {\n    \"scenario\": \"setup login\",\n    \"response\": {\"ok\": true, \"reboot\": false, \"login\": true}\n  },\n  {\n    \"scenario\": \"normal reboot\",\n    \"response\": {\"ok\": true, \"reboot\": true}\n  },\n  {\n    \"scenario\": \"setup immediate reboot\",\n    \"response\": {\"ok\": true, \"reboot\": true}\n  }\n]"
+            "text": "[\n  {\n    \"scenario\": \"setup login\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": false,\n      \"login\": true\n    }\n  },\n  {\n    \"scenario\": \"normal reboot\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": true\n    }\n  },\n  {\n    \"scenario\": \"setup immediate reboot\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": true\n    }\n  }\n]"
           }
         ]
       },
@@ -1462,7 +1516,7 @@
         "id": "ota",
         "title": "OTA firmware uploads",
         "body": [
-          "POST /api/ota is available only on the normal portal over tailnet HTTPS. It requires X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted), a same-host Origin when present, Content-Type: application/octet-stream and an exact decimal Content-Length. The body must be the raw ESP-IDF app image build/signet_one.bin, not the merged release/flash image (dist/signet_one-<version>.bin or build/signet_one_merged.bin), with length 1..2031616 bytes (0x1F0000, the app slot size).",
+          "POST /api/ota is available only on the normal portal over tailnet HTTPS. It requires X-Signet-Request: 1, a same-host Origin when present, Content-Type: application/octet-stream and an exact decimal Content-Length. The body must be the raw ESP-IDF app image build/signet_one.bin, not the merged release/flash image (dist/signet_one-<version>.bin or build/signet_one_merged.bin), with length 1..2031616 bytes (0x1F0000, the app slot size).",
           "A successful upload returns OtaResult {ok, partition, bytes, restarting: true} and schedules a restart about 1 second later; the connection may drop before the response is read, so show a clear 'device may be restarting' state and use a long timeout. While uploading, the device display shows OTA progress. During upload the portal is busy: another OTA or agent request receives 409 Conflict. After reboot, the bootloader/application health confirmation can roll back an unconfirmed or unhealthy image; verify success by polling GET /api/status and checking active_partition and version after the device returns.",
           "Error responses use JSON Error bodies: 400 for invalid Content-Length, length mismatch, stalled/truncated uploads after retry exhaustion ('upload failed or truncated'), rejected images or bad uploads; 403 for tailnet restriction or missing protection headers (this route is registered only on the normal portal, so setup-portal requests are unknown-route responses rather than 403); 409 when busy; 413 when the declared length exceeds the slot capacity; and 500 for partition/flash failures."
         ],
@@ -1488,7 +1542,7 @@
         "id": "agent",
         "title": "SSH-agent request relay",
         "body": [
-          "POST /api/agent/request is available only on the normal portal over tailnet HTTPS and is not registered on the setup portal. It requires X-Signet-Request: 1 (legacy X-MIRA-Request: 1 accepted) and a same-host Origin when present; unlike the other POST endpoints, missing protection headers return 400. The body must be Content-Type: application/octet-stream with an exact Content-Length of 5..4096 bytes containing one complete SSH-agent frame: a 4-byte big-endian length prefix (counting the 1-byte message type plus payload), followed by the type byte and payload. For example, an SSH_AGENTC_REQUEST_IDENTITIES message (type 11) is the 5 bytes 00 00 00 01 0b.",
+          "POST /api/agent/request is available only on the normal portal over tailnet HTTPS and is not registered on the setup portal. It requires X-Signet-Request: 1 and a same-host Origin when present; unlike the other POST endpoints, missing protection headers return 400. The body must be Content-Type: application/octet-stream with an exact Content-Length of 5..4096 bytes containing one complete SSH-agent frame: a 4-byte big-endian length prefix (counting the 1-byte message type plus payload), followed by the type byte and payload. For example, an SSH_AGENTC_REQUEST_IDENTITIES message (type 11) is the 5 bytes 00 00 00 01 0b.",
           "The 200 response is the raw SSH-agent response frame as application/octet-stream (maximum 4096 bytes), for example an identities answer or failure message. The portal serializes OTA and agent work; a busy portal returns 409 Conflict, a stalled upload can return 408 Request Timeout, malformed headers/body return 400 and runtime failures return 500. Every signature requires physical YubiKey touch on the device.",
           "Applications do not normally call this endpoint directly. The host-side bridge client in signet-bridge/tools/signet_ssh_agent_bridge/ exposes a local SSH_AUTH_SOCK, frames local SSH-agent messages, sends them to this endpoint over verified HTTPS through the tailnet, and returns the raw response to the local agent client. The firmware repository README points to that external bridge project."
         ],
@@ -1505,7 +1559,7 @@
         "title": "tools/device_web.py helper",
         "body": [
           "The stdlib-only helper tools/device_web.py provides status, console and OTA commands. Its --base option defaults to the setup portal http://192.168.4.1; pass the normal HTTPS base URL for tailnet access. TLS certificate and hostname verification stay enabled; use --cafile PATH for a private CA instead of disabling verification.",
-          "status prints pretty JSON. console prints one snapshot, optionally with --after N; --follow keeps polling using X-Signet-Console-Cursor, warns about dropped bytes or backward cursor resets, retries transient failures with backoff and exits on Ctrl-C. ota sends the exact image bytes as application/octet-stream with X-Signet-Request: 1 and legacy X-MIRA-Request: 1 and uploads only the raw app image build/signet_one.bin."
+          "status prints pretty JSON. console prints one snapshot, optionally with --after N; --follow keeps polling using X-Signet-Console-Cursor, warns about dropped bytes or backward cursor resets, retries transient failures with backoff and exits on Ctrl-C. ota sends the exact image bytes as application/octet-stream with X-Signet-Request: 1 and uploads only the raw app image build/signet_one.bin."
         ],
         "code": [
           {

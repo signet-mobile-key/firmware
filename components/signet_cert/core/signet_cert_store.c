@@ -3,7 +3,7 @@
 #include <string.h>
 #include "nvs.h"
 
-/* Storage keys are legacy literals shared with older firmware; keep them
+/* Storage keys are preserved literals shared with earlier firmware; keep them
  * unchanged so OTA reuses existing certificates and ACME account metadata. */
 static const char *const KEY_CERT = "cert";
 static const char *const KEY_KEY = "key";

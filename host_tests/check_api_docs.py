@@ -52,8 +52,12 @@ REQUIRED_GUIDE_TERMS = [
     "origin",
     "curl",
     "schema_version",
+    "schema version 4",
     "wifi_networks",
     "vpn_auth_key",
+    "led_brightness",
+    "quiet_enabled",
+    "quiet_grace_seconds",
     "console",
     "x-signet-console-cursor",
     "ota",
@@ -64,6 +68,27 @@ REQUIRED_GUIDE_TERMS = [
     "device_web.py",
     "192.168.4.1",
 ]
+
+DISPLAY_SETTINGS = {
+    "led_brightness": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 100,
+        "default": 15,
+    },
+    "quiet_enabled": {
+        "type": "boolean",
+        "default": True,
+    },
+    "quiet_grace_seconds": {
+        "type": "integer",
+        "minimum": 5,
+        "maximum": 86400,
+        "default": 60,
+    },
+}
+
+FORBIDDEN_IDENTITY_TERMS = ("x-mira-request", "mira_idf_dir", "legacy")
 
 
 def load_spec() -> dict[str, Any]:
@@ -250,6 +275,103 @@ def check_operations(
                     f"{label}: {op_id} description must mention normal-mode/tailnet restriction"
                 )
 
+        if op_id in ("getConfig", "updateConfig"):
+            if "schema version 4" not in lower_desc:
+                errors.append(
+                    f"{label}: description must mention configuration schema version 4"
+                )
+
+
+def check_config_example(
+    node: Any, location: str, errors: list[str]
+) -> None:
+    if isinstance(node, dict):
+        schema_version = node.get("schema_version")
+        looks_like_config = not location.endswith(".properties") and (
+            any(field in node for field in DISPLAY_SETTINGS)
+            or ("schema_version" in node and not isinstance(schema_version, dict))
+        )
+        if looks_like_config:
+            if not isinstance(schema_version, int) or isinstance(schema_version, bool):
+                errors.append(
+                    f"{location}: config example schema_version must be integer 4 "
+                    f"(found {schema_version!r})"
+                )
+            elif schema_version != 4:
+                errors.append(
+                    f"{location}: schema_version example must be 4 "
+                    f"(found {schema_version!r})"
+                )
+            for field in DISPLAY_SETTINGS:
+                if field not in node:
+                    errors.append(
+                        f"{location}: schema_version 4 example is missing {field!r}"
+                    )
+        for key, value in node.items():
+            check_config_example(value, f"{location}.{key}", errors)
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            check_config_example(item, f"{location}[{index}]", errors)
+
+
+def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
+    components = spec.get("components")
+    schemas = components.get("schemas") if isinstance(components, dict) else None
+    if not isinstance(schemas, dict):
+        errors.append("components.schemas must be an object")
+        return
+    for schema_name in ("ConfigPublic", "ConfigUpdate"):
+        schema = schemas.get(schema_name)
+        label = f"components.schemas.{schema_name}"
+        if not isinstance(schema, dict):
+            errors.append(f"{label} is missing")
+            continue
+        properties = schema.get("properties")
+        if not isinstance(properties, dict):
+            errors.append(f"{label}.properties must be an object")
+            continue
+        schema_version = properties.get("schema_version")
+        if not isinstance(schema_version, dict):
+            errors.append(f"{label}.properties.schema_version is missing")
+        else:
+            if schema_version.get("type") != "integer":
+                errors.append(f"{label}.schema_version must be an integer schema")
+            if schema_version.get("const") != 4:
+                errors.append(f"{label}.schema_version const must be 4")
+        for field, expected in DISPLAY_SETTINGS.items():
+            prop = properties.get(field)
+            if not isinstance(prop, dict):
+                errors.append(f"{label}.properties.{field} is missing")
+                continue
+            if prop.get("type") != expected["type"]:
+                errors.append(
+                    f"{label}.{field} type must be {expected['type']!r}"
+                )
+            for key in ("minimum", "maximum", "default"):
+                if key in expected and prop.get(key) != expected[key]:
+                    errors.append(
+                        f"{label}.{field}.{key} must be {expected[key]!r}"
+                    )
+        example = schema.get("example")
+        if not isinstance(example, dict):
+            errors.append(f"{label}.example must be an object")
+        else:
+            if example.get("schema_version") != 4:
+                errors.append(f"{label}.example.schema_version must be 4")
+            for field in DISPLAY_SETTINGS:
+                if field not in example:
+                    errors.append(f"{label}.example is missing {field!r}")
+        if schema_name == "ConfigPublic":
+            required = schema.get("required")
+            if not isinstance(required, list):
+                errors.append(f"{label}.required must be a list")
+            else:
+                for field in ("schema_version", *DISPLAY_SETTINGS):
+                    if field not in required:
+                        errors.append(f"{label}.required is missing {field!r}")
+
+    check_config_example(spec, "spec", errors)
+
 
 def collect_strings(node: Any, out: list[str]) -> None:
     if isinstance(node, str):
@@ -309,9 +431,11 @@ def check_guide(spec: dict[str, Any], errors: list[str]) -> None:
                     continue
                 if entry.get("language") == "json":
                     try:
-                        json.loads(entry["text"])
+                        parsed_example = json.loads(entry["text"])
                     except (TypeError, ValueError) as exc:
                         errors.append(f"{code_label}: invalid JSON example: {exc}")
+                    else:
+                        check_config_example(parsed_example, code_label, errors)
 
     strings: list[str] = []
     collect_strings(guide, strings)
@@ -405,6 +529,43 @@ def check_ui_asset_safety(names: list[str], contents: dict[str, str], errors: li
             errors.append(f"{name} must not contain @import")
         if re.search(r"url\s*\(\s*[\"']?\s*(?:https?:)?//", text, re.IGNORECASE):
             errors.append(f"{name} must not contain external url(...) references")
+
+
+def check_ui_css(css: str, errors: list[str]) -> None:
+    tokens = {
+        "--bg": "#edf1f3",
+        "--surface": "#fbfdfd",
+        "--ink": "#10191f",
+        "--text": "#17232b",
+        "--muted": "#485863",
+        "--accent": "#17618f",
+        "--accent-deep": "#0d486c",
+        "--ok": "#1f6a55",
+        "--danger": "#933c35",
+    }
+    for name, value in tokens.items():
+        if not re.search(
+            rf"{re.escape(name)}\s*:\s*{re.escape(value)}\b",
+            css,
+            re.IGNORECASE,
+        ):
+            errors.append(f"api.css must define light token {name}: {value}")
+    if re.search(r"color-scheme\s*:\s*dark", css, re.IGNORECASE):
+        errors.append("api.css must not force a dark color-scheme")
+    if re.search(r"prefers-color-scheme\s*:\s*dark", css, re.IGNORECASE):
+        errors.append("api.css must not include a dark-mode palette")
+    if not re.search(r"--radius\s*:\s*6px\b", css, re.IGNORECASE):
+        errors.append("api.css must use a 6px radius token")
+    if not re.search(r"linear-gradient\s*\(\s*var\(--grid\)", css):
+        errors.append("api.css must use the shared subtle grid background")
+    if not re.search(
+        r"(?:topbar|header)[^{]*\{[^}]*"
+        r"(?:box-shadow\s*:\s*inset\s+0\s+2px\s+0\s+var\(--accent\)|"
+        r"border-(?:top|bottom)[^;]*var\(--accent\))",
+        css,
+        re.DOTALL | re.IGNORECASE,
+    ):
+        errors.append("api.css must accent the header with the accent token")
 
 
 def check_ui_js(js: str, errors: list[str]) -> None:
@@ -583,6 +744,24 @@ def check_ui_js(js: str, errors: list[str]) -> None:
         errors.append("api.js must mention reconnecting after a disconnect")
 
 
+def check_rejected_identity_wording(errors: list[str]) -> None:
+    targets = [SPEC_PATH] + [ASSETS_DIR / name for name in UI_ASSET_NAMES]
+    for path in targets:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue
+        lower = text.lower()
+        rel = path.relative_to(ROOT)
+        for term in FORBIDDEN_IDENTITY_TERMS:
+            if term in lower:
+                errors.append(
+                    f"{rel} must not contain retired identity wording {term!r}"
+                )
+
+
 def check_ui(errors: list[str]) -> None:
     contents: dict[str, str] = {}
     present: list[str] = []
@@ -606,6 +785,8 @@ def check_ui(errors: list[str]) -> None:
         check_ui_asset_safety(present, contents, errors)
     if "api.html" in contents:
         check_ui_html(contents["api.html"], errors)
+    if "api.css" in contents:
+        check_ui_css(contents["api.css"], errors)
     if "api.js" in contents:
         check_ui_js(contents["api.js"], errors)
 
@@ -941,8 +1122,10 @@ def main() -> int:
     errors: list[str] = []
     tag_names = check_structure(spec, errors)
     check_operations(spec, tag_names, errors)
+    check_config_schemas(spec, errors)
     check_refs(spec, errors)
     check_guide(spec, errors)
+    check_rejected_identity_wording(errors)
     check_ui(errors)
     check_wiring(errors)
 

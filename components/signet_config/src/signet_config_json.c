@@ -120,6 +120,35 @@ static bool json_bool(const char *json, const jsmntok_t *tok, bool *out)
     return false;
 }
 
+static signet_cfg_err_t parse_uint_setting(const char *json, const jsmntok_t *tok,
+                                           uint32_t min, uint32_t max, uint32_t *out)
+{
+    if (tok->type != JSMN_PRIMITIVE || tok->start >= tok->end) {
+        return SIGNET_CFG_ERR_JSON;
+    }
+    if (tok->end - tok->start > 1 && json[tok->start] == '0') {
+        /* JSON numbers do not allow leading zeros. */
+        return SIGNET_CFG_ERR_JSON;
+    }
+    uint32_t value = 0;
+    for (int i = tok->start; i < tok->end; i++) {
+        char c = json[i];
+        if (c < '0' || c > '9') {
+            return SIGNET_CFG_ERR_JSON;
+        }
+        uint32_t digit = (uint32_t)(c - '0');
+        if (value > (UINT32_MAX - digit) / 10u) {
+            return SIGNET_CFG_ERR_RANGE;
+        }
+        value = value * 10u + digit;
+    }
+    if (value < min || value > max) {
+        return SIGNET_CFG_ERR_RANGE;
+    }
+    *out = value;
+    return SIGNET_CFG_OK;
+}
+
 static signet_cfg_err_t apply_string_field(const char *json, const jsmntok_t *tok,
                                          char *dst, size_t cap, bool preserve_blank,
                                          char *err, size_t err_cap, const char *name)
@@ -395,13 +424,34 @@ signet_cfg_err_t signet_config_apply_json(signet_config_t *cfg, const char *json
                 set_err(err, err_cap, "same_user_only must be a boolean");
                 rc = SIGNET_CFG_ERR_JSON;
             }
+        } else if (token_equals(json, key, "led_brightness")) {
+            uint32_t parsed = 0;
+            rc = parse_uint_setting(json, val, 0, 100, &parsed);
+            if (rc == SIGNET_CFG_OK) {
+                tmp->led_brightness = (uint8_t)parsed;
+            } else {
+                set_err(err, err_cap, "led_brightness must be an integer 0-100");
+            }
+        } else if (token_equals(json, key, "quiet_enabled")) {
+            if (!json_bool(json, val, &tmp->quiet_enabled)) {
+                set_err(err, err_cap, "quiet_enabled must be a boolean");
+                rc = SIGNET_CFG_ERR_JSON;
+            }
+        } else if (token_equals(json, key, "quiet_grace_seconds")) {
+            uint32_t parsed = 0;
+            rc = parse_uint_setting(json, val, 5, 86400, &parsed);
+            if (rc == SIGNET_CFG_OK) {
+                tmp->quiet_grace_seconds = parsed;
+            } else {
+                set_err(err, err_cap, "quiet_grace_seconds must be an integer 5-86400");
+            }
         } else if (token_equals(json, key, "schema_version")) {
             if (val->type != JSMN_PRIMITIVE) {
                 set_err(err, err_cap, "schema_version must be a number");
                 rc = SIGNET_CFG_ERR_JSON;
             } else {
                 size_t n = (size_t)(val->end - val->start);
-                bool ok_schema = (n == 1 && json[val->start] == '3');
+                bool ok_schema = (n == 1 && json[val->start] == '4');
                 if (!ok_schema) {
                     set_err(err, err_cap, "unsupported config schema");
                     rc = SIGNET_CFG_ERR_UNSUPPORTED;
@@ -543,7 +593,15 @@ size_t signet_config_public_json(const signet_config_t *cfg, char *out, size_t c
     bool_field(&w, "has_vpn_auth_key", cfg->vpn_auth_key[0] != '\0', true);
     bool_field(&w, "web_https", cfg->web_https, true);
     bool_field(&w, "web_tailnet_only", cfg->web_tailnet_only, true);
-    bool_field(&w, "same_user_only", cfg->same_user_only, false);
+    bool_field(&w, "same_user_only", cfg->same_user_only, true);
+    snprintf(num, sizeof num, "%u", (unsigned)cfg->led_brightness);
+    puts_w(&w, "\"led_brightness\":");
+    puts_w(&w, num);
+    putc_w(&w, ',');
+    bool_field(&w, "quiet_enabled", cfg->quiet_enabled, true);
+    snprintf(num, sizeof num, "%u", (unsigned)cfg->quiet_grace_seconds);
+    puts_w(&w, "\"quiet_grace_seconds\":");
+    puts_w(&w, num);
     putc_w(&w, '}');
     if (out && cap) {
         out[w.pos < cap ? w.pos : cap - 1] = '\0';

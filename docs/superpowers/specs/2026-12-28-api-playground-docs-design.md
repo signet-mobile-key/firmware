@@ -111,12 +111,16 @@ Use OpenAPI 3.1 JSON with:
   - Setup requests only from the `192.168.4.0/24` AP subnet at `192.168.4.1`.
   - Normal requests over tailnet HTTPS; `web_tailnet_only` maybe rejects non-tailnet
     peers with `403`.
-  - State-changing requests requiring `X-Signet-Request: 1` (legacy
-    `X-MIRA-Request: 1` accepted), same-host `Origin` when present, JSON content
-    type for JSON POSTs, and `application/octet-stream` for OTA/agent.
+  - State-changing requests requiring only the canonical
+    `X-Signet-Request: 1` header with exact value `1`, same-host `Origin` when
+    present, JSON content type for JSON POSTs, and `application/octet-stream`
+    for OTA/agent.
   - Write-only secrets: config GET returns `has_*` flags, never passwords/keys.
-  - Config schema v3 semantics: up to 8 priority-ordered networks, blank password
-    keeps saved secret, `null` clears `vpn_auth_key`.
+  - Config schema v4 semantics: up to 8 priority-ordered networks, first-network
+    convenience `wifi_ssid`/`has_wifi_password` fields, blank password keeps
+    saved secret, `null` clears `vpn_auth_key`, and persisted display settings
+    `led_brightness` (0..100, default 15), `quiet_enabled` (default true), and
+    `quiet_grace_seconds` (5..86400, default 60).
   - Console cursor and `X-Signet-Console-Cursor` / `X-Signet-Console-Dropped`
     response headers.
   - OTA normal-mode-only restriction, exact `Content-Length`, image slot size,
@@ -165,7 +169,8 @@ The guide covers:
   for status, config read/update, scan, reboot, console (snapshot and cursor
   usage), OTA upload, and agent bridge usage.
 - `tools/device_web.py` examples for status, console, follow mode and OTA.
-- Config schema v3 field reference, secret handling and reboot implications.
+- Config schema v4 field reference including display settings, secret handling
+  and reboot implications.
 - Console ring/cursor behavior and headers.
 - OTA image selection (`build/signet_one.bin`, not merged image) and post-OTA
   status verification including `active_partition`.

@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Install the pinned ESP-IDF toolchain for the ESP32-S3 target.
-# Idempotent and non-interactive. Override the install directory with SIGNET_IDF_DIR
-# (legacy MIRA_IDF_DIR is also accepted as a fallback).
+# Idempotent and non-interactive. Override the install directory with SIGNET_IDF_DIR.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IDF_TAG="v5.5.7"
-IDF_DIR="${SIGNET_IDF_DIR:-${MIRA_IDF_DIR:-$HOME/.local/esp-idf-v5.5.7}}"
+IDF_DIR="${SIGNET_IDF_DIR:-$HOME/.local/esp-idf-v5.5.7}"
 ENV_FILE="$ROOT/scripts/idf_env.sh"
 export IDF_TOOLS_PATH="${IDF_TOOLS_PATH:-$HOME/.espressif}"
 export GIT_TERMINAL_PROMPT=0

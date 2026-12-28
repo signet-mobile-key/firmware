@@ -131,6 +131,17 @@ static void test_disabled_and_null_safe(void)
     CHECK(!signet_quiet_is_quiet(NULL));
 }
 
+static void test_config_quiet_grace_ms(void)
+{
+    CHECK(signet_quiet_grace_ms(true, 60) == 60000u);
+    CHECK(signet_quiet_grace_ms(false, 60) == 0u);
+    CHECK(signet_quiet_grace_ms(true, 5) == 5000u);
+    CHECK(signet_quiet_grace_ms(true, 86400) == 86400000u);
+    CHECK(signet_quiet_grace_ms(true, 4294967u) == 4294967000u);
+    CHECK(signet_quiet_grace_ms(true, 4294968u) == UINT32_MAX);
+    CHECK(signet_quiet_grace_ms(true, UINT32_MAX) == UINT32_MAX);
+}
+
 int main(void)
 {
     test_grace_sleep_once();
@@ -141,6 +152,7 @@ int main(void)
     test_wake_on_portal_busy_and_setup();
     test_wrap_safe_elapsed();
     test_disabled_and_null_safe();
+    test_config_quiet_grace_ms();
     printf("test_quiet_logic: all tests passed\n");
     return 0;
 }

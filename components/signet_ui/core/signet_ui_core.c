@@ -4,6 +4,7 @@
 #include <string.h>
 
 #define FX_ONE 65536
+#define COLOR_FLOW_PERIOD_MS 4000u
 
 /* Quarter-wave sine table, Q15. Linear interpolation keeps this cheap on the
  * ESP32-S3 and entirely deterministic on the host. */
@@ -62,6 +63,29 @@ static uint16_t blend565(uint16_t a, uint16_t b, uint32_t t)
     return (uint16_t)((r << 11) | (g << 5) | bl);
 }
 
+/* Deterministic cyclic palette flow for FLOW states. A 16-bit phase advances
+ * once every COLOR_FLOW_PERIOD_MS and is offset spatially by particle position
+ * and index so the cloud shows several palette positions at once. */
+static uint16_t flow_color(const signet_ui_core_t *core, uint32_t index, uint32_t now_ms)
+{
+    const signet_particle_t *p = &core->p[index];
+    uint32_t time_phase =
+        (uint32_t)(((uint64_t)(now_ms % COLOR_FLOW_PERIOD_MS) << 16) / COLOR_FLOW_PERIOD_MS);
+    uint32_t spatial = ((uint32_t)p->x >> 8) +
+                       ((((uint32_t)p->y >> 8) * 3u) & 0xFFFFu) +
+                       index * 977u;
+    uint32_t phase = (time_phase + spatial) & 0xFFFFu;
+    uint32_t scaled = phase * 3u;
+    uint32_t seg = scaled >> 16;
+    uint32_t local = scaled & 0xFFFFu;
+    /* Quarter-wave sine gives each palette segment a smooth ease in/out. */
+    uint32_t mix = (uint32_t)sin_q15(local >> 2) << 1;
+    if (mix > FX_ONE) mix = FX_ONE;
+    uint32_t next = seg + 1u;
+    if (next >= 3u) next = 0;
+    return blend565(core->desc.palette[seg], core->desc.palette[next], mix);
+}
+
 static void add_pixel(uint16_t *pixels, int strip_y0, int x, int y, uint16_t color, int weight)
 {
     if (x < 0 || x >= SIGNET_UI_WIDTH || y < strip_y0 || y >= strip_y0 + SIGNET_UI_STRIP_H) return;
@@ -104,23 +128,26 @@ size_t signet_glyph_sample(const uint8_t glyph[SIGNET_GLYPH_BYTES], signet_point
     return out_i;
 }
 
+static void init_particle(signet_ui_core_t *core, uint32_t i)
+{
+    signet_particle_t *p = &core->p[i];
+    uint32_t h = hash32(core->seed ^ (i * 2654435761u + 0x9e3779b9u));
+    uint32_t ang = h & 0xFFFFu;
+    int32_t rad = 24 + (int32_t)((h >> 16) % 64);
+    p->x = p->ox = p->tx = (SIGNET_UI_WIDTH / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * cos_q15(ang)) >> 15);
+    p->y = p->oy = p->ty = (SIGNET_UI_HEIGHT / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * sin_q15(ang)) >> 15);
+    p->x = clamp_pos(p->x);
+    p->y = clamp_pos(p->y);
+    p->vx = p->vy = 0;
+    p->phase = (h >> 8) & 0xFFFFu;
+    p->size = 1;
+    p->flags = (uint8_t)(i & 1u);
+    p->color = p->from_color = p->target_color = 0x07FF;
+}
+
 static void init_particles(signet_ui_core_t *core, uint32_t count)
 {
-    for (uint32_t i = 0; i < count; i++) {
-        signet_particle_t *p = &core->p[i];
-        uint32_t h = hash32(core->seed ^ (i * 2654435761u + 0x9e3779b9u));
-        uint32_t ang = h & 0xFFFFu;
-        int32_t rad = 24 + (int32_t)((h >> 16) % 64);
-        p->x = p->ox = p->tx = (SIGNET_UI_WIDTH / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * cos_q15(ang)) >> 15);
-        p->y = p->oy = p->ty = (SIGNET_UI_HEIGHT / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * sin_q15(ang)) >> 15);
-        p->x = clamp_pos(p->x);
-        p->y = clamp_pos(p->y);
-        p->vx = p->vy = 0;
-        p->phase = (h >> 8) & 0xFFFFu;
-        p->size = 1;
-        p->flags = (uint8_t)(i & 1u);
-        p->color = p->from_color = p->target_color = 0x07FF;
-    }
+    for (uint32_t i = 0; i < count; i++) init_particle(core, i);
 }
 
 void signet_ui_core_init(signet_ui_core_t *core, uint32_t seed)
@@ -166,32 +193,62 @@ static void sort_by_angle(signet_ui_core_t *core)
     }
 }
 
+static bool same_state_except_particle_count(const signet_ui_state_desc_t *a,
+                                             const signet_ui_state_desc_t *b)
+{
+    return a->id == b->id && a->glyph == b->glyph && a->bg == b->bg &&
+           a->motion == b->motion && a->transition_ms == b->transition_ms &&
+           a->color_mode == b->color_mode &&
+           a->palette[0] == b->palette[0] &&
+           a->palette[1] == b->palette[1] &&
+           a->palette[2] == b->palette[2] &&
+           strncmp(a->name, b->name, sizeof(a->name)) == 0;
+}
+
+static void update_particle_count(signet_ui_core_t *core,
+                                  const signet_ui_state_desc_t *desc,
+                                  uint32_t count, uint32_t now_ms)
+{
+    uint32_t old = core->particle_count;
+    if (count > old) {
+        for (uint32_t i = old; i < count; i++) {
+            init_particle(core, i);
+            signet_particle_t *p = &core->p[i];
+            /* New particles join without disturbing the existing prefix or
+             * restarting the active transition. */
+            p->ox = p->x;
+            p->oy = p->y;
+            p->tx = p->x;
+            p->ty = p->y;
+            p->phase = (p->phase & 0xFFu) | ((uint32_t)(i * 977u) << 8);
+            p->color = p->from_color = p->target_color = desc->palette[i % 3];
+        }
+    }
+    core->particle_count = (uint16_t)count;
+    core->desc = *desc;
+    core->now_ms = now_ms;
+    sort_by_angle(core);
+}
+
 bool signet_ui_core_apply_state(signet_ui_core_t *core, const signet_ui_state_desc_t *desc, uint32_t now_ms)
 {
     if (!core || !desc) return false;
+    uint32_t count = desc->particle_count;
+    if (count == 0 || count > SIGNET_UI_MAX_PARTICLES) count = SIGNET_UI_MAX_PARTICLES;
+    if (core->has_state && core->state_id == desc->id &&
+        same_state_except_particle_count(&core->desc, desc)) {
+        if (count == core->particle_count) return false;
+        update_particle_count(core, desc, count, now_ms);
+        return true;
+    }
     if (core->has_state && core->state_id == desc->id &&
         now_ms < core->transition_end_ms)
         return false;
-    uint32_t count = desc->particle_count;
-    if (count == 0 || count > SIGNET_UI_MAX_PARTICLES) count = SIGNET_UI_MAX_PARTICLES;
     if (count < core->particle_count) core->particle_count = (uint16_t)count;
     else if (count > core->particle_count) {
         uint32_t old = core->particle_count;
-        init_particles(core, core->particle_count); /* keep prefix stable */
-        (void)old;
+        for (uint32_t i = old; i < count; i++) init_particle(core, i);
         core->particle_count = (uint16_t)count;
-        for (uint32_t i = 0; i < count; i++) {
-            if (i >= old) {
-                uint32_t h = hash32(core->seed ^ (i * 2654435761u + 0x9e3779b9u));
-                uint32_t ang = h & 0xFFFFu;
-                int32_t rad = 24 + (int32_t)((h >> 16) % 64);
-                signet_particle_t *p = &core->p[i];
-                p->x = p->ox = (SIGNET_UI_WIDTH / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * cos_q15(ang)) >> 15);
-                p->y = p->oy = (SIGNET_UI_HEIGHT / 2) * FX_ONE + (int32_t)(((int64_t)rad * FX_ONE * sin_q15(ang)) >> 15);
-                p->color = p->from_color = 0x07FF;
-                p->target_color = 0x07FF;
-            }
-        }
     }
     core->desc = *desc;
     core->state_id = desc->id;
@@ -263,7 +320,7 @@ static void motion_target(const signet_ui_core_t *core, uint32_t i, uint32_t now
     case SIGNET_MOTION_BEACON: {
         uint32_t period = 1500u;
         uint32_t t = (now + (uint32_t)i * 131u) % period;
-        int32_t rad = 8 + (int32_t)((t * 105u) / period);
+        int32_t rad = (int32_t)((t * 113u) / period);
         uint32_t a = (uint32_t)i * 65536u / core->particle_count + t * 3u;
         x = cx + (int32_t)(((int64_t)rad * cos_q15(a)) >> 15);
         y = cy + (int32_t)(((int64_t)rad * sin_q15(a)) >> 15);
@@ -308,7 +365,12 @@ void signet_ui_core_step(signet_ui_core_t *core, uint32_t now_ms)
         p->y = clamp_pos(p->y);
         p->vx = p->x - oldx;
         p->vy = p->y - oldy;
-        p->color = blend565(p->from_color, p->target_color, ease);
+        uint16_t target = p->target_color;
+        if (core->desc.color_mode == SIGNET_UI_COLOR_FLOW) {
+            target = flow_color(core, i, now_ms);
+            p->target_color = target;
+        }
+        p->color = blend565(p->from_color, target, ease);
     }
 }
 

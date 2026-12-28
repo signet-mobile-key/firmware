@@ -216,7 +216,7 @@ class DeviceWebTests(unittest.TestCase):
         self.assertEqual(headers["content-type"], "application/octet-stream")
         self.assertEqual(headers["content-length"], str(len(body)))
         self.assertEqual(headers["x-signet-request"], "1")
-        self.assertEqual(headers["x-mira-request"], "1")
+        self.assertNotIn("x-mira-request", headers)
 
         err = io.StringIO()
         with contextlib.redirect_stderr(err):

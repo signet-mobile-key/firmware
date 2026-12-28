@@ -5,7 +5,7 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#define SIGNET_CFG_SCHEMA_VERSION 3
+#define SIGNET_CFG_SCHEMA_VERSION 4
 #define SIGNET_WIFI_SSID_MAX 32
 #define SIGNET_WIFI_PASS_MAX 64
 #define SIGNET_WIFI_IDENTITY_MAX 64
@@ -53,6 +53,9 @@ typedef struct {
     bool web_https;
     bool web_tailnet_only;
     bool same_user_only;
+    uint8_t led_brightness;
+    bool quiet_enabled;
+    uint32_t quiet_grace_seconds;
 } signet_config_t;
 
 const char *signet_wifi_security_name(uint8_t security);

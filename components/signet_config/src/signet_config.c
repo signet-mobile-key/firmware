@@ -160,7 +160,7 @@ void signet_config_defaults(signet_config_t *out)
     }
     memset(out, 0, sizeof *out);
     out->schema_version = SIGNET_CFG_SCHEMA_VERSION;
-    /* Legacy/live default hostname, kept unchanged for DNS/ACME/Headscale
+    /* Preserved default/live hostname, kept unchanged for DNS/ACME/Headscale
      * provisioning compatibility. Existing stored hostnames are never
      * overwritten by this default. */
     strcpy(out->hostname, "mira-one");
@@ -168,6 +168,9 @@ void signet_config_defaults(signet_config_t *out)
     out->web_https = true;
     out->web_tailnet_only = true;
     out->same_user_only = false;
+    out->led_brightness = 15;
+    out->quiet_enabled = true;
+    out->quiet_grace_seconds = 60;
 }
 
 signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, size_t err_cap)
@@ -318,6 +321,15 @@ signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, s
     }
     /* An empty key is valid: MicroLink then requests an interactive
      * login URL from the control plane (Headscale/Tailscale web auth). */
+
+    if (cfg->led_brightness > 100) {
+        set_err(err, err_cap, "LED brightness must be 0-100");
+        return SIGNET_CFG_ERR_RANGE;
+    }
+    if (cfg->quiet_grace_seconds < 5 || cfg->quiet_grace_seconds > 86400) {
+        set_err(err, err_cap, "quiet grace must be 5-86400 seconds");
+        return SIGNET_CFG_ERR_RANGE;
+    }
 
     if (err && err_cap) {
         err[0] = '\0';

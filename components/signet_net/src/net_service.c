@@ -22,7 +22,7 @@ static esp_timer_handle_t s_reboot_timer;
 static volatile bool s_setup_requested;
 static bool s_boot_watch_started;
 
-/* Legacy NVS namespace for the setup-boot flag; preserved so a pending
+/* Preserved NVS namespace for the setup-boot flag; kept so a pending
  * recovery request survives OTA to this firmware. */
 #define NET_NVS_NAMESPACE "mira_net"
 #define NET_NVS_SETUP_KEY "setup_boot"

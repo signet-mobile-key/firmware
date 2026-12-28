@@ -52,6 +52,7 @@ void app_main(void)
     static signet_config_t cfg;
     signet_config_defaults(&cfg);
     bool have_cfg = (signet_config_nvs_load(&cfg) == ESP_OK);
+    signet_led_set_brightness_percent(cfg.led_brightness);
 
     if (signet_ui_init() == ESP_OK) {
         /* Boot uses the system-state API (network owner), not the app owner,
@@ -88,6 +89,8 @@ void app_main(void)
 
     signet_quiet_state_t quiet;
     signet_quiet_init(&quiet, monotonic_ms());
+    uint32_t quiet_grace_ms =
+        signet_quiet_grace_ms(cfg.quiet_enabled, cfg.quiet_grace_seconds);
     uint32_t portal_seen = signet_net_portal_last_activity_ms();
 
     for (;;) {
@@ -123,7 +126,7 @@ void app_main(void)
         }
 
         signet_quiet_action_t action = signet_quiet_step(
-            &quiet, now, CONFIG_SIGNET_QUIET_GRACE_MS, signet_agent_present(),
+            &quiet, now, quiet_grace_ms, signet_agent_present(),
             signet_net_portal_busy(), signet_net_setup_active());
         if (action == SIGNET_QUIET_ACTION_SLEEP) {
             ESP_LOGI(TAG, "entering quiet mode (display off; network online)");

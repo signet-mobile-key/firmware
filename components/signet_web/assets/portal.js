@@ -33,6 +33,17 @@
   function securityDef(value) {
     return WIFI_SECURITY.find((s) => s.value === value) || WIFI_SECURITY[2];
   }
+  function clampInteger(value, fallback, min, max) {
+    return (typeof value === 'number' && Number.isInteger(value) &&
+      value >= min && value <= max) ? value : fallback;
+  }
+  function parseIntegerInput(id, min, max) {
+    const raw = $(id).value.trim();
+    if (!/^[0-9]{1,6}$/.test(raw)) return null;
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < min || value > max) return null;
+    return value;
+  }
   function newNetwork(ssid, security) {
     return {
       ssid: ssid || '',
@@ -232,12 +243,34 @@
       $('vpn_auth_hint').textContent = 'Joins automatically with a pre-authentication key. Leave blank to keep the saved key; use a dedicated revocable key.';
     }
   }
+  function syncDisplaySettings() {
+    const brightness = $('led_brightness');
+    const brightnessValue = $('led_brightness_value');
+    const quietEnabled = $('quiet_enabled');
+    const grace = $('quiet_grace_seconds');
+    const graceField = $('quiet-grace-field');
+    if (brightness && brightnessValue) {
+      const raw = Number(brightness.value);
+      const percent = Number.isFinite(raw)
+        ? Math.min(100, Math.max(0, Math.round(raw))) : 15;
+      brightnessValue.textContent = String(percent);
+    }
+    if (grace) {
+      const quietOff = !!(quietEnabled && !quietEnabled.checked);
+      grace.disabled = busyState || quietOff;
+      grace.setAttribute('aria-disabled', (busyState || quietOff) ? 'true' : 'false');
+      if (graceField) graceField.classList.toggle('is-disabled', quietOff);
+    }
+  }
   function busy(on) {
     busyState = on;
     document.querySelectorAll('#form button, #form input, #form select').forEach((el) => {
       el.disabled = on;
     });
-    if (!on) syncVpn();
+    if (!on) {
+      syncVpn();
+      syncDisplaySettings();
+    }
     syncNetworkCards();
   }
   async function jsonRequest(path, options) {
@@ -247,8 +280,6 @@
       const hasType = Object.keys(headers).some((k) => k.toLowerCase() === 'content-type');
       if (!hasType) headers['Content-Type'] = 'application/json';
       headers['X-Signet-Request'] = '1';
-      /* Legacy client compatibility for older firmware; send both during transition. */
-      headers['X-MIRA-Request'] = '1';
       opts.headers = headers;
     }
     const res = await fetch(path, opts);
@@ -262,7 +293,7 @@
     $('version').textContent = cfg.firmware_version || $('version').textContent;
     loadNetworks(cfg);
     renderWifiNetworks();
-    /* Legacy/live default hostname fallback; unchanged for DNS/ACME compatibility. */
+    /* Preserved default hostname fallback; unchanged for DNS/ACME compatibility. */
     $('hostname').value = cfg.hostname || 'mira-one';
     $('vpn_enabled').checked = !!cfg.vpn_enabled;
     $('vpn_type').value = cfg.vpn_control_url ? 'headscale' : 'tailscale';
@@ -274,7 +305,14 @@
     $('web_https').checked = cfg.web_https !== false;
     $('web_tailnet_only').checked = cfg.web_tailnet_only !== false;
     $('same_user_only').checked = !!cfg.same_user_only;
+    const brightness = clampInteger(cfg.led_brightness, 15, 0, 100);
+    const quietEnabled = cfg.quiet_enabled !== false;
+    const quietGrace = clampInteger(cfg.quiet_grace_seconds, 60, 5, 86400);
+    $('led_brightness').value = String(brightness);
+    $('quiet_enabled').checked = quietEnabled;
+    $('quiet_grace_seconds').value = String(quietGrace);
     syncVpn();
+    syncDisplaySettings();
   }
   function setLoginLink(url) {
     const link = $('login-link');
@@ -571,6 +609,8 @@
   $('vpn_type').addEventListener('change', syncVpn);
   $('vpn_enabled').addEventListener('change', syncVpn);
   $('vpn_auth_mode').addEventListener('change', syncVpn);
+  $('led_brightness').addEventListener('input', syncDisplaySettings);
+  $('quiet_enabled').addEventListener('change', syncDisplaySettings);
   $('form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const vpnEnabled = $('vpn_enabled').checked;
@@ -605,6 +645,17 @@
         return;
       }
     }
+    const brightness = parseIntegerInput('led_brightness', 0, 100);
+    if (brightness === null) {
+      say('LED brightness must be a whole number from 0 to 100.', 'error');
+      return;
+    }
+    const quietEnabled = $('quiet_enabled').checked;
+    const quietGrace = parseIntegerInput('quiet_grace_seconds', 5, 86400);
+    if (quietGrace === null) {
+      say('Quiet grace period must be a whole number from 5 to 86400 seconds.', 'error');
+      return;
+    }
     busy(true);
     const wifiPayload = wifiNetworks.map((net) => {
       const def = securityDef(net.security);
@@ -622,7 +673,10 @@
       vpn_hostname: $('vpn_hostname').value,
       web_https: $('web_https').checked,
       web_tailnet_only: $('web_tailnet_only').checked,
-      same_user_only: $('same_user_only').checked
+      same_user_only: $('same_user_only').checked,
+      led_brightness: brightness,
+      quiet_enabled: quietEnabled,
+      quiet_grace_seconds: quietGrace
     };
     if (vpnEnabled) {
       if (loginMode) {
