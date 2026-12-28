@@ -17,11 +17,12 @@ ACME HTTPS config UI for the node's MagicDNS name.
 
 Signet One is split into component repositories: `firmware` (this repository),
 `webpage` (static site and browser flasher), `case` (frozen enclosure and CAD),
-`hardware` (custom PCB and hardware-specific enclosure sources), and
-`signet-companion` (standalone host SSH-agent bridge and macOS askpass particle
-UI). The site repository imports `dist/` from this repo when building; no built
-firmware binary is committed there. Host bridge code lives only in
-`signet-companion/tools/signet_ssh_agent_bridge/` and
+`hardware` (custom PCB and hardware-specific enclosure sources),
+`microlink_v6` (standalone MicroLink VPN component consumed here as a git
+submodule), and `signet-companion` (standalone host SSH-agent bridge and macOS
+askpass particle UI). The site repository imports `dist/` from this repo when
+building; no built firmware binary is committed there. Host bridge code lives
+only in `signet-companion/tools/signet_ssh_agent_bridge/` and
 `signet-companion/tools/signet_askpass/`; firmware tests are self-contained and
 do not require Rust/cargo or Swift.
 
@@ -38,8 +39,13 @@ bash scripts/setup_esp_idf.sh     # installs ESP-IDF v5.5.7 + tools
 ```
 
 Managed components include `espressif/esp_lcd_gc9a01` 2.0.4. The VPN code uses
-the local vendored `components/microlink_v6`; no stock MicroLink registry
-dependency is pulled.
+the `microlink_v6` git submodule (`signet-component` branch) at
+`components/microlink_v6`; no stock MicroLink registry dependency is pulled.
+After cloning or pulling a submodule pointer change, initialize it with:
+
+```bash
+git submodule update --init --recursive
+```
 
 ## Host tests and build
 
@@ -47,7 +53,7 @@ Run from this repository root:
 
 ```bash
 bash scripts/fw_test.sh    # host C tests with ASan/UBSan + NVS config audit
-python3 host_tests/check_v6_source.py  # vendored MicroLink source audit
+python3 host_tests/check_v6_source.py  # MicroLink source audit
 bash scripts/fw_build.sh   # IDF build + merge-bin + dist/ manifest for the site repo
 make fw-test               # convenience target for the host tests
 make fw-build              # convenience target for the firmware build
@@ -57,8 +63,9 @@ make fw-build              # convenience target for the firmware build
 
 `.github/workflows/ci.yml` runs on pushes to `main` and `repo-structure/**`,
 pull requests, and manual dispatch.
-It runs the host test suite, the vendored MicroLink source audit, and a check
-that no generated artifacts or ESP-IDF build outputs are tracked. It does not
+It checks out submodules recursively, runs the host test suite, the MicroLink
+source audit, and a check that no generated artifacts or ESP-IDF build outputs
+are tracked. It does not
 install ESP-IDF or build a firmware image, so the full ESP-IDF v5.5.7 build is
 still verified locally with `bash scripts/fw_build.sh`.
 
@@ -73,9 +80,9 @@ updated manually rather than by Dependabot.
 
 `.github/workflows/release.yml` runs on pushes of tags matching `v*` and on
 manual `workflow_dispatch`. It validates that the tag matches `version.txt`
-(`v<version>`, currently `v0.1.0`), runs the host tests and vendored MicroLink
-source audit, installs ESP-IDF v5.5.7 through `scripts/setup_esp_idf.sh`, and
-builds with `scripts/fw_build.sh`. It then verifies `dist/manifest.json` names
+(`v<version>`, currently `v0.1.0`), checks out submodules recursively, runs the
+host tests and MicroLink source audit, installs ESP-IDF v5.5.7 through
+`scripts/setup_esp_idf.sh`, and builds with `scripts/fw_build.sh`. It then verifies `dist/manifest.json` names
 `signet_one-<version>.bin` at offset `0` for `ESP32-S3` and publishes a GitHub
 Release with exactly these two assets:
 
@@ -87,19 +94,19 @@ These names match the website's pinned `config/releases.json` entry
 (`v0.1.0`). For a manual dispatch, the workflow derives the release tag from
 `version.txt` and targets the dispatched commit (creating the tag if needed).
 
-Release preparation requires the project owner to create the private
+Release preparation requires the project owner to create the public
 `signet-mobile-key/firmware` repository and enable GitHub Actions. The workflow
 declares `permissions: contents: write` and uses the automatic `GITHUB_TOKEN`
 to create or update the release, so no firmware-repository secret is required.
-Release steps after merging to `main`:
+The website downloads these public release assets directly and needs no release
+token secret. Release steps after merging to `main`:
 
 1. Confirm `version.txt` contains the release version and update the website's
    `config/releases.json` pin when the version changes.
 2. Push the matching tag, for example `git tag v0.1.0 && git push origin v0.1.0`,
    or run the `Release firmware` workflow manually from the Actions UI.
-3. Confirm both release assets are attached and downloadable by the website
-   workflow, which needs a project-owner-created fine-grained read-only
-   contents token stored as `SIGNET_RELEASE_TOKEN` in the website repository.
+3. Confirm both release assets are attached and publicly downloadable by the
+   website workflow.
 
 Build outputs remain ignored in `dist/` and are never committed.
 
@@ -136,7 +143,7 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
   handling.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
   family gating and same-user identity policy.
-- `check_v6_source.py` — source audit that the vendored fork keeps the
+- `check_v6_source.py` — source audit that the MicroLink fork keeps the
   dual-stack/IPv6-only patches and both address families.
 - `check_net_source.py` — source audit that station Wi-Fi disables modem
   power save (`WIFI_PS_NONE`), SoftAP applies schema-5 AP settings with PMF,
@@ -208,7 +215,7 @@ hardware.
 | `components/signet_web/` | Embedded setup and normal-mode config HTML/CSS/JS assets |
 | `components/signet_cert/` | ACME DNS-01 certificate manager, NVS key/certificate storage, SNTP and renewal task |
 | `components/signet_vpn/` | Thin MicroLink adapter: config copy, task, state mapping, IPv4/IPv6 address, FQDN/certificate-domain and SetDNS bridge |
-| `components/microlink_v6/` | Vendored, patched MicroLink 2.3.0 fork + vendored WireGuard lwIP sources |
+| `components/microlink_v6/` | Git submodule: patched MicroLink 2.3.0 fork + WireGuard lwIP sources (`microlink_v6` repo) |
 | `main/` | `app_main.c` boot/setup/station/demo orchestration, optional demo sequence |
 | `tools/gen_glyphs.py` | Generates/checks the 32×32 glyph masks C header only (host askpass metadata is snapshotted in `signet-companion`) |
 | `tools/device_web.py` | Stdlib-only status, web serial console follow and OTA CLI for the portal |
@@ -437,7 +444,7 @@ Secure Boot remain out of scope.
 
 ## VPN: Tailscale and Headscale, IPv4/dual-stack/IPv6-only
 
-`signet_vpn` wires the vendored `microlink_v6` component as a local dependency.
+`signet_vpn` wires the `microlink_v6` submodule component as a local dependency.
 Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
 `vpn_control_public_key` (64 hex chars, optional, 32 bytes copied before init),
 `vpn_hostname` (falls back to device hostname).
@@ -484,7 +491,7 @@ Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
   supported.
 - **Known limitation — direct IPv6 peer paths:** peer-to-peer DISCO probes,
   CallMeMaybe endpoint offers and direct WireGuard UDP output remain
-  IPv4-only in the vendored fork. IPv6-only tailnet traffic therefore uses
+  IPv4-only in the MicroLink fork. IPv6-only tailnet traffic therefore uses
   the DERP relay (TCP/TLS over IPv6), not direct IPv6 UDP. Direct IPv4 UDP
   works as upstream. Implementing IPv6 direct DISCO/WG endpoints is a tracked
   limitation documented in `components/microlink_v6/PATCHES.md`; no claim is
@@ -528,10 +535,13 @@ node's full MagicDNS FQDN is shown in `/api/status`, the setup portal and the
 normal HTTPS page; it is not forced onto the round display. The setup portal
 also shows certificate phase/error and an HTTPS link once available.
 
-### Vendored fork
+### MicroLink submodule fork
 
-`components/microlink_v6/` is based on `camm2325/microlink` v2.3.0 (see
-`VERSION`, `PATCHES.md`, `include/ml_v6_policy.h`, `src/ml_v6_policy.c`).
+`components/microlink_v6/` is the `microlink_v6` git submodule
+(`signet-component` branch), a root-flat packaging branch of the Signet fork of
+`CamM2325/microlink` v2.3.0. Upstreamable changes live on the fork's `main`
+branch in upstream layout (`components/microlink/`) for pull requests; see
+`VERSION`, `PATCHES.md`, `include/ml_v6_policy.h`, `src/ml_v6_policy.c`.
 Patch set highlights:
 
 - Removed the IPv4 `100.64.0.1` fallback; reject sessions with no usable

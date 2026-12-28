@@ -10,16 +10,19 @@ status LED.
 
 ## Repository boundaries
 
-- Owns: `main/`, `components/signet_*`, embedded `components/microlink_v6/`,
-  `host_tests/`, `tools/`, `scripts/`, `partitions.csv`,
-  `sdkconfig.defaults`, `version.txt`, docs, and CI/release workflows.
+- Owns: `main/`, `components/signet_*`, `host_tests/`, `tools/`, `scripts/`,
+  `partitions.csv`, `sdkconfig.defaults`, `version.txt`, docs, and
+  CI/release workflows. Firmware tracks a git submodule pointer at
+  `components/microlink_v6`, not the component sources.
 - Does not own website (`webpage`), case CAD/renders (`case`), custom PCB
-  (`hardware`), or host companion (`signet-companion`).
-- The standalone `microlink_v6` repository is the future source for
-  `components/microlink_v6` via a controlled git submodule migration. Until
-  that migration is done, treat the embedded component as authoritative for
-  this tree; preserve include paths and update `dependencies.lock` only as an
-  intentional change.
+  (`hardware`), host companion (`signet-companion`), or the MicroLink component
+  sources (`microlink_v6`, consumed as a git submodule).
+- To change MicroLink, make and test the change in the standalone `microlink_v6`
+  repository, then update the firmware submodule pointer in a separate
+  coordinated firmware change. `microlink_v6` `main` is the upstream-layout
+  fork for PRs; firmware consumes its root-flat `signet-component` branch.
+  Preserve the `components/microlink_v6` path and include paths; update
+  `dependencies.lock` only as an intentional change.
 - Source-only: `build/`, `build-*/`, `dist/`, `sdkconfig`, `managed_components/`,
   local agent scratch, and generated binaries are ignored and must never be
   committed.
@@ -36,7 +39,7 @@ status LED.
 | `components/signet_agent/` | SSH-agent protocol, CBOR/CTAP/CTAPHID, USB HID |
 | `components/signet_led/` | Onboard RGB status LED logic/port |
 | `components/signet_console/`, `signet_web/`, `signet_vpn/` | Console/web/VPN glue |
-| `components/microlink_v6/` | Vendored MicroLink VPN fork (dual-stack/IPv6-only/no-PSRAM) |
+| `components/microlink_v6/` | Git submodule: MicroLink VPN fork (dual-stack/IPv6-only/no-PSRAM) |
 | `host_tests/` | Portable host C tests + Python source/security audits |
 | `scripts/` | ESP-IDF setup, host tests, build/merge image + site manifest |
 | `tools/device_web.py`, `tools/gen_glyphs.py` | Device web helper and glyph generator/checker |
@@ -95,7 +98,10 @@ needed. Never commit `scripts/idf_env.sh` if it contains machine-local paths,
 - Preserve NVS HMAC encryption settings enforced by
   `host_tests/check_nvs_security.py`; do not silently switch NVS schemes.
 - Preserve MicroLink dual-stack/IPv6-only/parser-hardening audit checks
-  (`host_tests/check_v6_source.py`) and embedded component include paths.
+  (`host_tests/check_v6_source.py`) and submodule include paths. Initialize the
+  submodule with `git submodule update --init --recursive` after cloning or
+  pulling a pointer update; do not edit files inside `components/microlink_v6`
+  from a firmware commit.
 - Security posture is intentionally documented: NVS encryption enabled;
   flash encryption/Secure Boot/signed images remain open product decisions. Do
   not overclaim physical hardware tests or hardening.
@@ -119,8 +125,9 @@ needed. Never commit `scripts/idf_env.sh` if it contains machine-local paths,
 - Publishing uses built-in `GITHUB_TOKEN` (`contents: write`); no external
   secret/token. Website downloads public release assets directly. Bump website
   `config/releases.json` + contract tests when the tag changes.
-- CI uses `actions/checkout@v6`, `actions/setup-python@v5`, read-only default
-  permissions; Dependabot covers Actions and Python requirements.
+- CI uses `actions/checkout@v6` with `submodules: recursive`,
+  `actions/setup-python@v5`, read-only default permissions; Dependabot covers
+  Actions and Python requirements.
 
 ## Git conventions
 

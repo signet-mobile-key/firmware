@@ -1,0 +1,4 @@
+[submodule "components/microlink_v6"]
+	path = components/microlink_v6
+	url = https://github.com/signet-mobile-key/microlink_v6.git
+	branch = signet-component

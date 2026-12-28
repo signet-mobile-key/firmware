@@ -14,6 +14,7 @@ manifest under ignored `dist/`. Releases are tag-driven and public.
 ## Build workflow
 
 ```bash
+git submodule update --init --recursive   # required before testing/building
 bash scripts/setup_esp_idf.sh   # installs v5.5.7 + esp32s3 tools; idempotent
 make fw-test                    # host tests/audits must pass first
 make fw-build                   # build + merge-bin + dist/manifest.json
@@ -58,8 +59,9 @@ machine-specific `scripts/idf_env.sh`/paths.
    ```
 
 3. Workflow `.github/workflows/release.yml` runs tags `v*` or manual dispatch:
-   checks tag/commit, runs host tests + MicroLink audit, installs ESP-IDF
-   v5.5.7, runs `scripts/fw_build.sh`, verifies manifest/bin, and publishes
+   checks tag/commit with recursive submodules, runs host tests + MicroLink
+   audit, installs ESP-IDF v5.5.7, runs `scripts/fw_build.sh`, verifies
+   manifest/bin, and publishes
    public release assets `manifest.json` and `signet_one-0.1.0.bin` using
    built-in `GITHUB_TOKEN` (no custom secret).
 4. Confirm release assets exist before website deploy; website

@@ -1,6 +1,6 @@
 ---
 name: signet-firmware-host-change
-description: Use when changing Signet One ESP32 firmware logic, components, host tests, UI/state metadata, config/agent/net/LED behavior, or embedded MicroLink sources in the firmware repository.
+description: Use when changing Signet One ESP32 firmware logic, components, host tests, UI/state metadata, config/agent/net/LED behavior, or MicroLink submodule consumption in the firmware repository.
 ---
 
 # Firmware change with host tests
@@ -42,14 +42,17 @@ audits; keep logic testable off-device.
 6. Inspect `git status`/`git diff`: no `build/`, `dist/`, `sdkconfig`,
    `managed_components/`, local `scripts/idf_env.sh`, or secrets.
 
-## Embedded MicroLink guardrails
+## MicroLink submodule guardrails
 
-- Treat `components/microlink_v6/` as embedded source until a coordinated
-  submodule migration; do not replace it ad hoc.
-- Keep include paths/public API stable. If syncing a standalone change, record
-  the source commit/version and update `PATCHES.md`/`dependencies.lock` only
-  intentionally.
-- Do not modify the standalone `microlink_v6` repo from a firmware commit.
+- `components/microlink_v6/` is a git submodule of the standalone
+  `microlink_v6` repository's root-flat `signet-component` branch (its `main`
+  branch keeps upstream layout for PRs). Do not edit files inside it from a
+  firmware commit, delete it, or replace it with a copied tree.
+- Keep include paths/public API stable. To update component code, change and
+  test the standalone repository first, then commit the updated submodule
+  pointer in a separate coordinated firmware change.
+- Update `dependencies.lock` only intentionally when the component manifest or
+  dependencies change; ensure CI/release checkouts keep `submodules: recursive`.
 
 ## Git conventions
 

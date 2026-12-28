@@ -22,6 +22,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
+        with:
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -31,7 +33,7 @@ jobs:
       - name: Run host tests
         run: bash scripts/fw_test.sh
 
-      - name: Run vendored MicroLink source audit
+      - name: Run MicroLink source audit
         run: python3 host_tests/check_v6_source.py
 
       - name: Reject tracked firmware build artifacts

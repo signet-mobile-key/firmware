@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source audit for the vendored Microlink dual-stack/IPv6-only patches."""
+"""Source audit for the forked MicroLink dual-stack/IPv6-only patches."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -69,4 +69,4 @@ if __name__ == "__main__":
         test_control_parser_and_hpack_hardening()
     except AssertionError as exc:
         raise SystemExit(f"FAIL: {exc}")
-    print("OK: vendored MicroLink dual-stack/IPv6-only and parser hardening audit")
+    print("OK: MicroLink fork dual-stack/IPv6-only and parser hardening audit")
