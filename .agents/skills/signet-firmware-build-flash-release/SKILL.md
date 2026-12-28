@@ -8,8 +8,8 @@ description: Use when installing ESP-IDF, building the Signet One firmware image
 ## Overview
 
 Pinned toolchain: ESP-IDF **v5.5.7**, target ESP32-S3, 4 MB flash, no-PSRAM
-build. `scripts/fw_build.sh` emits the merged browser-flash image and site
-manifest under ignored `dist/`. Releases are tag-driven and public.
+build. `scripts/fw_build.sh` emits the merged browser-flash image, app-only OTA
+image, and manifest under ignored `dist/`. Releases are tag-driven and public.
 
 ## Build workflow
 
@@ -22,8 +22,12 @@ make fw-build                   # build + merge-bin + dist/manifest.json
 
 Verify `version.txt` matches the output:
 - `dist/signet_one-<version>.bin` (merged image, flash offset 0)
-- `dist/manifest.json` names that exact file, offset `0`, `chipFamily`
-  `ESP32-S3`, `name` `Signet One`.
+- `dist/signet_one-<version>-ota.bin` (app-only image, at most `0x1F0000`
+  bytes, for `/api/ota` and companion OTA)
+- `dist/manifest.json` names the merged file at offset `0`, `chipFamily`
+  `ESP32-S3`, `name` `Signet One`, and top-level `ota` naming the app-only
+  image. Run `python3 scripts/firmware_release.py verify dist <version>
+  <merged-name> <ota-name>` to check the complete contract.
 
 Do not commit `build/`, `dist/`, `sdkconfig`, `managed_components/`, or
 machine-specific `scripts/idf_env.sh`/paths.
@@ -61,9 +65,9 @@ machine-specific `scripts/idf_env.sh`/paths.
 3. Workflow `.github/workflows/release.yml` runs tags `v*` or manual dispatch:
    checks tag/commit with recursive submodules, runs host tests + MicroLink
    audit, installs ESP-IDF v5.5.7, runs `scripts/fw_build.sh`, verifies
-   manifest/bin, and publishes
-   public release assets `manifest.json` and `signet_one-0.1.0.bin` using
-   built-in `GITHUB_TOKEN` (no custom secret).
+   manifest/merged/OTA images, and publishes
+   public release assets `manifest.json`, `signet_one-0.1.0.bin`, and
+   `signet_one-0.1.0-ota.bin` using built-in `GITHUB_TOKEN` (no custom secret).
 4. Confirm release assets exist before website deploy; website
    `config/releases.json` pins the tag/assets and must be updated together for
    a version bump.

@@ -54,7 +54,7 @@ Run from this repository root:
 ```bash
 bash scripts/fw_test.sh    # host C tests with ASan/UBSan + NVS config audit
 python3 host_tests/check_v6_source.py  # MicroLink source audit
-bash scripts/fw_build.sh   # IDF build + merge-bin + dist/ manifest for the site repo
+bash scripts/fw_build.sh   # IDF build + merge-bin + OTA app image + dist/ manifest
 make fw-test               # convenience target for the host tests
 make fw-build              # convenience target for the firmware build
 ```
@@ -82,16 +82,23 @@ updated manually rather than by Dependabot.
 manual `workflow_dispatch`. It validates that the tag matches `version.txt`
 (`v<version>`, currently `v0.1.0`), checks out submodules recursively, runs the
 host tests and MicroLink source audit, installs ESP-IDF v5.5.7 through
-`scripts/setup_esp_idf.sh`, and builds with `scripts/fw_build.sh`. It then verifies `dist/manifest.json` names
-`signet_one-<version>.bin` at offset `0` for `ESP32-S3` and publishes a GitHub
-Release with exactly these two assets:
+`scripts/setup_esp_idf.sh`, and builds with `scripts/fw_build.sh`. It then
+verifies the merged browser image, the app-only OTA image, and
+`dist/manifest.json` (which names the merged image at offset `0` for `ESP32-S3`
+and references the OTA image in its top-level `ota` field) and publishes a
+GitHub Release with these three assets:
 
 - `manifest.json`
-- `signet_one-<version>.bin` (for `version.txt` `0.1.0`,
-  `signet_one-0.1.0.bin`)
+- `signet_one-<version>.bin` (merged browser/Web Serial image at offset `0`;
+  for `version.txt` `0.1.0`, `signet_one-0.1.0.bin`)
+- `signet_one-<version>-ota.bin` (app-only image for `POST /api/ota` and the
+  companion OTA updater, within the `0x1F0000` app slot; for `0.1.0`,
+  `signet_one-0.1.0-ota.bin`)
 
-These names match the website's pinned `config/releases.json` entry
-(`v0.1.0`). For a manual dispatch, the workflow derives the release tag from
+The website pins `manifest.json` and the merged image in
+`config/releases.json` (`v0.1.0`); the companion discovers the OTA image by its
+`-ota.bin` suffix or the manifest `ota` field. Merged images are never valid
+OTA uploads. For a manual dispatch, the workflow derives the release tag from
 `version.txt` and targets the dispatched commit (creating the tag if needed).
 
 Release preparation requires the project owner to create the public
@@ -105,8 +112,8 @@ token secret. Release steps after merging to `main`:
    `config/releases.json` pin when the version changes.
 2. Push the matching tag, for example `git tag v0.1.0 && git push origin v0.1.0`,
    or run the `Release firmware` workflow manually from the Actions UI.
-3. Confirm both release assets are attached and publicly downloadable by the
-   website workflow.
+3. Confirm all three release assets are attached and publicly downloadable by
+   the website and companion clients.
 
 Build outputs remain ignored in `dist/` and are never committed.
 
@@ -141,6 +148,9 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_device_web.py` — CLI base/uint32/header parsing, canonical
   `X-Signet-Request: 1` OTA request shape, cursor follow/backoff and broken-pipe
   handling.
+- `test_firmware_release.py` — release manifest generation and verification,
+  OTA app-slot size limit, merged-vs-OTA image separation, and artifact
+  contract rejection tests.
 - `test_microlink_v6_policy.c` — IPv4/IPv6 address policy, peer allowed IPs,
   family gating and same-user identity policy.
 - `check_v6_source.py` — source audit that the MicroLink fork keeps the
@@ -165,14 +175,16 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
 `idf.py -C . merge-bin`, copies the merged image to
-`dist/signet_one-<version>.bin`, and writes `dist/manifest.json` with
-`chipFamily: ESP32-S3` and a single part at offset `0`. The site repository
-consumes these generated files at build/deploy time; `dist/` is ignored and
-never committed. `version.txt` is currently `0.1.0`.
+`dist/signet_one-<version>.bin`, copies the app-only image to
+`dist/signet_one-<version>-ota.bin`, writes `dist/manifest.json` with
+`chipFamily: ESP32-S3`, a single part at offset `0`, and top-level `ota` naming
+the app-only image, then verifies the generated release artifacts. The site and
+companion repositories consume these generated files at build/deploy time;
+`dist/` is ignored and never committed. `version.txt` is currently `0.1.0`.
 
 Build outputs: `build/signet_one.bin` (app), `build/signet_one_merged.bin`
 (bootloader + partition table + app), `build/signet_one.elf`; release flasher
-artifacts are copied to `dist/` (ignored). Flasher args use
+and OTA artifacts are copied to `dist/` (ignored). Flasher args use
 `dio`, 80 MHz, 4 MB flash; bootloader at `0x0`, partition table at `0x8000`,
 `ota_data_initial` at `0x10000`, app at `0x20000`.
 

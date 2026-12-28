@@ -65,10 +65,12 @@ make fw-build                    # bash scripts/fw_build.sh
 ```
 
 `fw_build.sh` builds, merges at offset 0, copies
-`dist/signet_one-<version>.bin`, and writes `dist/manifest.json` for the
-website flasher. `version.txt` is currently `0.1.0`. Clean with `make clean` if
-needed. Never commit `scripts/idf_env.sh` if it contains machine-local paths,
-`build/`, `dist/`, `sdkconfig`, or `managed_components/`.
+`dist/signet_one-<version>.bin` (browser/Web Serial image), copies the app-only
+`dist/signet_one-<version>-ota.bin` for companion/`/api/ota` updates, and writes
+`dist/manifest.json` for the website flasher and companion OTA selection.
+`version.txt` is currently `0.1.0`. Clean with `make clean` if needed. Never
+commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
+`dist/`, `sdkconfig`, or `managed_components/`.
 
 ## Hardware and flashing safety (ESP32-S3 Signet One)
 
@@ -117,14 +119,18 @@ needed. Never commit `scripts/idf_env.sh` if it contains machine-local paths,
 - `.github/workflows/release.yml` triggers on `v*` tags or manual dispatch;
   tag must match `version.txt` (`0.1.0` → `v0.1.0`) and existing tag must point
   to the checked-out commit. It runs host tests + MicroLink audit, installs
-  ESP-IDF v5.5.7, builds with `scripts/fw_build.sh`, verifies
-  `dist/manifest.json` names `signet_one-<version>.bin` at offset 0 for
-  `ESP32-S3`, and publishes a public GitHub Release with:
-  - `manifest.json`
-  - `signet_one-<version>.bin` (currently `signet_one-0.1.0.bin`)
+  ESP-IDF v5.5.7, builds with `scripts/fw_build.sh`, verifies the merged image,
+  app-only OTA image, and `dist/manifest.json`, and publishes a public GitHub
+  Release with:
+  - `manifest.json` (browser flasher contract plus top-level `ota` naming the
+    app-only image)
+  - `signet_one-<version>.bin` (merged browser/Web Serial image at offset 0;
+    currently `signet_one-0.1.0.bin`)
+  - `signet_one-<version>-ota.bin` (app-only image for `/api/ota` and the
+    companion updater; currently `signet_one-0.1.0-ota.bin`)
 - Publishing uses built-in `GITHUB_TOKEN` (`contents: write`); no external
-  secret/token. Website downloads public release assets directly. Bump website
-  `config/releases.json` + contract tests when the tag changes.
+  secret/token. Website and companion download public release assets directly.
+  Bump website `config/releases.json` + contract tests when the tag changes.
 - CI uses `actions/checkout@v6` with `submodules: recursive`,
   `actions/setup-python@v5`, read-only default permissions; Dependabot covers
   Actions and Python requirements.
