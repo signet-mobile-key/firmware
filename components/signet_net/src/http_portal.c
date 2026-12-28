@@ -28,9 +28,7 @@
 #define SIGNET_OTA_BUF_SIZE 4096u
 #define SIGNET_OTA_PROGRESS_PCT_STEP 5u
 #define SIGNET_OTA_PROGRESS_BYTES_STEP (64u * 1024u)
-#define SIGNET_OTA_UI_SUCCESS_MS 800u
 #define SIGNET_OTA_UI_ERROR_MS 1500u
-#define SIGNET_OTA_REBOOT_MS 1000u
 static httpd_handle_t s_server;
 static httpd_handle_t s_https_server;
 static signet_config_t s_base;
@@ -636,8 +634,7 @@ static void ota_ui_capture_prior(void)
 static void ota_ui_restore_cb(void *arg)
 {
     (void)arg;
-    signet_state_id_t state = signet_ui_get_state();
-    if (state == SIGNET_STATE_OTA_SUCCESS || state == SIGNET_STATE_OTA_ERROR)
+    if (signet_ui_get_state() == SIGNET_STATE_OTA_ERROR)
         signet_ui_set_system_state(s_ota_prior_state);
 }
 
@@ -805,11 +802,15 @@ static esp_err_t ota_post(httpd_req_t *req)
         return ota_fail(req, "500 Internal Server Error", "response encoding failed");
 
     ESP_LOGW(TAG, "OTA image written to %s; restarting", part->label);
+    const signet_ui_state_desc_t *success =
+        signet_ui_builtin_state(SIGNET_STATE_OTA_SUCCESS);
+    uint32_t reboot_ms = signet_ota_success_reboot_ms(success);
     signet_ui_set_system_state(SIGNET_STATE_OTA_SUCCESS);
-    ota_ui_schedule_restore(SIGNET_OTA_UI_SUCCESS_MS);
+    /* Keep OTA_SUCCESS visible through its full animation until reboot; the
+     * error restore timer must not replace it before the restart. */
     esp_err_t res = send_json(req, NULL, out);
     signet_portal_busy_end(SIGNET_PORTAL_OP_OTA);
-    signet_net_schedule_reboot(SIGNET_OTA_REBOOT_MS);
+    signet_net_schedule_reboot(reboot_ms);
     return res;
 }
 

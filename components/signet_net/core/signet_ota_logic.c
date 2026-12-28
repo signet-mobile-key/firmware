@@ -57,3 +57,11 @@ bool signet_ota_progress_desc(const signet_ui_state_desc_t *base, size_t written
     out->particle_count = (uint16_t)count;
     return true;
 }
+
+uint32_t signet_ota_success_reboot_ms(const signet_ui_state_desc_t *success_desc)
+{
+    uint32_t transition_ms = success_desc ? success_desc->transition_ms : 0u;
+    if (transition_ms > UINT32_MAX - SIGNET_OTA_SUCCESS_HOLD_MS)
+        return UINT32_MAX;
+    return transition_ms + SIGNET_OTA_SUCCESS_HOLD_MS;
+}

@@ -5,6 +5,7 @@
 
 #define FX_ONE 65536
 #define COLOR_FLOW_PERIOD_MS 4000u
+#define COUNT_LAYOUT_MS 300u
 
 /* Quarter-wave sine table, Q15. Linear interpolation keeps this cheap on the
  * ESP32-S3 and entirely deterministic on the host. */
@@ -193,6 +194,9 @@ static void sort_by_angle(signet_ui_core_t *core)
     }
 }
 
+static void motion_target(const signet_ui_core_t *core, uint32_t i, uint32_t now,
+                          int32_t *tx, int32_t *ty);
+
 static bool same_state_except_particle_count(const signet_ui_state_desc_t *a,
                                              const signet_ui_state_desc_t *b)
 {
@@ -210,24 +214,48 @@ static void update_particle_count(signet_ui_core_t *core,
                                   uint32_t count, uint32_t now_ms)
 {
     uint32_t old = core->particle_count;
-    if (count > old) {
-        for (uint32_t i = old; i < count; i++) {
-            init_particle(core, i);
-            signet_particle_t *p = &core->p[i];
-            /* New particles join without disturbing the existing prefix or
-             * restarting the active transition. */
-            p->ox = p->x;
-            p->oy = p->y;
-            p->tx = p->x;
-            p->ty = p->y;
-            p->phase = (p->phase & 0xFFu) | ((uint32_t)(i * 977u) << 8);
-            p->color = p->from_color = p->target_color = desc->palette[i % 3];
-        }
+    uint32_t keep = count < old ? count : old;
+    /* Snapshot the visible prefix so the ring can redistribute smoothly
+     * instead of snapping every particle to its new angular target. */
+    for (uint32_t i = 0; i < keep; i++) {
+        signet_particle_t *p = &core->p[i];
+        p->ox = p->x;
+        p->oy = p->y;
+        p->from_color = p->color;
     }
     core->particle_count = (uint16_t)count;
     core->desc = *desc;
     core->now_ms = now_ms;
+    if (count > old) {
+        for (uint32_t i = old; i < count; i++) {
+            init_particle(core, i);
+            signet_particle_t *p = &core->p[i];
+            p->phase = (p->phase & 0xFFu) | ((uint32_t)(i * 977u) << 8);
+            p->from_color = desc->bg;
+            p->color = desc->bg;
+            p->target_color = desc->palette[i % 3];
+            p->vx = p->vy = 0;
+        }
+    }
     sort_by_angle(core);
+    if (count > old) {
+        /* New particles enter at their target slot and fade up from the
+         * background over the layout transition. */
+        for (uint32_t i = old; i < count; i++) {
+            signet_particle_t *p = &core->p[i];
+            int32_t tx, ty;
+            motion_target(core, i, now_ms, &tx, &ty);
+            p->x = p->ox = p->tx = tx;
+            p->y = p->oy = p->ty = ty;
+        }
+    }
+    uint32_t end = now_ms + COUNT_LAYOUT_MS;
+    if (core->transition_start_ms < core->transition_end_ms &&
+        core->transition_end_ms > end)
+        end = core->transition_end_ms;
+    core->layout_start_ms = now_ms;
+    core->layout_end_ms = end;
+    core->layout_ms = end - now_ms;
 }
 
 bool signet_ui_core_apply_state(signet_ui_core_t *core, const signet_ui_state_desc_t *desc, uint32_t now_ms)
@@ -252,6 +280,9 @@ bool signet_ui_core_apply_state(signet_ui_core_t *core, const signet_ui_state_de
     }
     core->desc = *desc;
     core->state_id = desc->id;
+    core->layout_start_ms = 0;
+    core->layout_end_ms = 0;
+    core->layout_ms = 0;
     core->glyph_n = 0;
     if (desc->glyph)
         core->glyph_n = (uint16_t)signet_glyph_sample(desc->glyph, core->glyph_pts, SIGNET_UI_MAX_GLYPH_POINTS);
@@ -351,6 +382,10 @@ void signet_ui_core_step(signet_ui_core_t *core, uint32_t now_ms)
     if (core->transition_end_ms > core->transition_start_ms && now_ms < core->transition_end_ms) {
         uint32_t elapsed = now_ms > core->transition_start_ms ? now_ms - core->transition_start_ms : 0;
         ease = signet_ui_smoothstep_q16(elapsed, core->transition_ms);
+    }
+    if (core->layout_end_ms > core->layout_start_ms && now_ms < core->layout_end_ms) {
+        uint32_t elapsed = now_ms > core->layout_start_ms ? now_ms - core->layout_start_ms : 0;
+        ease = signet_ui_smoothstep_q16(elapsed, core->layout_ms);
     }
     for (uint32_t i = 0; i < core->particle_count; i++) {
         signet_particle_t *p = &core->p[i];

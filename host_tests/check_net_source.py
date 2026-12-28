@@ -709,6 +709,45 @@ def check_portal_factory_reset(portal_text: str) -> list[str]:
     return errors
 
 
+def check_ota_success_timing(portal_text: str) -> list[str]:
+    errors: list[str] = []
+    body = function_body(portal_text, "ota_post")
+    if body is None:
+        return ["http_portal.c must define ota_post"]
+    success = body.find("signet_ui_set_system_state(SIGNET_STATE_OTA_SUCCESS)")
+    if success < 0:
+        errors.append("ota_post must show SIGNET_STATE_OTA_SUCCESS before reboot")
+    else:
+        tail = body[success:]
+        if "ota_ui_schedule_restore" in tail:
+            errors.append(
+                "OTA success must stay visible until reboot (no restore timer)"
+            )
+        if not re.search(r"\bsignet_ota_success_reboot_ms\s*\(", body):
+            errors.append(
+                "ota_post must derive reboot delay with "
+                "signet_ota_success_reboot_ms()"
+            )
+        schedule = re.search(
+            r"\bsignet_net_schedule_reboot\s*\(\s*([^;)]+?)\s*\)", tail
+        )
+        if schedule is None:
+            errors.append("ota_post must schedule the post-OTA reboot")
+        elif re.fullmatch(r"\d+u?", schedule.group(1).strip()):
+            errors.append(
+                "ota_post reboot delay must include the success animation "
+                "duration, not a fixed constant"
+            )
+    restore = function_body(portal_text, "ota_ui_restore_cb")
+    if restore is None:
+        errors.append("http_portal.c must define ota_ui_restore_cb")
+    elif "SIGNET_STATE_OTA_SUCCESS" in restore:
+        errors.append(
+            "ota_ui_restore_cb must not restore over OTA_SUCCESS before reboot"
+        )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     text = strip_c_comments(WIFI_SOURCE.read_text(encoding="utf-8"))
@@ -745,19 +784,17 @@ def main() -> int:
             strip_c_comments(CERT_STORE_SOURCE.read_text(encoding="utf-8")),
         )
     )
-    errors.extend(
-        check_portal_factory_reset(
-            strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
-        )
-    )
+    portal_text = strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
+    errors.extend(check_portal_factory_reset(portal_text))
+    errors.extend(check_ota_success_timing(portal_text))
 
     if errors:
         for error in errors:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
     print(
-        "OK: station Wi-Fi power save, setup SoftAP config, cert quiesce, and "
-        "BOOT/factory-reset wiring guarded"
+        "OK: station Wi-Fi power save, setup SoftAP config, OTA success timing, "
+        "cert quiesce, and BOOT/factory-reset wiring guarded"
     )
     return 0
 

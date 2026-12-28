@@ -29,6 +29,9 @@ typedef struct {
     uint32_t now_ms;
     uint32_t transition_start_ms;
     uint32_t transition_end_ms;
+    uint32_t layout_start_ms;
+    uint32_t layout_end_ms;
+    uint32_t layout_ms;
     uint16_t transition_ms;
     bool has_state;
 } signet_ui_core_t;

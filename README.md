@@ -111,8 +111,10 @@ NVS data is unaffected.
 Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 -fsanitize=address,undefined`):
 
-- `test_ui_core.c` — fixed-point particles, glyph sampling, strip renderer.
-- `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
+- `test_ui_core.c` — fixed-point particles, continuous OTA progress particle
+  updates, glyph sampling, strip renderer.
+- `test_ui_states.c` — built-in states, smooth transitions, progress updates,
+  ownership rules.
 - `test_config.c` — validation, JSON, secret redaction, atomic updates,
   schema-5 setup AP fields, display settings, multi-SSID/HTTPS/access fields
   and defaults.
@@ -138,7 +140,8 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
   dual-stack/IPv6-only patches and both address families.
 - `check_net_source.py` — source audit that station Wi-Fi disables modem
   power save (`WIFI_PS_NONE`), SoftAP applies schema-5 AP settings with PMF,
-  and BOOT/factory-reset/normal-only portal wiring matches the design.
+  OTA success animation timing precedes reboot, and
+  BOOT/factory-reset/normal-only portal wiring matches the design.
 - `check_settings_source.py` — schema-v5 runtime LED brightness and
   config-driven quiet-duration wiring audit.
 - `check_portal_ui.py` — portal markup/light-theme tokens, Device & display
@@ -224,8 +227,10 @@ board** — confirm the SuperMini silkscreen/pinout before soldering.
 UI behaviour: built-in states BOOT, SETUP, WIFI_CONNECTING, WIFI_ERROR, READY,
 VPN_CONNECTING, VPN_ERROR, ONLINE and IDLE. Ownership priority is APP > NETWORK
 > DEMO. Transitions interrupt from the current particle positions/colours and
-never blank or reset the field. The built-in demo can be disabled with
-`CONFIG_SIGNET_DEMO_ENABLED=n`.
+never blank or reset the field. OTA progress particle-count updates redistribute
+the field smoothly from its current state instead of snapping, and OTA_SUCCESS
+stays on screen through its animation plus a 1 s hold before reboot. The
+built-in demo can be disabled with `CONFIG_SIGNET_DEMO_ENABLED=n`.
 
 ## Battery quiet mode
 

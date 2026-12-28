@@ -2,6 +2,13 @@
 #include "signet_ui_core.h"
 #include "signet_glyphs.h"
 #include "test_util.h"
+#include <stdlib.h>
+
+static int cmp_u32(const void *a, const void *b)
+{
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return x > y ? 1 : (x < y ? -1 : 0);
+}
 
 static void render_frame(const signet_ui_core_t *core, uint16_t *fb)
 {
@@ -293,18 +300,31 @@ static void test_particle_count_update_preserves_prefix_and_transition(void)
     memcpy(before, core.p, 64 * sizeof(before[0]));
 
     /* OTA progress grows particle_count mid-transition. Existing particles
-     * and the transition timeline must stay untouched. */
+     * and the state transition timeline must stay untouched. */
     signet_ui_state_desc_t grow = base;
     grow.particle_count = 80;
     TEST_ASSERT(signet_ui_core_apply_state(&core, &grow, 1300));
     TEST_ASSERT(core.particle_count == 80);
     TEST_ASSERT(core.transition_start_ms == start);
     TEST_ASSERT(core.transition_end_ms == end);
-    TEST_ASSERT(memcmp(core.p, before, 64 * sizeof(before[0])) == 0);
+    for (size_t i = 0; i < 64; i++) {
+        TEST_ASSERT(core.p[i].x == before[i].x && core.p[i].y == before[i].y);
+        TEST_ASSERT(core.p[i].color == before[i].color);
+        TEST_ASSERT(core.p[i].phase == before[i].phase);
+    }
     for (size_t i = 64; i < core.particle_count; i++) {
         TEST_ASSERT(core.p[i].x >= 0 && core.p[i].x <= SIGNET_UI_WIDTH * 65536);
         TEST_ASSERT(core.p[i].y >= 0 && core.p[i].y <= SIGNET_UI_HEIGHT * 65536);
-        TEST_ASSERT(core.p[i].color == base.palette[i % 3]);
+        TEST_ASSERT(core.p[i].color == base.bg);
+        TEST_ASSERT(core.p[i].target_color == base.palette[i % 3]);
+    }
+    signet_ui_core_step(&core, 1333);
+    for (size_t i = 0; i < 64; i++) {
+        int32_t dx = core.p[i].x - before[i].x;
+        int32_t dy = core.p[i].y - before[i].y;
+        if (dx < 0) dx = -dx;
+        if (dy < 0) dy = -dy;
+        TEST_ASSERT(dx <= (16 << 16) && dy <= (16 << 16));
     }
 
     /* Further updates after the transition ends also avoid restarting it. */
@@ -316,7 +336,10 @@ static void test_particle_count_update_preserves_prefix_and_transition(void)
     TEST_ASSERT(core.particle_count == 96);
     TEST_ASSERT(core.transition_start_ms == start);
     TEST_ASSERT(core.transition_end_ms == end);
-    TEST_ASSERT(memcmp(core.p, before, 80 * sizeof(before[0])) == 0);
+    for (size_t i = 0; i < 80; i++) {
+        TEST_ASSERT(core.p[i].x == before[i].x && core.p[i].y == before[i].y);
+        TEST_ASSERT(core.p[i].color == before[i].color);
+    }
 
     /* Shrinking keeps the remaining prefix too. */
     signet_ui_state_desc_t shrink = base;
@@ -325,7 +348,82 @@ static void test_particle_count_update_preserves_prefix_and_transition(void)
     TEST_ASSERT(core.particle_count == 72);
     TEST_ASSERT(core.transition_start_ms == start);
     TEST_ASSERT(core.transition_end_ms == end);
-    TEST_ASSERT(memcmp(core.p, before, 72 * sizeof(before[0])) == 0);
+    for (size_t i = 0; i < 72; i++) {
+        TEST_ASSERT(core.p[i].x == before[i].x && core.p[i].y == before[i].y);
+        TEST_ASSERT(core.p[i].color == before[i].color);
+    }
+}
+
+static void test_progress_particle_update_is_continuous_and_settles(void)
+{
+    signet_ui_core_t core, fresh;
+    signet_ui_core_init(&core, 0x12345678u);
+    signet_ui_state_desc_t base = *signet_ui_builtin_state(SIGNET_STATE_OTA_UPDATING);
+    base.particle_count = 64;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &base, 0));
+    for (uint32_t t = 33; t <= 2000; t += 33)
+        signet_ui_core_step(&core, t);
+
+    signet_particle_t before[SIGNET_UI_MAX_PARTICLES];
+    memcpy(before, core.p, 64 * sizeof(before[0]));
+    signet_ui_state_desc_t grow = base;
+    grow.particle_count = 96;
+    TEST_ASSERT(signet_ui_core_apply_state(&core, &grow, 2033));
+    for (size_t i = 0; i < 64; i++) {
+        TEST_ASSERT(core.p[i].x == before[i].x);
+        TEST_ASSERT(core.p[i].y == before[i].y);
+        TEST_ASSERT(core.p[i].vx == before[i].vx);
+        TEST_ASSERT(core.p[i].vy == before[i].vy);
+        TEST_ASSERT(core.p[i].color == before[i].color);
+    }
+    for (size_t i = 64; i < 96; i++) {
+        TEST_ASSERT(core.p[i].color == base.bg);
+        TEST_ASSERT(core.p[i].target_color == base.palette[i % 3]);
+    }
+
+    int32_t prev_x[SIGNET_UI_MAX_PARTICLES];
+    int32_t prev_y[SIGNET_UI_MAX_PARTICLES];
+    for (size_t i = 0; i < 64; i++) {
+        prev_x[i] = core.p[i].x;
+        prev_y[i] = core.p[i].y;
+    }
+    uint32_t max_avg_q16 = 0, max_median_q16 = 0;
+    for (uint32_t t = 2033; t <= 2600; t += 33) {
+        signet_ui_core_step(&core, t);
+        uint32_t ds[64];
+        uint64_t sum = 0;
+        for (size_t i = 0; i < 64; i++) {
+            int32_t dx = core.p[i].x - prev_x[i];
+            int32_t dy = core.p[i].y - prev_y[i];
+            if (dx < 0) dx = -dx;
+            if (dy < 0) dy = -dy;
+            ds[i] = (uint32_t)(dx > dy ? dx : dy);
+            sum += ds[i];
+            prev_x[i] = core.p[i].x;
+            prev_y[i] = core.p[i].y;
+        }
+        qsort(ds, 64, sizeof(ds[0]), cmp_u32);
+        uint32_t avg = (uint32_t)(sum / 64u);
+        if (avg > max_avg_q16) max_avg_q16 = avg;
+        if (ds[32] > max_median_q16) max_median_q16 = ds[32];
+    }
+    TEST_ASSERT(max_avg_q16 > 0);
+    /* Progress growth must not snap the whole field to new ring angles at once. */
+    TEST_ASSERT(max_avg_q16 <= (10u << 16));
+    TEST_ASSERT(max_median_q16 <= (10u << 16));
+
+    signet_ui_core_step(&core, 3000);
+    for (size_t i = 64; i < 96; i++)
+        TEST_ASSERT(core.p[i].color == base.palette[i % 3]);
+
+    signet_ui_core_init(&fresh, 0x12345678u);
+    TEST_ASSERT(signet_ui_core_apply_state(&fresh, &grow, 0));
+    signet_ui_core_step(&fresh, 3000);
+    for (size_t i = 0; i < 96; i++) {
+        TEST_ASSERT(core.p[i].x == fresh.p[i].x);
+        TEST_ASSERT(core.p[i].y == fresh.p[i].y);
+        TEST_ASSERT(core.p[i].color == fresh.p[i].color);
+    }
 }
 
 static void test_beacon_fills_center_without_shrinking_extent(void)
@@ -399,6 +497,7 @@ int main(void)
     RUN_TEST(test_online_background_remains_static);
     RUN_TEST(test_static_state_particles_do_not_flow);
     RUN_TEST(test_particle_count_update_preserves_prefix_and_transition);
+    RUN_TEST(test_progress_particle_update_is_continuous_and_settles);
     RUN_TEST(test_beacon_fills_center_without_shrinking_extent);
     RUN_TEST(test_glyph_sampling_bounded_deterministic);
     puts("OK");

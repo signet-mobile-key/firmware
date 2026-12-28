@@ -87,6 +87,25 @@ static void test_progress_descriptor(void)
     TEST_ASSERT(!signet_ota_progress_desc(&base, 101, 100, &out));
 }
 
+static void test_success_animation_timing(void)
+{
+    const signet_ui_state_desc_t *success =
+        signet_ui_builtin_state(SIGNET_STATE_OTA_SUCCESS);
+    TEST_ASSERT(success != NULL);
+    TEST_ASSERT(success->transition_ms > 0);
+    TEST_ASSERT(SIGNET_OTA_SUCCESS_HOLD_MS >= 500);
+
+    uint32_t reboot = signet_ota_success_reboot_ms(success);
+    TEST_ASSERT(reboot == (uint32_t)success->transition_ms + SIGNET_OTA_SUCCESS_HOLD_MS);
+    TEST_ASSERT(reboot > success->transition_ms);
+
+    signet_ui_state_desc_t custom = *success;
+    custom.transition_ms = 900;
+    TEST_ASSERT(signet_ota_success_reboot_ms(&custom) ==
+                900u + SIGNET_OTA_SUCCESS_HOLD_MS);
+    TEST_ASSERT(signet_ota_success_reboot_ms(NULL) == SIGNET_OTA_SUCCESS_HOLD_MS);
+}
+
 static void test_health_confirm(void)
 {
     TEST_ASSERT(!signet_ota_health_should_confirm(0, true));
@@ -158,6 +177,7 @@ int main(void)
     RUN_TEST(test_octet_stream);
     RUN_TEST(test_length_validation);
     RUN_TEST(test_progress_descriptor);
+    RUN_TEST(test_success_animation_timing);
     RUN_TEST(test_health_confirm);
     RUN_TEST(test_network_custom_ota_descriptor);
     return 0;

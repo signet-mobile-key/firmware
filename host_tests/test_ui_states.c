@@ -265,7 +265,11 @@ static void test_owner_progress_update_preserves_particle_prefix(void)
     TEST_ASSERT(o.core.particle_count == 80);
     TEST_ASSERT(o.core.transition_start_ms == start);
     TEST_ASSERT(o.core.transition_end_ms == end);
-    TEST_ASSERT(memcmp(o.core.p, before, 64 * sizeof(before[0])) == 0);
+    for (size_t i = 0; i < 64; i++) {
+        TEST_ASSERT(o.core.p[i].x == before[i].x);
+        TEST_ASSERT(o.core.p[i].y == before[i].y);
+        TEST_ASSERT(o.core.p[i].color == before[i].color);
+    }
 }
 
 int main(void)
