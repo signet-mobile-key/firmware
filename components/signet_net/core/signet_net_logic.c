@@ -107,6 +107,34 @@ bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pr
                                           SIGNET_BOOT_SETUP_HOLD_MS);
 }
 
+void signet_factory_reset_retry_init(signet_factory_reset_retry_t *r)
+{
+    if (r) r->failed_attempts = 0;
+}
+
+bool signet_factory_reset_ready_to_restart(signet_factory_reset_retry_t *r,
+                                           bool erase_ok, bool verify_ok)
+{
+    if (erase_ok && verify_ok) {
+        if (r) r->failed_attempts = 0;
+        return true;
+    }
+    if (r && r->failed_attempts < UINT32_MAX) r->failed_attempts++;
+    return false;
+}
+
+uint32_t signet_factory_reset_retry_delay_ms(const signet_factory_reset_retry_t *r)
+{
+    static const uint32_t delays[] = {100, 250, 500, 1000};
+    unsigned attempt = r ? r->failed_attempts : 0;
+    if (attempt == 0) return delays[0];
+    unsigned index = attempt - 1u;
+    if (index >= sizeof delays / sizeof delays[0]) {
+        index = sizeof delays / sizeof delays[0] - 1u;
+    }
+    return delays[index];
+}
+
 bool signet_boot_should_enter_setup(bool config_valid)
 {
     return !config_valid;

@@ -19,6 +19,7 @@
   let consoleTimer = null;
   let consoleInFlight = false;
   let consoleController = null;
+  let resetInProgress = false;
   let busyState = false;
   let wifiNetworks = [];
   const WIFI_SECURITY = [
@@ -501,7 +502,7 @@
     else setConsoleStatus('Live (cursor ' + next + ').');
   }
   function consoleCanPoll() {
-    return !consolePaused && !document.hidden;
+    return !resetInProgress && !consolePaused && !document.hidden;
   }
   function stopConsolePolling() {
     if (consoleTimer) {
@@ -784,6 +785,9 @@
     if (!ok) return;
     const typed = window.prompt('Type FACTORY-RESET to confirm permanent factory reset.');
     if (typed !== 'FACTORY-RESET') return;
+    resetInProgress = true;
+    stopConsolePolling();
+    abortConsoleFetch();
     busy(true);
     say('Factory resetting: erasing all settings and rebooting into the default setup access point…', 'ok');
     try {
@@ -797,8 +801,10 @@
       stopConsolePolling();
       abortConsoleFetch();
     } catch (err) {
+      resetInProgress = false;
       say(err.message || 'Factory reset failed.', 'error');
       busy(false);
+      scheduleConsolePoll(0);
     }
   }
   $('factory-reset').addEventListener('click', requestFactoryReset);
@@ -834,7 +840,7 @@
       stopConsolePolling();
       abortConsoleFetch();
       if (!consolePaused) setConsoleStatus('Paused while this tab is hidden.');
-    } else if (!consolePaused) {
+    } else if (!consolePaused && !resetInProgress) {
       setConsoleStatus('Resuming console…');
       scheduleConsolePoll(0);
     }

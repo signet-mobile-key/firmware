@@ -247,8 +247,8 @@ static void test_schema4_blob_migrates_to_schema5_with_ap_defaults(void)
     old.cfg.web_tailnet_only = false;
     old.cfg.same_user_only = true;
     old.cfg.led_brightness = 1;
-    old.cfg.quiet_enabled = true;
-    old.cfg.quiet_grace_seconds = 60;
+    old.cfg.quiet_enabled = false;
+    old.cfg.quiet_grace_seconds = 120;
     old.checksum = blob_checksum(&old, sizeof old);
     CHECK(nvs_mock_set_blob(STORED_CFG_NAMESPACE, STORED_CFG_KEY, &old, sizeof old));
 
@@ -279,8 +279,8 @@ static void test_schema4_blob_migrates_to_schema5_with_ap_defaults(void)
     CHECK(!got.web_tailnet_only);
     CHECK(got.same_user_only);
     CHECK(got.led_brightness == 1);
-    CHECK(got.quiet_enabled == true);
-    CHECK(got.quiet_grace_seconds == 60);
+    CHECK(got.quiet_enabled == false);
+    CHECK(got.quiet_grace_seconds == 120);
     CHECK(got.setup_ap_ssid[0] == '\0');
     CHECK(strcmp(got.setup_ap_password, "signetone-setup") == 0);
     CHECK(got.setup_ap_security == SIGNET_AP_SECURITY_WPA2_PSK);

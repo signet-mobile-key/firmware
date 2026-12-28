@@ -20,6 +20,12 @@ bool signet_cert_store_save_blob(const char *key, const char *data, size_t len);
 bool signet_cert_store_save_str(const char *key, const char *value);
 void signet_cert_store_erase(const char *key);
 
+/* Factory-reset shutdown latch: once enabled, every mutating store operation
+ * is refused before touching NVS so an in-flight certificate worker cannot
+ * recreate certificate/private-key/ACME state during or after NVS erase. */
+void signet_cert_store_set_factory_reset_shutdown(bool shutdown);
+bool signet_cert_store_factory_reset_shutdown(void);
+
 /* Load the stored certificate/key/domain trio from the preserved namespace.
  * Returns false if any required field is absent; never erases stored data. */
 bool signet_cert_store_load_identity(char *cert, size_t cert_cap, size_t *cert_len,

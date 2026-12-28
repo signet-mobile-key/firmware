@@ -140,6 +140,37 @@ def extract_function(source: str, name: str) -> str | None:
     return None
 
 
+def extract_callback_body(source: str, pattern: str) -> str | None:
+    match = re.search(pattern, source, flags=re.S)
+    if not match:
+        return None
+    start = source.find("{", match.start())
+    if start < 0:
+        return None
+    depth = 0
+    in_str = ""
+    escape = False
+    for index in range(start, len(source)):
+        char = source[index]
+        if in_str:
+            if escape:
+                escape = False
+            elif char == "\\":
+                escape = True
+            elif char == in_str:
+                in_str = ""
+            continue
+        if char in ('"', "'", "`"):
+            in_str = char
+        elif char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    return None
+
+
 def check_html(html: str, errors: list[str]) -> None:
     if not re.search(r"<!doctype\s+html>", html, re.IGNORECASE):
         errors.append("index.html must start with <!doctype html>")
@@ -712,6 +743,29 @@ def check_setup_ap_js(js: str, errors: list[str]) -> None:
                     f"validateSetupApFields() must validate {token!r}"
                 )
 
+    submit_body = extract_callback_body(
+        js,
+        r"\$\(\s*[\"']form[\"']\s*\)\.addEventListener\s*\(\s*"
+        r"[\"']submit[\"']\s*,\s*async\s*\([^)]*\)\s*=>\s*\{",
+    )
+    if submit_body is None:
+        errors.append("portal.js must define the form submit handler")
+    else:
+        validate_call = re.search(r"\bvalidateSetupApFields\s*\(\s*\)", submit_body)
+        if validate_call is None:
+            errors.append(
+                "form submit handler must call validateSetupApFields()"
+            )
+        else:
+            config_post = re.search(
+                r"jsonRequest\s*\(\s*[\"']/api/config[\"']", submit_body
+            )
+            if config_post is not None and validate_call.start() > config_post.start():
+                errors.append(
+                    "form submit handler must validate setup AP fields before "
+                    "posting /api/config"
+                )
+
 
 def check_reset_js(js: str, errors: list[str]) -> None:
     if js.count("/api/factory-reset") != 1:
@@ -769,6 +823,39 @@ def check_reset_js(js: str, errors: list[str]) -> None:
             errors.append(
                 "requestFactoryReset() must show an erasing/rebooting state"
             )
+        reset_flag = re.search(r"\bresetInProgress\s*=\s*true\b", reset_fn)
+        reset_post = re.search(
+            r"jsonRequest\s*\(\s*[\"']/api/factory-reset[\"']", reset_fn
+        )
+        if reset_flag is None:
+            errors.append(
+                "requestFactoryReset() must set resetInProgress before posting"
+            )
+        elif reset_post is not None and reset_flag.start() > reset_post.start():
+            errors.append(
+                "requestFactoryReset() must set resetInProgress before posting"
+            )
+        if not re.search(
+            r"catch\s*\([^)]*\)\s*\{[\s\S]{0,200}resetInProgress\s*=\s*false",
+            reset_fn,
+        ):
+            errors.append(
+                "requestFactoryReset() must clear resetInProgress on failure"
+            )
+
+    can_poll_fn = extract_function(js, "consoleCanPoll")
+    if can_poll_fn is None or "resetInProgress" not in can_poll_fn:
+        errors.append(
+            "consoleCanPoll() must block console polling while resetInProgress"
+        )
+    poll_fn = extract_function(js, "pollConsole")
+    if poll_fn is None or not re.search(
+        r"if\s*\(\s*consoleCanPoll\s*\(\s*\)\s*\)\s*scheduleConsolePoll\s*\(",
+        poll_fn,
+    ):
+        errors.append(
+            "pollConsole() finally must gate rescheduling through consoleCanPoll()"
+        )
 
     if not re.search(
         r"\$\(\s*[\"']factory-reset[\"']\s*\)\.addEventListener\s*\(\s*"

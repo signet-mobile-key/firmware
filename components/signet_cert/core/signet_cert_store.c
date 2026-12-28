@@ -8,10 +8,21 @@
 static const char *const KEY_CERT = "cert";
 static const char *const KEY_KEY = "key";
 static const char *const KEY_DOMAIN = "domain";
+static volatile bool s_factory_reset_shutdown;
 
 const char *signet_cert_store_namespace(void)
 {
     return SIGNET_CERT_NVS_NAMESPACE;
+}
+
+void signet_cert_store_set_factory_reset_shutdown(bool shutdown)
+{
+    s_factory_reset_shutdown = shutdown;
+}
+
+bool signet_cert_store_factory_reset_shutdown(void)
+{
+    return s_factory_reset_shutdown;
 }
 
 bool signet_cert_store_load_blob(const char *key, char *buf, size_t cap,
@@ -46,6 +57,7 @@ bool signet_cert_store_load_str(const char *key, char *buf, size_t cap)
 
 bool signet_cert_store_save_blob(const char *key, const char *data, size_t len)
 {
+    if (s_factory_reset_shutdown) return false;
     if (!key || !data) return false;
     nvs_handle_t h;
     if (nvs_open(SIGNET_CERT_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
@@ -57,6 +69,7 @@ bool signet_cert_store_save_blob(const char *key, const char *data, size_t len)
 
 bool signet_cert_store_save_str(const char *key, const char *value)
 {
+    if (s_factory_reset_shutdown) return false;
     if (!key || !value) return false;
     nvs_handle_t h;
     if (nvs_open(SIGNET_CERT_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return false;
@@ -68,6 +81,7 @@ bool signet_cert_store_save_str(const char *key, const char *value)
 
 void signet_cert_store_erase(const char *key)
 {
+    if (s_factory_reset_shutdown) return;
     if (!key) return;
     nvs_handle_t h;
     if (nvs_open(SIGNET_CERT_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) return;

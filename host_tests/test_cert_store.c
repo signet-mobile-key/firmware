@@ -92,12 +92,46 @@ static void test_saves_remain_in_preserved_namespace(void)
     CHECK(strcmp(buf, "node.example.com") == 0);
 }
 
+static void test_factory_reset_shutdown_blocks_writes_and_erases(void)
+{
+    nvs_mock_reset();
+    signet_cert_store_set_factory_reset_shutdown(false);
+    CHECK(!signet_cert_store_factory_reset_shutdown());
+    CHECK(signet_cert_store_save_str("domain", "before.example.com"));
+    CHECK(signet_cert_store_save_blob("cert", "CERT", 4));
+    CHECK(nvs_mock_has("mira_cert", "domain"));
+    CHECK(nvs_mock_has("mira_cert", "cert"));
+
+    signet_cert_store_set_factory_reset_shutdown(true);
+    CHECK(signet_cert_store_factory_reset_shutdown());
+    CHECK(!signet_cert_store_save_str("domain", "after.example.com"));
+    CHECK(!signet_cert_store_save_blob("cert", "NEWCERT", 7));
+    CHECK(!signet_cert_store_save_str("acct_url", "https://acme.example/acct/new"));
+    signet_cert_store_erase("domain");
+    signet_cert_store_erase("cert");
+    CHECK(nvs_mock_erase_calls() == 0);
+    CHECK(nvs_mock_has("mira_cert", "domain"));
+    CHECK(nvs_mock_has("mira_cert", "cert"));
+    char buf[64];
+    CHECK(signet_cert_store_load_str("domain", buf, sizeof buf));
+    CHECK(strcmp(buf, "before.example.com") == 0);
+    CHECK(!nvs_mock_has("mira_cert", "acct_url"));
+
+    /* Loads remain readable, and clearing the latch (test seam only) restores
+     * normal writes. */
+    signet_cert_store_set_factory_reset_shutdown(false);
+    CHECK(signet_cert_store_save_str("domain", "after.example.com"));
+    CHECK(signet_cert_store_load_str("domain", buf, sizeof buf));
+    CHECK(strcmp(buf, "after.example.com") == 0);
+}
+
 int main(void)
 {
     RUN_TEST(test_namespace_is_preserved_literal);
     RUN_TEST(test_load_preserves_stored_cert_key_and_account_fields);
     RUN_TEST(test_missing_identity_does_not_erase);
     RUN_TEST(test_saves_remain_in_preserved_namespace);
+    RUN_TEST(test_factory_reset_shutdown_blocks_writes_and_erases);
     printf("test_cert_store: all tests passed\n");
     return 0;
 }

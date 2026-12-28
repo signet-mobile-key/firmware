@@ -15,6 +15,9 @@ NET_LOGIC_HEADER = ROOT / "components/signet_net/core/signet_net_logic.h"
 NET_LOGIC_SOURCE = ROOT / "components/signet_net/core/signet_net_logic.c"
 APP_MAIN_SOURCE = ROOT / "main/app_main.c"
 PORTAL_SOURCE = ROOT / "components/signet_net/src/http_portal.c"
+CERT_HEADER = ROOT / "components/signet_cert/include/signet_cert.h"
+CERT_SOURCE = ROOT / "components/signet_cert/src/signet_cert.c"
+CERT_STORE_SOURCE = ROOT / "components/signet_cert/core/signet_cert_store.c"
 
 
 def strip_c_comments(text: str) -> str:
@@ -169,6 +172,25 @@ def check_factory_reset(
                 "boot_watch_task must map setup-active to 8 s reset and "
                 "inactive to 3 s setup"
             )
+        hold_var = re.search(
+            r"\buint32_t\s+(\w+)\s*=\s*active\s*\?\s*"
+            r"SIGNET_BOOT_RESET_HOLD_MS\s*:\s*SIGNET_BOOT_SETUP_HOLD_MS\s*;",
+            boot_body,
+        )
+        if hold_var is None:
+            errors.append(
+                "boot_watch_task must compute active ? 8 s reset : 3 s setup "
+                "hold_ms"
+            )
+        elif not re.search(
+            rf"\bsignet_boot_button_update_hold\s*\(\s*&button\s*,\s*now\s*,"
+            rf"\s*pressed\s*,\s*{re.escape(hold_var.group(1))}\s*\)",
+            boot_body,
+        ):
+            errors.append(
+                "boot_watch_task must pass the computed hold_ms to "
+                "signet_boot_button_update_hold(&button, now, pressed, hold_ms)"
+            )
         if not re.search(
             r"if\s*\(\s*active\s*\)\s*\{[^{}]*"
             r"\bsignet_net_request_factory_reset\s*\(",
@@ -217,6 +239,63 @@ def check_factory_reset(
         errors.append(
             "signet_net_schedule_factory_reset must defer erase/restart"
         )
+    else:
+        if not re.search(r"\bs_factory_reset_priority\s*=\s*true\s*;", schedule_body):
+            errors.append(
+                "signet_net_schedule_factory_reset must latch factory-reset "
+                "priority"
+            )
+        if not re.search(r"\bcancel_reboot_timer\s*\(\s*\)\s*;", schedule_body):
+            errors.append(
+                "signet_net_schedule_factory_reset must cancel the pending "
+                "reboot timer"
+            )
+
+    request_body = function_body(net_service, "signet_net_request_factory_reset")
+    if request_body is None:
+        errors.append(
+            "net_service.c must define signet_net_request_factory_reset"
+        )
+    elif not re.search(r"\bs_factory_reset_priority\s*=\s*true\s*;", request_body):
+        errors.append(
+            "signet_net_request_factory_reset must latch factory-reset priority"
+        )
+
+    cancel_body = function_body(net_service, "cancel_reboot_timer")
+    if cancel_body is None:
+        errors.append("net_service.c must define cancel_reboot_timer")
+    else:
+        if not re.search(r"\besp_timer_stop\s*\(\s*s_reboot_timer\s*\)", cancel_body):
+            errors.append("cancel_reboot_timer must stop s_reboot_timer")
+        if not re.search(r"\besp_timer_delete\s*\(\s*s_reboot_timer\s*\)", cancel_body):
+            errors.append("cancel_reboot_timer must delete s_reboot_timer")
+
+    priority_body = function_body(net_service, "factory_reset_takes_priority")
+    if priority_body is None or "s_factory_reset_priority" not in priority_body:
+        errors.append(
+            "factory_reset_takes_priority must check s_factory_reset_priority"
+        )
+
+    reboot_cb_body = function_body(net_service, "reboot_timer_cb")
+    if reboot_cb_body is None:
+        errors.append("net_service.c must define reboot_timer_cb")
+    elif not re.search(
+        r"if\s*\(\s*factory_reset_takes_priority\s*\(\s*\)\s*\)\s*return\s*;",
+        reboot_cb_body,
+    ):
+        errors.append(
+            "reboot_timer_cb must not restart once factory reset takes priority"
+        )
+
+    reboot_sched_body = function_body(net_service, "signet_net_schedule_reboot")
+    if reboot_sched_body is None or not re.search(
+        r"if\s*\(\s*factory_reset_takes_priority\s*\(\s*\)\s*\)\s*return\s*;",
+        reboot_sched_body,
+    ):
+        errors.append(
+            "signet_net_schedule_reboot must refuse to schedule after "
+            "factory reset takes priority"
+        )
 
     perform_body = function_body(
         net_service, "signet_net_perform_factory_reset"
@@ -236,16 +315,69 @@ def check_factory_reset(
                 errors.append(
                     f"signet_net_perform_factory_reset must call {call}"
                 )
+        if not re.search(r"\bcancel_reboot_timer\s*\(\s*\)\s*;", perform_body):
+            errors.append(
+                "signet_net_perform_factory_reset must cancel the pending "
+                "reboot timer"
+            )
+        if not re.search(r"\bs_factory_reset_priority\s*=\s*true\s*;", perform_body):
+            errors.append(
+                "signet_net_perform_factory_reset must latch factory-reset "
+                "priority"
+            )
+        quiesce = re.search(r"\bsignet_cert_quiesce_for_reset\s*\(\s*\)\s*;", perform_body)
+        if quiesce is None:
+            errors.append(
+                "signet_net_perform_factory_reset must call "
+                "signet_cert_quiesce_for_reset()"
+            )
         erase = re.search(r"\bnvs_flash_erase\s*\(\s*\)", perform_body)
         if erase is None:
             errors.append(
                 "signet_net_perform_factory_reset must call full "
                 "nvs_flash_erase()"
             )
+        elif quiesce is not None and quiesce.start() > erase.start():
+            errors.append(
+                "signet_net_perform_factory_reset must quiesce certificates "
+                "before NVS erase"
+            )
         restart = re.search(r"\besp_restart\s*\(\s*\)", perform_body)
         if restart is None:
             errors.append(
                 "signet_net_perform_factory_reset must call esp_restart()"
+            )
+        ready = re.search(
+            r"\bsignet_factory_reset_ready_to_restart\s*\(", perform_body
+        )
+        if ready is None:
+            errors.append(
+                "signet_net_perform_factory_reset must gate restart on "
+                "signet_factory_reset_ready_to_restart()"
+            )
+        elif restart is not None and ready.start() > restart.start():
+            errors.append(
+                "signet_net_perform_factory_reset must check erase success "
+                "before restart"
+            )
+        retry_delay = re.search(
+            r"\bsignet_factory_reset_retry_delay_ms\s*\(", perform_body
+        )
+        if retry_delay is None:
+            errors.append(
+                "signet_net_perform_factory_reset must retry failed NVS "
+                "erase with signet_factory_reset_retry_delay_ms()"
+            )
+        if not re.search(r"\berr\s*=\s*nvs_flash_erase\s*\(\s*\)", perform_body):
+            errors.append(
+                "signet_net_perform_factory_reset must inspect the "
+                "nvs_flash_erase() result"
+            )
+        verify = re.search(r"\bnvs_partition_is_erased\s*\(\s*\)", perform_body)
+        if verify is None:
+            errors.append(
+                "signet_net_perform_factory_reset must verify the NVS "
+                "partition was erased before restart"
             )
         if erase is not None and restart is not None:
             if erase.start() > restart.start():
@@ -267,6 +399,21 @@ def check_factory_reset(
                 errors.append(
                     "signet_net_perform_factory_reset must not save NVS after "
                     "erase"
+                )
+
+    verify_body = function_body(net_service, "nvs_partition_is_erased")
+    if verify_body is None:
+        errors.append("net_service.c must define nvs_partition_is_erased")
+    else:
+        for token in (
+            "ESP_PARTITION_TYPE_DATA",
+            "ESP_PARTITION_SUBTYPE_DATA_NVS",
+            "esp_partition_read",
+            "0xFF",
+        ):
+            if token not in verify_body:
+                errors.append(
+                    f"nvs_partition_is_erased must verify {token}"
                 )
 
     factory_check = re.search(
@@ -303,6 +450,107 @@ def check_factory_reset(
         if setup_check is not None and factory_check.start() > setup_check.start():
             errors.append(
                 "app_main.c must check factory reset request before setup request"
+            )
+    return errors
+
+
+def check_cert_quiesce(cert_header: str, cert_source: str,
+                       cert_store: str) -> list[str]:
+    errors: list[str] = []
+
+    if not re.search(
+        r"\bvoid\s+signet_cert_quiesce_for_reset\s*\(\s*void\s*\)\s*;",
+        cert_header,
+    ):
+        errors.append(
+            "signet_cert.h must declare signet_cert_quiesce_for_reset(void)"
+        )
+
+    helper = function_body(cert_source, "cert_stopping")
+    if helper is None or "s_enabled" not in helper or "s_quiescing" not in helper:
+        errors.append(
+            "cert_stopping must check both s_enabled and s_quiescing"
+        )
+
+    for fn in ("http_do", "acme_obtain", "cert_run_acme"):
+        body = function_body(cert_source, fn)
+        if body is None or "cert_stopping" not in body:
+            errors.append(f"{fn} must stop/cancel when cert_stopping() is set")
+
+    task_body = function_body(cert_source, "cert_task")
+    if task_body is None:
+        errors.append("signet_cert.c must define cert_task")
+    else:
+        for token in ("s_quiescing", "s_task_started", "s_task_done"):
+            if token not in task_body:
+                errors.append(
+                    f"cert_task must participate in quiesce via {token}"
+                )
+        post_acme = task_body[task_body.find("cert_run_acme(") :] if "cert_run_acme(" in task_body else ""
+        stopping_pos = post_acme.find("cert_stopping(")
+        save_pos = post_acme.find("save_certificate(")
+        if stopping_pos < 0 or (save_pos >= 0 and stopping_pos > save_pos):
+            errors.append(
+                "cert_task must check cert_stopping() before saving a new "
+                "certificate"
+            )
+
+    save_body = function_body(cert_source, "save_certificate")
+    if save_body is None or "signet_cert_store_factory_reset_shutdown" not in save_body:
+        errors.append(
+            "save_certificate must refuse writes after factory-reset shutdown"
+        )
+
+    quiesce_body = function_body(cert_source, "signet_cert_quiesce_for_reset")
+    if quiesce_body is None:
+        errors.append(
+            "signet_cert.c must define signet_cert_quiesce_for_reset"
+        )
+    else:
+        if not re.search(
+            r"\bsignet_cert_store_set_factory_reset_shutdown\s*\(\s*true\s*\)",
+            quiesce_body,
+        ):
+            errors.append(
+                "signet_cert_quiesce_for_reset must block certificate-store "
+                "writes"
+            )
+        for token in ("s_quiescing = true", "s_enabled = false",
+                      "s_task_started", "s_task_done"):
+            if token not in quiesce_body:
+                errors.append(
+                    f"signet_cert_quiesce_for_reset must include {token!r}"
+                )
+        if re.search(r"\b(nvs_flash_erase|esp_restart)\b", quiesce_body):
+            errors.append(
+                "signet_cert_quiesce_for_reset must not erase NVS or restart"
+            )
+
+    start_body = function_body(cert_source, "signet_cert_start")
+    if start_body is None or not re.search(r"\bif\s*\(\s*s_quiescing\s*\)", start_body):
+        errors.append(
+            "signet_cert_start must refuse to restart after quiesce/reset"
+        )
+
+    setter = function_body(
+        cert_store, "signet_cert_store_set_factory_reset_shutdown"
+    )
+    if setter is None or "s_factory_reset_shutdown" not in setter:
+        errors.append(
+            "signet_cert_store must provide the factory-reset shutdown latch"
+        )
+    for fn in ("signet_cert_store_save_blob", "signet_cert_store_save_str",
+               "signet_cert_store_erase"):
+        body = function_body(cert_store, fn)
+        if body is None:
+            errors.append(f"signet_cert_store.c must define {fn}")
+            continue
+        flag_pos = body.find("s_factory_reset_shutdown")
+        open_pos = body.find("nvs_open")
+        if flag_pos < 0 or (open_pos >= 0 and flag_pos > open_pos):
+            errors.append(
+                f"{fn} must refuse mutating NVS after factory-reset shutdown "
+                "before opening NVS"
             )
     return errors
 
@@ -491,6 +739,13 @@ def main() -> int:
         )
     )
     errors.extend(
+        check_cert_quiesce(
+            strip_c_comments(CERT_HEADER.read_text(encoding="utf-8")),
+            strip_c_comments(CERT_SOURCE.read_text(encoding="utf-8")),
+            strip_c_comments(CERT_STORE_SOURCE.read_text(encoding="utf-8")),
+        )
+    )
+    errors.extend(
         check_portal_factory_reset(
             strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
         )
@@ -501,8 +756,8 @@ def main() -> int:
             print(f"ERROR: {error}", file=sys.stderr)
         return 1
     print(
-        "OK: station Wi-Fi power save, setup SoftAP config, and BOOT/factory "
-        "reset wiring guarded"
+        "OK: station Wi-Fi power save, setup SoftAP config, cert quiesce, and "
+        "BOOT/factory-reset wiring guarded"
     )
     return 0
 

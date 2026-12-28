@@ -44,6 +44,18 @@ void signet_boot_button_init(signet_boot_button_t *b);
 bool signet_boot_button_update_hold(signet_boot_button_t *b, uint32_t now_ms,
                                     bool pressed, uint32_t hold_ms);
 bool signet_boot_button_update(signet_boot_button_t *b, uint32_t now_ms, bool pressed);
+
+/* Factory-reset erase retry gate: restart is allowed only after both the full
+ * NVS erase and its erased-partition verification succeed. Failures keep the
+ * device in the reset path with a bounded retry delay and never restart. */
+typedef struct {
+    unsigned failed_attempts;
+} signet_factory_reset_retry_t;
+
+void signet_factory_reset_retry_init(signet_factory_reset_retry_t *r);
+bool signet_factory_reset_ready_to_restart(signet_factory_reset_retry_t *r,
+                                           bool erase_ok, bool verify_ok);
+uint32_t signet_factory_reset_retry_delay_ms(const signet_factory_reset_retry_t *r);
 bool signet_boot_should_enter_setup(bool config_valid);
 void signet_net_format_setup_ssid(const uint8_t mac[6], char out[20]);
 void signet_net_resolve_setup_ssid(const uint8_t mac[6], const char *custom_ssid,

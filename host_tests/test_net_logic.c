@@ -221,6 +221,28 @@ static void test_tailnet_addresses(void)
     CHECK(!signet_net_is_tailnet_v6(NULL));
 }
 
+static void test_factory_reset_retry_gate(void)
+{
+    signet_factory_reset_retry_t r;
+    signet_factory_reset_retry_init(&r);
+    CHECK(signet_factory_reset_retry_delay_ms(&r) == 100);
+    CHECK(!signet_factory_reset_ready_to_restart(&r, false, false));
+    CHECK(r.failed_attempts == 1);
+    CHECK(signet_factory_reset_retry_delay_ms(&r) == 100);
+    CHECK(!signet_factory_reset_ready_to_restart(&r, true, false));
+    CHECK(!signet_factory_reset_ready_to_restart(&r, false, true));
+    CHECK(r.failed_attempts == 3);
+    CHECK(signet_factory_reset_retry_delay_ms(&r) == 500);
+    for (int i = 0; i < 100; i++) {
+        CHECK(!signet_factory_reset_ready_to_restart(&r, false, true));
+    }
+    CHECK(r.failed_attempts == 103);
+    CHECK(signet_factory_reset_retry_delay_ms(&r) == 1000);
+    CHECK(signet_factory_reset_ready_to_restart(&r, true, true));
+    CHECK(r.failed_attempts == 0);
+    CHECK(signet_factory_reset_retry_delay_ms(&r) == 100);
+}
+
 int main(void)
 {
     test_state_mapping();
@@ -231,6 +253,7 @@ int main(void)
     test_setup_decision_and_ssid();
     test_resolve_setup_ssid();
     test_tailnet_addresses();
+    test_factory_reset_retry_gate();
     printf("test_net_logic: all tests passed\n");
     return 0;
 }

@@ -97,9 +97,11 @@ typedef struct {
 
 static SemaphoreHandle_t s_mutex;
 static SemaphoreHandle_t s_worker_done;
+static SemaphoreHandle_t s_task_done;
 static TaskHandle_t s_task;
 static bool s_task_started;
 static volatile bool s_enabled;
+static volatile bool s_quiescing;
 static signet_cert_phase_t s_phase = SIGNET_CERT_DISABLED;
 static char s_error[192];
 static char s_cert[CERT_MAX];
@@ -114,6 +116,12 @@ static void lock_init(void)
 {
     if (!s_mutex) s_mutex = xSemaphoreCreateMutex();
     if (!s_worker_done) s_worker_done = xSemaphoreCreateBinary();
+    if (!s_task_done) s_task_done = xSemaphoreCreateBinary();
+}
+
+static bool cert_stopping(void)
+{
+    return !s_enabled || s_quiescing;
 }
 
 static void cert_set_phase(signet_cert_phase_t phase, const char *err)
@@ -176,6 +184,7 @@ static int http_do(const char *method, const char *url, const char *body,
 {
     if (!out) return -1;
     memset(out, 0, sizeof *out);
+    if (cert_stopping()) return -1;
     /* Every ACME request, including directory/order/challenge URLs supplied
      * by the server, must be HTTPS; never follow plaintext or non-HTTP URLs. */
     if (!signet_cert_url_https_ok(url, URL_MAX - 1)) return -1;
@@ -819,14 +828,20 @@ static int acme_prepare_account(acme_ctx_t *a, char *err, size_t errcap)
         return 0;
     }
 
+    if (cert_stopping()) {
+        set_err(err, errcap, "certificate manager stopped");
+        return -1;
+    }
     http_res_t r;
     if (acme_jws_post(a, a->new_account_url, "{\"termsOfServiceAgreed\":true}", true,
                       false, &r, err, errcap) != 0) return -1;
     int rc = -1;
     if ((r.status == 200 || r.status == 201) && r.location[0]) {
         if (copy_https_url(a->acct_url, sizeof a->acct_url, r.location)) {
-            signet_cert_store_save_str("acct_url", a->acct_url);
-            signet_cert_store_save_str("acct_dir", a->directory);
+            if (!cert_stopping()) {
+                signet_cert_store_save_str("acct_url", a->acct_url);
+                signet_cert_store_save_str("acct_dir", a->directory);
+            }
             rc = 0;
         } else {
             set_err(err, errcap, "ACME newAccount returned an invalid account URL");
@@ -1014,10 +1029,18 @@ static int acme_authorize(acme_ctx_t *a, const char *domain, const char *authz_u
         set_err(err, errcap, "ACME domain too long");
         return -1;
     }
+    if (cert_stopping()) {
+        set_err(err, errcap, "certificate manager stopped");
+        return -1;
+    }
     ESP_LOGI(TAG, "publishing ACME DNS-01 record via control plane");
     esp_err_t derr = signet_vpn_set_dns(dns_name, "TXT", dns_value, 150000);
     if (derr != ESP_OK) {
         set_err(err, errcap, "set-dns failed: %s", esp_err_to_name(derr));
+        return -1;
+    }
+    if (cert_stopping()) {
+        set_err(err, errcap, "certificate manager stopped");
         return -1;
     }
 
@@ -1030,7 +1053,7 @@ static int acme_authorize(acme_ctx_t *a, const char *domain, const char *authz_u
     http_res_free(&r);
 
     for (int attempt = 0; attempt < 30; attempt++) {
-        if (!s_enabled) {
+        if (cert_stopping()) {
             set_err(err, errcap, "certificate manager stopped");
             return -1;
         }
@@ -1114,6 +1137,10 @@ static int acme_finalize_and_download(acme_ctx_t *a, const char *domain,
 
     char cert_url[URL_MAX] = "";
     for (int attempt = 0; attempt < 15; attempt++) {
+        if (cert_stopping()) {
+            set_err(err, errcap, "certificate manager stopped");
+            return -1;
+        }
         if (attempt > 0) vTaskDelay(pdMS_TO_TICKS(2000));
         if (acme_jws_post(a, order_url, NULL, false, false, &r, err, errcap) != 0) return -1;
         if (r.status != 200 || !r.body) {
@@ -1216,6 +1243,10 @@ static int acme_obtain(const char *domain, char **cert_pem_out, size_t *cert_len
 {
     if (cert_pem_out) *cert_pem_out = NULL;
     if (cert_len) *cert_len = 0;
+    if (cert_stopping()) {
+        set_err(err, errcap, "certificate manager stopped");
+        return -1;
+    }
     acme_ctx_t a;
     acme_ctx_init(&a);
     int rc = -1;
@@ -1244,6 +1275,7 @@ out:
 static bool save_certificate(const char *domain, const char *cert, size_t cert_len,
                              const char *key)
 {
+    if (signet_cert_store_factory_reset_shutdown()) return false;
     size_t key_len = strlen(key) + 1;
     if (!signet_cert_store_save_blob("cert", cert, cert_len)) return false;
     if (!signet_cert_store_save_blob("key", key, key_len)) return false;
@@ -1325,7 +1357,7 @@ static void cert_wait(TickType_t ticks)
     /* Sleep in one-second slices so disable/VPN loss is noticed promptly. */
     TickType_t slice = pdMS_TO_TICKS(1000);
     if (slice == 0) slice = 1;
-    while (ticks > 0 && s_enabled) {
+    while (ticks > 0 && !cert_stopping()) {
         TickType_t step = ticks > slice ? slice : ticks;
         vTaskDelay(step);
         ticks -= step;
@@ -1356,6 +1388,10 @@ static int cert_run_acme(const char *domain, char **cert_pem_out,
                          size_t *cert_len, char *key_pem, size_t key_cap,
                          char *err, size_t errcap)
 {
+    if (cert_stopping()) {
+        set_err(err, errcap, "certificate manager stopped");
+        return -1;
+    }
     lock_init();
     if (!s_worker_done) {
         set_err(err, errcap, "ACME worker sync init failed");
@@ -1391,6 +1427,7 @@ static void cert_task(void *arg)
     uint32_t backoff_ms = 60000;
 
     for (;;) {
+        if (s_quiescing) break;
         if (!s_enabled) {
             cert_set_phase(SIGNET_CERT_DISABLED, NULL);
             vTaskDelay(pdMS_TO_TICKS(1000));
@@ -1474,6 +1511,12 @@ static void cert_task(void *arg)
         size_t new_cert_len = 0;
         if (cert_run_acme(domain, &new_cert, &new_cert_len,
                           new_key, KEY_MAX, err, sizeof err) == 0) {
+            if (cert_stopping()) {
+                free(new_cert);
+                signet_cert_secure_zero(new_key, KEY_MAX);
+                free(new_key);
+                continue;
+            }
             long na = cert_not_after(new_cert, new_cert_len);
             if (!save_certificate(domain, new_cert, new_cert_len, new_key)) {
                 ESP_LOGW(TAG, "certificate obtained but NVS save failed");
@@ -1504,11 +1547,24 @@ static void cert_task(void *arg)
             if (backoff_ms > 600000) backoff_ms = 600000;
         }
     }
+
+    lock_init();
+    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_enabled = false;
+    s_task = NULL;
+    s_task_started = false;
+    if (s_mutex) xSemaphoreGive(s_mutex);
+    if (s_task_done) xSemaphoreGive(s_task_done);
+    vTaskDelete(NULL);
 }
 
 void signet_cert_start(bool enabled)
 {
     lock_init();
+    if (s_quiescing) {
+        s_enabled = false;
+        return;
+    }
     s_enabled = enabled;
     if (!enabled) {
         if (signet_cert_get_phase() != SIGNET_CERT_DISABLED)
@@ -1528,6 +1584,7 @@ void signet_cert_start(bool enabled)
 
 void signet_cert_set_enabled(bool enabled)
 {
+    if (s_quiescing && enabled) return;
     s_enabled = enabled;
     if (!enabled && signet_cert_get_phase() != SIGNET_CERT_DISABLED)
         cert_set_phase(SIGNET_CERT_DISABLED, NULL);
@@ -1536,6 +1593,32 @@ void signet_cert_set_enabled(bool enabled)
 void signet_cert_stop(void)
 {
     signet_cert_set_enabled(false);
+}
+
+void signet_cert_quiesce_for_reset(void)
+{
+    /* Block certificate-store mutations before waiting so an in-flight worker
+     * can never write certificate/private-key/ACME state after this point. */
+    signet_cert_store_set_factory_reset_shutdown(true);
+    lock_init();
+    if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
+    s_quiescing = true;
+    s_enabled = false;
+    if (s_mutex) xSemaphoreGive(s_mutex);
+    if (signet_cert_get_phase() != SIGNET_CERT_DISABLED)
+        cert_set_phase(SIGNET_CERT_DISABLED, NULL);
+
+    /* Wait until cert_task exits; cert_task only exits after any ACME worker
+     * has finished and self-deleted. OS/vTaskDelay loops allow repeated calls
+     * and avoid a consumed-semaphore hang. */
+    for (;;) {
+        if (s_mutex) xSemaphoreTake(s_mutex, portMAX_DELAY);
+        bool alive = s_task_started;
+        if (s_mutex) xSemaphoreGive(s_mutex);
+        if (!alive) break;
+        if (s_task_done) (void)xSemaphoreTake(s_task_done, pdMS_TO_TICKS(100));
+        else vTaskDelay(pdMS_TO_TICKS(100));
+    }
 }
 
 signet_cert_phase_t signet_cert_get_phase(void)

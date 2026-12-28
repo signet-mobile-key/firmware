@@ -24,6 +24,11 @@ void signet_cert_start(bool enabled);
 void signet_cert_set_enabled(bool enabled);
 void signet_cert_stop(void);
 
+/* Reset-safe shutdown: permanently blocks certificate-store writes and waits
+ * for both cert_task and any in-flight ACME worker to finish before returning.
+ * Must be called before nvs_flash_erase() during factory reset. */
+void signet_cert_quiesce_for_reset(void);
+
 signet_cert_phase_t signet_cert_get_phase(void);
 const char *signet_cert_phase_name(signet_cert_phase_t phase);
 bool signet_cert_get_error(char *out, size_t cap);

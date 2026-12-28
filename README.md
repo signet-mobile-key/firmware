@@ -297,7 +297,7 @@ Configuration is under `menuconfig` → **Signet One RGB status LED**
   reconfigured.
 - `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — pre-config boot fallback brightness
   ceiling in percent (default `15`, range 0-100; `0` is off). After
-  configuration load, the persisted schema-v4 `led_brightness` setting
+  configuration load, the persisted schema-v5 `led_brightness` setting
   overrides it. All patterns are scaled by this cap so the LED stays a status
   indicator, not a flashlight.
 - `CONFIG_SIGNET_LED_COLOR_ORDER` — `GRB` (default for WS2812/WS2812B), `RGB`,

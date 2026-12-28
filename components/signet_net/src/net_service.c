@@ -6,10 +6,12 @@
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
+#include "signet_cert.h"
 #include "signet_net_logic.h"
 #include "signet_ui_system.h"
 #include "sdkconfig.h"
@@ -23,7 +25,31 @@ static esp_timer_handle_t s_reboot_timer;
 static esp_timer_handle_t s_factory_reset_timer;
 static volatile bool s_setup_requested;
 static volatile bool s_factory_reset_requested;
+static volatile bool s_factory_reset_priority;
 static bool s_boot_watch_started;
+
+static bool factory_reset_takes_priority(void)
+{
+    return s_factory_reset_priority || s_factory_reset_requested;
+}
+
+static void cancel_reboot_timer(void)
+{
+    if (s_reboot_timer) {
+        esp_timer_stop(s_reboot_timer);
+        esp_timer_delete(s_reboot_timer);
+        s_reboot_timer = NULL;
+    }
+}
+
+static void cancel_factory_reset_timer(void)
+{
+    if (s_factory_reset_timer) {
+        esp_timer_stop(s_factory_reset_timer);
+        esp_timer_delete(s_factory_reset_timer);
+        s_factory_reset_timer = NULL;
+    }
+}
 
 /* Preserved NVS namespace for the setup-boot flag; kept so a pending
  * recovery request survives OTA to this firmware. */
@@ -64,6 +90,9 @@ void signet_boot_clear_setup_request(void)
 
 void signet_net_request_factory_reset(void)
 {
+    /* Latch priority before posting the request so any pending normal reboot
+     * callback or setup timeout cannot preempt the reset. */
+    s_factory_reset_priority = true;
     s_factory_reset_requested = true;
 }
 
@@ -151,23 +180,27 @@ void signet_net_start_boot_watch(void)
 static void reboot_timer_cb(void *arg)
 {
     (void)arg;
+    if (factory_reset_takes_priority()) return;
     esp_restart();
 }
 
 void signet_net_schedule_reboot(uint32_t delay_ms)
 {
+    if (factory_reset_takes_priority()) return;
     if (!s_reboot_timer) {
         const esp_timer_create_args_t args = {
             .callback = reboot_timer_cb,
             .name = "signet_reboot",
         };
         if (esp_timer_create(&args, &s_reboot_timer) != ESP_OK) {
-            esp_restart();
+            if (!factory_reset_takes_priority()) esp_restart();
             return;
         }
     }
     esp_timer_stop(s_reboot_timer);
-    if (esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL) != ESP_OK)
+    if (factory_reset_takes_priority()) return;
+    if (esp_timer_start_once(s_reboot_timer, (uint64_t)delay_ms * 1000ULL) != ESP_OK &&
+        !factory_reset_takes_priority())
         esp_restart();
 }
 
@@ -179,6 +212,8 @@ static void factory_reset_timer_cb(void *arg)
 
 void signet_net_schedule_factory_reset(uint32_t delay_ms)
 {
+    s_factory_reset_priority = true;
+    cancel_reboot_timer();
     if (!s_factory_reset_timer) {
         const esp_timer_create_args_t args = {
             .callback = factory_reset_timer_cb,
@@ -199,10 +234,12 @@ void signet_net_schedule_factory_reset(uint32_t delay_ms)
 static void setup_timeout_cb(void *arg)
 {
     (void)arg;
+    if (factory_reset_takes_priority()) return;
     s_active = false;
     signet_captive_dns_stop();
     signet_http_portal_stop();
     signet_softap_stop();
+    if (factory_reset_takes_priority()) return;
     esp_restart();
 }
 
@@ -274,24 +311,57 @@ bool signet_net_setup_active(void)
     return s_active;
 }
 
+static bool nvs_partition_is_erased(void)
+{
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_NVS, NULL);
+    if (!part) return false;
+    uint8_t buf[256];
+    for (size_t off = 0; off < part->size; off += sizeof buf) {
+        size_t chunk = part->size - off;
+        if (chunk > sizeof buf) chunk = sizeof buf;
+        if (esp_partition_read(part, off, buf, chunk) != ESP_OK) return false;
+        for (size_t i = 0; i < chunk; i++) {
+            if (buf[i] != 0xFF) return false;
+        }
+    }
+    return true;
+}
+
 void signet_net_perform_factory_reset(void)
 {
     ESP_LOGW(TAG, "factory reset: stopping networking and erasing NVS");
+    s_factory_reset_priority = true;
+    cancel_reboot_timer();
+    cancel_factory_reset_timer();
     signet_net_stop_setup();
     signet_net_stop_station();
     signet_http_portal_stop();
     signet_https_portal_stop();
     signet_captive_dns_stop();
     signet_softap_stop();
-    if (s_factory_reset_timer) {
-        esp_timer_stop(s_factory_reset_timer);
-        esp_timer_delete(s_factory_reset_timer);
-        s_factory_reset_timer = NULL;
-    }
-    esp_err_t err = nvs_flash_erase();
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "factory reset NVS erase failed: %s",
-                 esp_err_to_name(err));
+    signet_cert_quiesce_for_reset();
+    signet_factory_reset_retry_t retry;
+    signet_factory_reset_retry_init(&retry);
+    for (;;) {
+        esp_err_t err = nvs_flash_erase();
+        bool erase_ok = (err == ESP_OK);
+        bool verify_ok = false;
+        if (erase_ok) {
+            verify_ok = nvs_partition_is_erased();
+            if (!verify_ok) {
+                ESP_LOGE(TAG, "factory reset NVS erase verification failed");
+            }
+        } else {
+            ESP_LOGE(TAG, "factory reset NVS erase failed: %s",
+                     esp_err_to_name(err));
+        }
+        if (signet_factory_reset_ready_to_restart(&retry, erase_ok, verify_ok))
+            break;
+        uint32_t delay_ms = signet_factory_reset_retry_delay_ms(&retry);
+        ESP_LOGE(TAG, "factory reset incomplete; retrying NVS erase in %u ms",
+                 (unsigned)delay_ms);
+        vTaskDelay(pdMS_TO_TICKS(delay_ms));
     }
     vTaskDelay(pdMS_TO_TICKS(100));
     esp_restart();
