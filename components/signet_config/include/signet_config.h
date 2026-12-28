@@ -5,7 +5,8 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-#define SIGNET_CFG_SCHEMA_VERSION 4
+#define SIGNET_CFG_SCHEMA_VERSION 5
+#define SIGNET_SETUP_AP_DEFAULT_PASSPHRASE "signetone-setup"
 #define SIGNET_WIFI_SSID_MAX 32
 #define SIGNET_WIFI_PASS_MAX 64
 #define SIGNET_WIFI_IDENTITY_MAX 64
@@ -33,6 +34,12 @@ typedef enum {
     SIGNET_WIFI_SECURITY_WPA3_ENTERPRISE,
 } signet_wifi_security_t;
 
+typedef enum {
+    SIGNET_AP_SECURITY_WPA2_PSK = 0,
+    SIGNET_AP_SECURITY_WPA2_WPA3_PSK,
+    SIGNET_AP_SECURITY_WPA3_PSK,
+} signet_ap_security_t;
+
 typedef struct {
     char ssid[SIGNET_WIFI_SSID_MAX + 1];
     char password[SIGNET_WIFI_PASS_MAX + 1];
@@ -56,11 +63,16 @@ typedef struct {
     uint8_t led_brightness;
     bool quiet_enabled;
     uint32_t quiet_grace_seconds;
+    char setup_ap_ssid[SIGNET_WIFI_SSID_MAX + 1];
+    char setup_ap_password[SIGNET_WIFI_PASS_MAX + 1];
+    uint8_t setup_ap_security; /* signet_ap_security_t */
 } signet_config_t;
 
 const char *signet_wifi_security_name(uint8_t security);
 bool signet_wifi_security_parse(const char *name, uint8_t *out);
 uint8_t signet_wifi_security_from_auth(int authmode);
+const char *signet_ap_security_name(uint8_t security);
+bool signet_ap_security_parse(const char *name, uint8_t *out);
 
 void signet_config_defaults(signet_config_t *out);
 signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, size_t err_cap);

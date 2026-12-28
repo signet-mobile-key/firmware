@@ -20,9 +20,9 @@ static void test_defaults_and_basic_validation(void)
     signet_config_t c;
     char err[96];
     signet_config_defaults(&c);
-    CHECK(SIGNET_CFG_SCHEMA_VERSION == 4);
+    CHECK(SIGNET_CFG_SCHEMA_VERSION == 5);
     CHECK(c.schema_version == SIGNET_CFG_SCHEMA_VERSION);
-    CHECK(c.schema_version == 4);
+    CHECK(c.schema_version == 5);
     CHECK(c.wifi_count == 0);
     CHECK(strcmp(c.hostname, "mira-one") == 0);
     CHECK(!c.vpn_enabled);
@@ -30,6 +30,10 @@ static void test_defaults_and_basic_validation(void)
     CHECK(c.led_brightness == 15);
     CHECK(c.quiet_enabled == true);
     CHECK(c.quiet_grace_seconds == 60);
+    CHECK(c.setup_ap_ssid[0] == '\0');
+    CHECK(strcmp(c.setup_ap_password, SIGNET_SETUP_AP_DEFAULT_PASSPHRASE) == 0);
+    CHECK(strcmp(c.setup_ap_password, "signetone-setup") == 0);
+    CHECK(c.setup_ap_security == SIGNET_AP_SECURITY_WPA2_PSK);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID); /* no network */
 
     set_valid(&c);
@@ -51,6 +55,173 @@ static void test_defaults_and_basic_validation(void)
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_INVALID);
     memset(c.wifi_networks[0].ssid, 'a', 33);
     CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_ERR_RANGE);
+}
+
+static void test_setup_ap_validation_and_helpers(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+
+    /* Empty SSID means auto-generate SIGNET-ONE-XXXX. */
+    c.setup_ap_ssid[0] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    strcpy(c.setup_ap_ssid, "My Setup AP");
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    memset(c.setup_ap_ssid, 'a', 32);
+    c.setup_ap_ssid[32] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    memset(c.setup_ap_ssid, 'a', 33);
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    set_valid(&c);
+    strcpy(c.setup_ap_ssid, "Bad\nSSID");
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    c.setup_ap_ssid[0] = (char)0x7f;
+    c.setup_ap_ssid[1] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    set_valid(&c);
+    memset(c.setup_ap_ssid, 'a', sizeof c.setup_ap_ssid);
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+
+    /* AP password must be printable 8..63 characters. */
+    set_valid(&c);
+    strcpy(c.setup_ap_password, "12345678");
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    memset(c.setup_ap_password, 'p', 63);
+    c.setup_ap_password[63] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    strcpy(c.setup_ap_password, "1234567");
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    strcpy(c.setup_ap_password, "");
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    memset(c.setup_ap_password, 'p', 64);
+    c.setup_ap_password[64] = '\0';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    strcpy(c.setup_ap_password, "good-pass1");
+    c.setup_ap_password[3] = '\n';
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    strcpy(c.setup_ap_password, "good-pass1");
+    c.setup_ap_password[3] = (char)0x7f;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    set_valid(&c);
+    memset(c.setup_ap_password, 'p', sizeof c.setup_ap_password);
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+
+    /* Only the three closed security modes are accepted. */
+    set_valid(&c);
+    c.setup_ap_security = SIGNET_AP_SECURITY_WPA2_PSK;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.setup_ap_security = SIGNET_AP_SECURITY_WPA2_WPA3_PSK;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.setup_ap_security = SIGNET_AP_SECURITY_WPA3_PSK;
+    CHECK(signet_config_validate(&c, err, sizeof err) == SIGNET_CFG_OK);
+    c.setup_ap_security = (uint8_t)SIGNET_AP_SECURITY_WPA3_PSK + 1;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+    c.setup_ap_security = 0xff;
+    CHECK(signet_config_validate(&c, err, sizeof err) != SIGNET_CFG_OK);
+
+    CHECK(strcmp(signet_ap_security_name(SIGNET_AP_SECURITY_WPA2_PSK), "wpa2-psk") == 0);
+    CHECK(strcmp(signet_ap_security_name(SIGNET_AP_SECURITY_WPA2_WPA3_PSK),
+                 "wpa2-wpa3-psk") == 0);
+    CHECK(strcmp(signet_ap_security_name(SIGNET_AP_SECURITY_WPA3_PSK), "wpa3-psk") == 0);
+    uint8_t sec = 0xff;
+    CHECK(signet_ap_security_parse("wpa2-psk", &sec) && sec == SIGNET_AP_SECURITY_WPA2_PSK);
+    CHECK(signet_ap_security_parse("wpa2-wpa3-psk", &sec) &&
+          sec == SIGNET_AP_SECURITY_WPA2_WPA3_PSK);
+    CHECK(signet_ap_security_parse("wpa3-psk", &sec) && sec == SIGNET_AP_SECURITY_WPA3_PSK);
+    CHECK(!signet_ap_security_parse("open", &sec));
+    CHECK(!signet_ap_security_parse("wep", &sec));
+    CHECK(!signet_ap_security_parse("", &sec));
+    CHECK(!signet_ap_security_parse("wpa2-psk", NULL));
+    CHECK(!signet_ap_security_parse(NULL, &sec));
+}
+
+static void test_setup_ap_json_and_public(void)
+{
+    signet_config_t c;
+    char err[96];
+    set_valid(&c);
+
+    const char *j_schema = "{\"schema_version\":5}";
+    CHECK(signet_config_apply_json(&c, j_schema, strlen(j_schema), err, sizeof err) == SIGNET_CFG_OK);
+
+    const char *j_ssid = "{\"setup_ap_ssid\":\"Signet Field AP\"}";
+    CHECK(signet_config_apply_json(&c, j_ssid, strlen(j_ssid), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(strcmp(c.setup_ap_ssid, "Signet Field AP") == 0);
+    const char *j_ssid_clear = "{\"setup_ap_ssid\":\"\"}";
+    CHECK(signet_config_apply_json(&c, j_ssid_clear, strlen(j_ssid_clear), err, sizeof err) ==
+          SIGNET_CFG_OK);
+    CHECK(c.setup_ap_ssid[0] == '\0');
+    const char *j_ssid_custom = "{\"setup_ap_ssid\":\"MySetup\"}";
+    CHECK(signet_config_apply_json(&c, j_ssid_custom, strlen(j_ssid_custom), err, sizeof err) ==
+          SIGNET_CFG_OK);
+    CHECK(strcmp(c.setup_ap_ssid, "MySetup") == 0);
+
+    const char *j_sec = "{\"setup_ap_security\":\"wpa2-wpa3-psk\"}";
+    CHECK(signet_config_apply_json(&c, j_sec, strlen(j_sec), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.setup_ap_security == SIGNET_AP_SECURITY_WPA2_WPA3_PSK);
+    const char *j_sec2 = "{\"setup_ap_security\":\"wpa3-psk\"}";
+    CHECK(signet_config_apply_json(&c, j_sec2, strlen(j_sec2), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(c.setup_ap_security == SIGNET_AP_SECURITY_WPA3_PSK);
+
+    /* Blank password preserves the stored value; nonblank replaces it. */
+    const char *j_pass_blank = "{\"setup_ap_password\":\"\"}";
+    CHECK(signet_config_apply_json(&c, j_pass_blank, strlen(j_pass_blank), err, sizeof err) ==
+          SIGNET_CFG_OK);
+    CHECK(strcmp(c.setup_ap_password, "signetone-setup") == 0);
+    const char *j_pass = "{\"setup_ap_password\":\"ap-secret-pass\"}";
+    CHECK(signet_config_apply_json(&c, j_pass, strlen(j_pass), err, sizeof err) == SIGNET_CFG_OK);
+    CHECK(strcmp(c.setup_ap_password, "ap-secret-pass") == 0);
+    CHECK(signet_config_apply_json(&c, j_pass_blank, strlen(j_pass_blank), err, sizeof err) ==
+          SIGNET_CFG_OK);
+    CHECK(strcmp(c.setup_ap_password, "ap-secret-pass") == 0);
+
+    signet_config_t before = c;
+    const char *bad_ap_json[] = {
+        "{\"setup_ap_security\":\"open\"}",
+        "{\"setup_ap_security\":\"wep\"}",
+        "{\"setup_ap_security\":\"WPA2-PSK\"}",
+        "{\"setup_ap_security\":0}",
+        "{\"setup_ap_security\":null}",
+        "{\"setup_ap_ssid\":123}",
+        "{\"setup_ap_ssid\":null}",
+        "{\"setup_ap_password\":123}",
+        "{\"setup_ap_password\":null}",
+        "{\"setup_ap_ssid\":\"Bad\\nSSID\"}",
+        "{\"setup_ap_password\":\"short\"}",
+        "{\"setup_ap_password\":\"bad pass\\n\"}",
+        "{\"schema_version\":4}",
+        "{\"schema_version\":6}",
+    };
+    for (size_t i = 0; i < sizeof bad_ap_json / sizeof bad_ap_json[0]; i++) {
+        signet_cfg_err_t rc =
+            signet_config_apply_json(&c, bad_ap_json[i], strlen(bad_ap_json[i]), err, sizeof err);
+        CHECK(rc != SIGNET_CFG_OK);
+        CHECK(memcmp(&c, &before, sizeof c) == 0);
+    }
+    char long_ssid[128];
+    snprintf(long_ssid, sizeof long_ssid, "{\"setup_ap_ssid\":\"%s\"}",
+             "abcdefghijklmnopqrstuvwxyz0123456"); /* 33 chars */
+    CHECK(signet_config_apply_json(&c, long_ssid, strlen(long_ssid), err, sizeof err) !=
+          SIGNET_CFG_OK);
+    CHECK(memcmp(&c, &before, sizeof c) == 0);
+    char long_pass[160];
+    snprintf(long_pass, sizeof long_pass, "{\"setup_ap_password\":\"%s\"}",
+             "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl012"); /* 64 chars */
+    CHECK(signet_config_apply_json(&c, long_pass, strlen(long_pass), err, sizeof err) !=
+          SIGNET_CFG_OK);
+    CHECK(memcmp(&c, &before, sizeof c) == 0);
+
+    char out[2048];
+    size_t n = signet_config_public_json(&c, out, sizeof out);
+    CHECK(n > 0 && n < sizeof out);
+    CHECK(strstr(out, "\"schema_version\":5") != NULL);
+    CHECK(strstr(out, "\"setup_ap_ssid\":\"MySetup\"") != NULL);
+    CHECK(strstr(out, "\"setup_ap_security\":\"wpa3-psk\"") != NULL);
+    CHECK(strstr(out, "\"has_setup_ap_password\":true") != NULL);
+    CHECK(strstr(out, "ap-secret-pass") == NULL);
+    CHECK(strstr(out, "signetone-setup") == NULL);
 }
 
 static void test_display_settings_validation(void)
@@ -88,7 +259,7 @@ static void test_display_settings_json_partial_and_public(void)
     char err[96];
     set_valid(&c);
 
-    const char *j_schema = "{\"schema_version\":4}";
+    const char *j_schema = "{\"schema_version\":5}";
     CHECK(signet_config_apply_json(&c, j_schema, strlen(j_schema), err, sizeof err) == SIGNET_CFG_OK);
 
     const char *j_led = "{\"led_brightness\":42}";
@@ -112,7 +283,7 @@ static void test_display_settings_json_partial_and_public(void)
     char out[2048];
     size_t n = signet_config_public_json(&c, out, sizeof out);
     CHECK(n > 0 && n < sizeof out);
-    CHECK(strstr(out, "\"schema_version\":4") != NULL);
+    CHECK(strstr(out, "\"schema_version\":5") != NULL);
     CHECK(strstr(out, "\"led_brightness\":42") != NULL);
     CHECK(strstr(out, "\"quiet_enabled\":false") != NULL);
     CHECK(strstr(out, "\"quiet_grace_seconds\":300") != NULL);
@@ -278,6 +449,8 @@ static void test_malformed_and_invalid_json_leave_config_unchanged(void)
         "{\"wifi_networks\":[{\"ssid\":\"NewNet\",\"security\":\"wpa2-psk\",\"password\":\"\"}]}",
         "{\"schema_version\":2}",
         "{\"schema_version\":3}",
+        "{\"schema_version\":4}",
+        "{\"schema_version\":6}",
         "{\"led_brightness\":-1}",
         "{\"led_brightness\":101}",
         "{\"led_brightness\":\"50\"}",
@@ -429,7 +602,7 @@ static void test_public_json_never_contains_secrets(void)
     strcpy(c.vpn_hostname, "signet-one-vpn");
     size_t n = signet_config_public_json(&c, out, sizeof out);
     CHECK(n > 0 && n < sizeof out);
-    CHECK(strstr(out, "\"schema_version\":4") != NULL);
+    CHECK(strstr(out, "\"schema_version\":5") != NULL);
     CHECK(strstr(out, "HomeNet") != NULL);
     CHECK(strstr(out, "wifi_networks") != NULL);
     CHECK(strstr(out, "\"security\":\"wpa3-enterprise\"") != NULL);
@@ -447,6 +620,10 @@ static void test_public_json_never_contains_secrets(void)
     CHECK(strstr(out, "\"led_brightness\":15") != NULL);
     CHECK(strstr(out, "\"quiet_enabled\":true") != NULL);
     CHECK(strstr(out, "\"quiet_grace_seconds\":60") != NULL);
+    CHECK(strstr(out, "\"setup_ap_ssid\":\"\"") != NULL);
+    CHECK(strstr(out, "\"setup_ap_security\":\"wpa2-psk\"") != NULL);
+    CHECK(strstr(out, "\"has_setup_ap_password\":true") != NULL);
+    CHECK(strstr(out, "signetone-setup") == NULL);
     CHECK(strstr(out, "TOPSECRETWIFI") == NULL);
     CHECK(strstr(out, "TOPSECRETEAP") == NULL);
     CHECK(strstr(out, "TOPSECRETKEY") == NULL);
@@ -462,6 +639,8 @@ static void test_public_json_never_contains_secrets(void)
 int main(void)
 {
     test_defaults_and_basic_validation();
+    test_setup_ap_validation_and_helpers();
+    test_setup_ap_json_and_public();
     test_display_settings_validation();
     test_display_settings_json_partial_and_public();
     test_multi_network_security_modes();

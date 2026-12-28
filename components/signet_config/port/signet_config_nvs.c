@@ -56,6 +56,26 @@ typedef struct {
     bool same_user_only;
 } signet_config_v3_t;
 
+/* Schema 4 layout (before configurable setup AP settings), migrated on first
+ * load. */
+typedef struct {
+    uint16_t schema_version;
+    uint8_t wifi_count;
+    signet_wifi_network_t wifi_networks[SIGNET_WIFI_MAX_NETWORKS];
+    char hostname[SIGNET_HOSTNAME_MAX + 1];
+    bool vpn_enabled;
+    char vpn_auth_key[SIGNET_VPN_KEY_MAX + 1];
+    char vpn_control_url[SIGNET_VPN_URL_MAX + 1];
+    char vpn_control_public_key[SIGNET_VPN_PUBKEY_MAX + 1];
+    char vpn_hostname[SIGNET_VPN_HOSTNAME_MAX + 1];
+    bool web_https;
+    bool web_tailnet_only;
+    bool same_user_only;
+    uint8_t led_brightness;
+    bool quiet_enabled;
+    uint32_t quiet_grace_seconds;
+} signet_config_v4_t;
+
 typedef struct {
     uint32_t magic;
     uint16_t schema;
@@ -63,6 +83,14 @@ typedef struct {
     signet_config_t cfg;
     uint32_t checksum;
 } cfg_blob_t;
+
+typedef struct {
+    uint32_t magic;
+    uint16_t schema;
+    uint16_t payload_size;
+    signet_config_v4_t cfg;
+    uint32_t checksum;
+} cfg_blob_v4_t;
 
 typedef struct {
     uint32_t magic;
@@ -100,6 +128,11 @@ static uint32_t calc_checksum(const void *data, size_t len)
 }
 
 static uint32_t blob_checksum(const cfg_blob_t *b)
+{
+    return calc_checksum(b, sizeof *b - sizeof b->checksum);
+}
+
+static uint32_t blob_v4_checksum(const cfg_blob_v4_t *b)
 {
     return calc_checksum(b, sizeof *b - sizeof b->checksum);
 }
@@ -171,6 +204,46 @@ esp_err_t signet_config_nvs_load(signet_config_t *out)
         return ESP_OK;
     }
     free(blob);
+
+    /* Migrate schema 4 (before configurable setup AP settings). New AP fields
+     * take defaults while every existing setting is preserved. */
+    {
+        cfg_blob_v4_t old;
+        nvs_handle_t h4;
+        size_t olen = sizeof old;
+        esp_err_t oerr = ESP_FAIL;
+        if (nvs_open(CFG_NAMESPACE, NVS_READONLY, &h4) == ESP_OK) {
+            oerr = nvs_get_blob(h4, CFG_KEY, &old, &olen);
+            nvs_close(h4);
+        }
+        if (oerr == ESP_OK && olen == sizeof old && old.magic == CFG_MAGIC &&
+            old.schema == 4 && old.payload_size == sizeof(signet_config_v4_t) &&
+            old.checksum == blob_v4_checksum(&old)) {
+            signet_config_t migrated;
+            signet_config_defaults(&migrated);
+            migrated.wifi_count = old.cfg.wifi_count;
+            memcpy(migrated.wifi_networks, old.cfg.wifi_networks, sizeof migrated.wifi_networks);
+            memcpy(migrated.hostname, old.cfg.hostname, sizeof migrated.hostname);
+            migrated.vpn_enabled = old.cfg.vpn_enabled;
+            memcpy(migrated.vpn_auth_key, old.cfg.vpn_auth_key, sizeof migrated.vpn_auth_key);
+            memcpy(migrated.vpn_control_url, old.cfg.vpn_control_url, sizeof migrated.vpn_control_url);
+            memcpy(migrated.vpn_control_public_key, old.cfg.vpn_control_public_key,
+                   sizeof migrated.vpn_control_public_key);
+            memcpy(migrated.vpn_hostname, old.cfg.vpn_hostname, sizeof migrated.vpn_hostname);
+            migrated.web_https = old.cfg.web_https;
+            migrated.web_tailnet_only = old.cfg.web_tailnet_only;
+            migrated.same_user_only = old.cfg.same_user_only;
+            migrated.led_brightness = old.cfg.led_brightness;
+            migrated.quiet_enabled = old.cfg.quiet_enabled;
+            migrated.quiet_grace_seconds = old.cfg.quiet_grace_seconds;
+            char errmsg[32];
+            if (signet_config_validate(&migrated, errmsg, sizeof errmsg) == SIGNET_CFG_OK) {
+                *out = migrated;
+                (void)signet_config_nvs_save(&migrated);
+                return ESP_OK;
+            }
+        }
+    }
 
     /* Migrate schema 2 (single Wi-Fi network) from firmware 0.2.x. */
     {

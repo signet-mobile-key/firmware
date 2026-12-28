@@ -153,6 +153,38 @@ uint8_t signet_wifi_security_from_auth(int authmode)
     }
 }
 
+const char *signet_ap_security_name(uint8_t security)
+{
+    switch ((signet_ap_security_t)security) {
+    case SIGNET_AP_SECURITY_WPA2_PSK: return "wpa2-psk";
+    case SIGNET_AP_SECURITY_WPA2_WPA3_PSK: return "wpa2-wpa3-psk";
+    case SIGNET_AP_SECURITY_WPA3_PSK: return "wpa3-psk";
+    }
+    return "wpa2-psk";
+}
+
+bool signet_ap_security_parse(const char *name, uint8_t *out)
+{
+    if (!name || !out) {
+        return false;
+    }
+    static const struct {
+        const char *name;
+        uint8_t security;
+    } map[] = {
+        {"wpa2-psk", SIGNET_AP_SECURITY_WPA2_PSK},
+        {"wpa2-wpa3-psk", SIGNET_AP_SECURITY_WPA2_WPA3_PSK},
+        {"wpa3-psk", SIGNET_AP_SECURITY_WPA3_PSK},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) {
+        if (strcmp(name, map[i].name) == 0) {
+            *out = map[i].security;
+            return true;
+        }
+    }
+    return false;
+}
+
 void signet_config_defaults(signet_config_t *out)
 {
     if (!out) {
@@ -171,6 +203,8 @@ void signet_config_defaults(signet_config_t *out)
     out->led_brightness = 15;
     out->quiet_enabled = true;
     out->quiet_grace_seconds = 60;
+    strcpy(out->setup_ap_password, SIGNET_SETUP_AP_DEFAULT_PASSPHRASE);
+    out->setup_ap_security = SIGNET_AP_SECURITY_WPA2_PSK;
 }
 
 signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, size_t err_cap)
@@ -329,6 +363,45 @@ signet_cfg_err_t signet_config_validate(const signet_config_t *cfg, char *err, s
     if (cfg->quiet_grace_seconds < 5 || cfg->quiet_grace_seconds > 86400) {
         set_err(err, err_cap, "quiet grace must be 5-86400 seconds");
         return SIGNET_CFG_ERR_RANGE;
+    }
+
+    size_t ap_ssid_len;
+    if (!bounded_len(cfg->setup_ap_ssid, sizeof cfg->setup_ap_ssid, &ap_ssid_len)) {
+        set_err(err, err_cap, "setup AP SSID is not terminated");
+        return SIGNET_CFG_ERR_RANGE;
+    }
+    if (ap_ssid_len > SIGNET_WIFI_SSID_MAX) {
+        set_err(err, err_cap, "setup AP SSID is too long");
+        return SIGNET_CFG_ERR_RANGE;
+    }
+    for (size_t i = 0; i < ap_ssid_len; i++) {
+        unsigned char c = (unsigned char)cfg->setup_ap_ssid[i];
+        if (c < 0x20 || c > 0x7e) {
+            set_err(err, err_cap, "setup AP SSID must be printable");
+            return SIGNET_CFG_ERR_INVALID;
+        }
+    }
+
+    size_t ap_pass_len;
+    if (!bounded_len(cfg->setup_ap_password, sizeof cfg->setup_ap_password, &ap_pass_len)) {
+        set_err(err, err_cap, "setup AP password is not terminated");
+        return SIGNET_CFG_ERR_RANGE;
+    }
+    if (ap_pass_len < 8 || ap_pass_len > 63) {
+        set_err(err, err_cap, "setup AP password must be 8-63 characters");
+        return SIGNET_CFG_ERR_INVALID;
+    }
+    for (size_t i = 0; i < ap_pass_len; i++) {
+        unsigned char c = (unsigned char)cfg->setup_ap_password[i];
+        if (c < 0x20 || c > 0x7e) {
+            set_err(err, err_cap, "setup AP password must be printable");
+            return SIGNET_CFG_ERR_INVALID;
+        }
+    }
+
+    if (cfg->setup_ap_security > SIGNET_AP_SECURITY_WPA3_PSK) {
+        set_err(err, err_cap, "unsupported setup AP security mode");
+        return SIGNET_CFG_ERR_INVALID;
     }
 
     if (err && err_cap) {

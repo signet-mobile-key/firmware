@@ -380,6 +380,25 @@ signet_cfg_err_t signet_config_apply_json(signet_config_t *cfg, const char *json
                  tmp->wifi_networks[0].security == SIGNET_WIFI_SECURITY_OWE)) {
                 tmp->wifi_networks[0].security = SIGNET_WIFI_SECURITY_WPA2_PSK;
             }
+        } else if (token_equals(json, key, "setup_ap_ssid")) {
+            rc = apply_string_field(json, val, tmp->setup_ap_ssid, sizeof tmp->setup_ap_ssid,
+                                    false, err, err_cap, "setup_ap_ssid");
+        } else if (token_equals(json, key, "setup_ap_security")) {
+            if (val->type != JSMN_STRING) {
+                set_err(err, err_cap, "setup AP security must be a string");
+                rc = SIGNET_CFG_ERR_JSON;
+            } else {
+                char name[32];
+                if (!decode_string(json, val, name, sizeof name) ||
+                    !signet_ap_security_parse(name, &tmp->setup_ap_security)) {
+                    set_err(err, err_cap, "unsupported setup AP security mode");
+                    rc = SIGNET_CFG_ERR_INVALID;
+                }
+            }
+        } else if (token_equals(json, key, "setup_ap_password")) {
+            rc = apply_string_field(json, val, tmp->setup_ap_password,
+                                    sizeof tmp->setup_ap_password, true,
+                                    err, err_cap, "setup_ap_password");
         } else if (token_equals(json, key, "hostname")) {
             rc = apply_string_field(json, val, tmp->hostname, sizeof tmp->hostname,
                                     false, err, err_cap, "hostname");
@@ -451,7 +470,7 @@ signet_cfg_err_t signet_config_apply_json(signet_config_t *cfg, const char *json
                 rc = SIGNET_CFG_ERR_JSON;
             } else {
                 size_t n = (size_t)(val->end - val->start);
-                bool ok_schema = (n == 1 && json[val->start] == '4');
+                bool ok_schema = (n == 1 && json[val->start] == '5');
                 if (!ok_schema) {
                     set_err(err, err_cap, "unsupported config schema");
                     rc = SIGNET_CFG_ERR_UNSUPPORTED;
@@ -585,6 +604,9 @@ size_t signet_config_public_json(const signet_config_t *cfg, char *out, size_t c
         cfg->wifi_count > 0 ? &cfg->wifi_networks[0] : NULL;
     str_field(&w, "wifi_ssid", first ? first->ssid : "", true);
     bool_field(&w, "has_wifi_password", first && first->password[0] != '\0', true);
+    str_field(&w, "setup_ap_ssid", cfg->setup_ap_ssid, true);
+    str_field(&w, "setup_ap_security", signet_ap_security_name(cfg->setup_ap_security), true);
+    bool_field(&w, "has_setup_ap_password", cfg->setup_ap_password[0] != '\0', true);
     str_field(&w, "hostname", cfg->hostname, true);
     bool_field(&w, "vpn_enabled", cfg->vpn_enabled, true);
     str_field(&w, "vpn_control_url", cfg->vpn_control_url, true);
