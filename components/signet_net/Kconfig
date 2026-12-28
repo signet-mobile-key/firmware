@@ -1,11 +1,14 @@
 menu "Signet One network"
 
     config SIGNET_SETUP_AP_PASSPHRASE
-        string "Setup SoftAP WPA2 passphrase"
+        string "Setup SoftAP default passphrase reference"
         default "signetone-setup"
         help
-            Public default passphrase used only during local setup mode. Must be
-            8-63 characters. Override at build time for a private factory image.
+            Retained compatibility symbol documenting the public default setup
+            passphrase. At runtime softap.c reads the schema-5
+            setup_ap_password configuration field (default signetone-setup)
+            instead of this Kconfig value. Change the setup AP SSID, security,
+            and password through the portal or configuration API.
 
     config SIGNET_SETUP_TIMEOUT_MS
         int "Setup mode idle timeout (milliseconds)"

@@ -52,7 +52,22 @@ REQUIRED_HTML_IDS = (
     "login-url-row",
     "login-link",
     "copy-login",
+    "setup-ap-panel",
+    "setup_ap_ssid",
+    "setup_ap_security",
+    "setup_ap_password",
+    "setup_ap_password_hint",
+    "reset-panel",
+    "reset-normal",
+    "factory-reset",
+    "reset-setup",
 )
+
+SETUP_AP_SECURITY_MODES = [
+    "wpa2-psk",
+    "wpa2-wpa3-psk",
+    "wpa3-psk",
+]
 
 
 def parse_attrs(tag: str) -> dict[str, str]:
@@ -76,6 +91,16 @@ def find_tag_by_id(html: str, element_id: str) -> tuple[str, str, dict[str, str]
     if not match:
         return None
     return match.group(1).lower(), match.group(0), parse_attrs(match.group(0))
+
+
+def extract_element_block(html: str, tag: str, element_id: str) -> str | None:
+    pattern = re.compile(
+        rf"<{re.escape(tag)}\b[^>]*\bid\s*=\s*[\"']{re.escape(element_id)}[\"'][^>]*>"
+        rf"(.*?)</{re.escape(tag)}>",
+        re.IGNORECASE | re.DOTALL,
+    )
+    match = pattern.search(html)
+    return match.group(1) if match else None
 
 
 def extract_function(source: str, name: str) -> str | None:
@@ -245,6 +270,189 @@ def check_html(html: str, errors: list[str]) -> None:
             re.IGNORECASE,
         ):
             errors.append(f"index.html must label the {element_id!r} control")
+
+    check_setup_ap_html(html, errors)
+    check_reset_html(html, errors)
+
+
+def check_setup_ap_html(html: str, errors: list[str]) -> None:
+    if not re.search(
+        r"<h2\b[^>]*>\s*Setup\s+access\s+point\s*</h2>", html, re.IGNORECASE
+    ):
+        errors.append("index.html must include a 'Setup access point' section")
+    panel = extract_element_block(html, "section", "setup-ap-panel")
+    if panel is None:
+        errors.append("index.html is missing the setup-ap-panel section")
+        panel = html
+
+    ap_fields = (
+        ("setup_ap_ssid", "input"),
+        ("setup_ap_security", "select"),
+        ("setup_ap_password", "input"),
+    )
+    for element_id, expected_tag in ap_fields:
+        hit = find_tag_by_id(html, element_id)
+        if hit is None:
+            errors.append(f"index.html is missing {element_id!r} control")
+            continue
+        tag_name, _tag, attrs = hit
+        if tag_name != expected_tag:
+            errors.append(
+                f"index.html {element_id!r} must be a <{expected_tag}> element "
+                f"(found <{tag_name}>)"
+            )
+        if not re.search(
+            rf"<label\b[^>]*\bfor\s*=\s*[\"']{re.escape(element_id)}[\"']",
+            html,
+            re.IGNORECASE,
+        ):
+            errors.append(f"index.html must label the {element_id!r} control")
+        if element_id == "setup_ap_ssid":
+            if attrs.get("maxlength") != "32":
+                errors.append("setup_ap_ssid input must set maxlength=32")
+        elif element_id == "setup_ap_password":
+            if attrs.get("type", "").lower() != "password":
+                errors.append("setup_ap_password must be a password input")
+            if attrs.get("maxlength") != "63":
+                errors.append("setup_ap_password input must set maxlength=63")
+            if attrs.get("value", "") != "":
+                errors.append("setup_ap_password must not prefill a value")
+            if attrs.get("autocomplete", "").lower() != "new-password":
+                errors.append(
+                    "setup_ap_password must use autocomplete=new-password"
+                )
+
+    security_block = re.search(
+        r"<select\b[^>]*\bid\s*=\s*[\"']setup_ap_security[\"'][^>]*>(.*?)</select>",
+        html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if security_block is None:
+        errors.append("index.html is missing the setup_ap_security select body")
+    else:
+        options = re.findall(
+            r"<option\b[^>]*\bvalue\s*=\s*[\"']([^\"']+)[\"'][^>]*>(.*?)</option>",
+            security_block.group(1),
+            re.IGNORECASE | re.DOTALL,
+        )
+        values = [value for value, _label in options]
+        if values != SETUP_AP_SECURITY_MODES:
+            errors.append(
+                "setup_ap_security options must be exactly "
+                f"{SETUP_AP_SECURITY_MODES!r} (found {values!r})"
+            )
+        joined_labels = " ".join(label for _value, label in options).lower()
+        for term in ("wpa2", "wpa3"):
+            if term not in joined_labels:
+                errors.append(
+                    f"setup_ap_security option labels must mention {term!r}"
+                )
+
+    panel_lower = panel.lower()
+    if "signet-one-xxxx" not in panel_lower:
+        errors.append(
+            "setup AP section must explain the automatic SIGNET-ONE-XXXX SSID"
+        )
+    if not re.search(r"blank[\s\S]{0,40}keep|keep[\s\S]{0,40}blank", panel_lower):
+        errors.append(
+            "setup AP password hint must explain that blank keeps the saved password"
+        )
+    if "open" not in panel_lower or not re.search(
+        r"(?:not\s+allowed|no\s+open|password\s+required)", panel_lower
+    ):
+        errors.append(
+            "setup AP section must state that open/unsecured setup AP mode is not allowed"
+        )
+    password_inputs = re.findall(
+        r"<input\b[^>]*\bid\s*=\s*[\"']setup_ap_password[\"'][^>]*>",
+        panel,
+        re.IGNORECASE,
+    )
+    if len(password_inputs) != 1:
+        errors.append("setup AP section must contain exactly one password input")
+
+
+def check_reset_html(html: str, errors: list[str]) -> None:
+    notice = extract_element_block(html, "p", "setup-notice")
+    if notice is None:
+        errors.append("index.html is missing the setup-notice paragraph")
+    else:
+        plain_notice = re.sub(r"<[^>]+>", " ", notice)
+        if not re.search(
+            r"configured[\s\S]{0,80}(?:setup\s+(?:access\s+point|ap))|"
+            r"(?:setup\s+(?:access\s+point|ap))[\s\S]{0,80}configured",
+            plain_notice,
+            re.IGNORECASE,
+        ):
+            errors.append(
+                "setup-notice must mention the configured setup AP settings"
+            )
+        if not re.search(r"password", plain_notice, re.IGNORECASE):
+            errors.append(
+                "setup-notice must mention the setup AP password status without exposing it"
+            )
+
+    panel = extract_element_block(html, "section", "reset-panel")
+    if panel is None:
+        errors.append("index.html is missing the reset-panel section")
+        return
+
+    normal_open = re.search(
+        r"<div\b[^>]*\bid\s*=\s*[\"']reset-normal[\"'][^>]*>",
+        panel,
+        re.IGNORECASE,
+    )
+    setup_open = re.search(
+        r"<div\b[^>]*\bid\s*=\s*[\"']reset-setup[\"'][^>]*>",
+        panel,
+        re.IGNORECASE,
+    )
+    button = re.search(
+        r"<button\b[^>]*\bid\s*=\s*[\"']factory-reset[\"'][^>]*>",
+        panel,
+        re.IGNORECASE,
+    )
+    if normal_open is None:
+        errors.append("reset-panel is missing the normal-only reset-normal block")
+    elif not re.search(r"\bhidden\b", normal_open.group(0), re.IGNORECASE):
+        errors.append("reset-normal must default to hidden until normal mode")
+    if setup_open is None:
+        errors.append("reset-panel is missing the setup-only reset-setup block")
+    if button is None:
+        errors.append("reset-panel is missing the factory-reset button")
+    else:
+        if not re.search(
+            r"\btype\s*=\s*[\"']button[\"']", button.group(0), re.IGNORECASE
+        ):
+            errors.append("factory-reset must be a type=button control")
+        if normal_open is not None and setup_open is not None:
+            if not (normal_open.end() <= button.start() < setup_open.start()):
+                errors.append(
+                    "factory-reset button must live inside the normal-only reset block"
+                )
+
+    if setup_open is not None:
+        setup_block = panel[setup_open.end() :]
+        if re.search(r"<button\b", setup_block, re.IGNORECASE):
+            errors.append(
+                "setup-only reset block must not contain a software reset button"
+            )
+        if "/api/factory-reset" in setup_block:
+            errors.append(
+                "setup-only reset block must not mention the reset API path"
+            )
+        if not re.search(r"\bBOOT\b", setup_block):
+            errors.append("setup-only reset block must mention the physical BOOT button")
+        if not re.search(r"\bhold\b", setup_block, re.IGNORECASE):
+            errors.append("setup-only reset block must instruct holding BOOT")
+        if not re.search(r"\b8[\s-]*(?:seconds?|second)\b", setup_block, re.IGNORECASE):
+            errors.append("setup-only reset block must specify an 8-second BOOT hold")
+        if not re.search(r"\bphysical\b", setup_block, re.IGNORECASE):
+            errors.append("setup-only reset block must call the BOOT hold physical")
+        if not re.search(r"\bNVS\b|all\s+settings|all\s+configuration", setup_block, re.IGNORECASE):
+            errors.append(
+                "setup-only reset block must explain that all settings are erased"
+            )
 
 
 def check_css(css: str, errors: list[str]) -> None:
@@ -430,6 +638,147 @@ def check_js(js: str, errors: list[str]) -> None:
         if "syncDisplaySettings(" not in show_fn:
             errors.append("showConfig() must apply syncDisplaySettings()")
 
+    check_setup_ap_js(js, errors)
+    check_reset_js(js, errors)
+
+
+def check_setup_ap_js(js: str, errors: list[str]) -> None:
+    security_const = re.search(
+        r"const\s+SETUP_AP_SECURITY\s*=\s*\[([^\]]*)\]", js
+    )
+    if security_const is None:
+        errors.append("portal.js must define SETUP_AP_SECURITY allowed values")
+    else:
+        modes = re.findall(r"[\"']([^\"']+)[\"']", security_const.group(1))
+        if modes != SETUP_AP_SECURITY_MODES:
+            errors.append(
+                "portal.js SETUP_AP_SECURITY values must be exactly "
+                f"{SETUP_AP_SECURITY_MODES!r} (found {modes!r})"
+            )
+
+    show_fn = extract_function(js, "showConfig")
+    if show_fn is not None:
+        for token in (
+            "setup_ap_ssid",
+            "setup_ap_security",
+            "setup_ap_password",
+            "has_setup_ap_password",
+        ):
+            if token not in show_fn:
+                errors.append(f"showConfig() must handle {token!r}")
+        if not re.search(
+            r"\$\(\s*[\"']setup_ap_password[\"']\s*\)\.value\s*=\s*[\"']{2}\s*;",
+            show_fn,
+        ):
+            errors.append(
+                "showConfig() must clear setup_ap_password instead of filling it"
+            )
+
+    for token in ("cfg.setup_ap_password", "saved.setup_ap_password"):
+        if token in js:
+            errors.append(
+                f"portal.js must not read the write-only field via {token}"
+            )
+
+    for field in ("setup_ap_ssid", "setup_ap_security"):
+        if not re.search(rf"\b{field}\s*:", js):
+            errors.append(f"portal.js must submit {field!r} in the config payload")
+
+    if not re.search(
+        r"if\s*\(\s*apPassword\s*!==\s*[\"']{2}\s*\)\s*\{"
+        r"[\s\S]{0,160}payload\.setup_ap_password\s*=\s*apPassword\s*;",
+        js,
+    ):
+        errors.append(
+            "portal.js must only include setup_ap_password when non-empty so "
+            "blank preserves the stored password"
+        )
+
+    validate_fn = extract_function(js, "validateSetupApFields")
+    if validate_fn is None:
+        errors.append("portal.js must define validateSetupApFields()")
+    else:
+        for token in (
+            "setup_ap_ssid",
+            "setup_ap_security",
+            "setup_ap_password",
+            "SETUP_AP_SECURITY.includes",
+            "32",
+            "8",
+            "63",
+        ):
+            if token not in validate_fn:
+                errors.append(
+                    f"validateSetupApFields() must validate {token!r}"
+                )
+
+
+def check_reset_js(js: str, errors: list[str]) -> None:
+    if js.count("/api/factory-reset") != 1:
+        errors.append(
+            "portal.js must reference /api/factory-reset exactly once in the "
+            "normal-only reset handler"
+        )
+
+    render_fn = extract_function(js, "renderMode")
+    if render_fn is None:
+        errors.append("portal.js must define renderMode()")
+    else:
+        if not re.search(
+            r"\$\(\s*[\"']reset-normal[\"']\s*\)\.hidden\s*=\s*!normalMode",
+            render_fn,
+        ):
+            errors.append("renderMode() must hide reset-normal outside normal mode")
+        if not re.search(
+            r"\$\(\s*[\"']reset-setup[\"']\s*\)\.hidden\s*=\s*normalMode",
+            render_fn,
+        ):
+            errors.append("renderMode() must hide reset-setup in normal mode")
+
+    reset_fn = extract_function(js, "requestFactoryReset")
+    if reset_fn is None:
+        errors.append("portal.js must define requestFactoryReset()")
+    else:
+        if not re.search(
+            r"if\s*\(\s*!normalMode\s*\)\s*return\s*;", reset_fn
+        ):
+            errors.append(
+                "requestFactoryReset() must refuse to run when normalMode is false"
+            )
+        if "window.confirm(" not in reset_fn:
+            errors.append("requestFactoryReset() must ask for window.confirm()")
+        if "window.prompt(" not in reset_fn or "FACTORY-RESET" not in reset_fn:
+            errors.append(
+                "requestFactoryReset() must require typed FACTORY-RESET "
+                "confirmation via window.prompt()"
+            )
+        if not re.search(
+            r"jsonRequest\s*\(\s*[\"']/api/factory-reset[\"']\s*,", reset_fn
+        ):
+            errors.append("requestFactoryReset() must POST to /api/factory-reset")
+        if not re.search(r"method\s*:\s*[\"']POST[\"']", reset_fn):
+            errors.append("requestFactoryReset() must use POST")
+        if not re.search(
+            r"JSON\.stringify\s*\(\s*\{\s*confirm\s*:\s*[\"']factory-reset[\"']\s*\}\s*\)",
+            reset_fn,
+        ):
+            errors.append(
+                'requestFactoryReset() must post JSON {"confirm":"factory-reset"}'
+            )
+        if not re.search(r"reboot|erasing", reset_fn, re.IGNORECASE):
+            errors.append(
+                "requestFactoryReset() must show an erasing/rebooting state"
+            )
+
+    if not re.search(
+        r"\$\(\s*[\"']factory-reset[\"']\s*\)\.addEventListener\s*\(\s*"
+        r"[\"']click[\"']\s*,\s*requestFactoryReset\s*\)",
+        js,
+    ):
+        errors.append(
+            "portal.js must wire the factory-reset button to requestFactoryReset"
+        )
+
 
 def main() -> int:
     errors: list[str] = []
@@ -462,6 +811,7 @@ def main() -> int:
     print("OK: portal markup")
     print("OK: portal light theme")
     print("OK: portal display controls")
+    print("OK: portal fallback AP and factory-reset controls")
     return 0
 
 

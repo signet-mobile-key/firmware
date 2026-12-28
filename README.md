@@ -1,8 +1,8 @@
 # Signet One firmware
 
 ESP-IDF firmware for the Signet One ESP32-S3 enclosure: a custom round GC9A01
-particle display, NVS configuration, WPA2 setup hotspot with captive HTTP
-portal, Wi-Fi station retry logic, an optional Tailscale/Headscale VPN and an
+particle display, NVS configuration, configurable WPA2/WPA3 setup hotspot with
+captive HTTP portal, Wi-Fi station retry logic, an optional Tailscale/Headscale VPN and an
 ACME HTTPS config UI for the node's MagicDNS name.
 
 > **Partial hardware validation only.** Setup AP/captive portal, portal request
@@ -114,14 +114,16 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_ui_core.c` — fixed-point particles, glyph sampling, strip renderer.
 - `test_ui_states.c` — built-in states, smooth transitions, ownership rules.
 - `test_config.c` — validation, JSON, secret redaction, atomic updates,
-  schema-4 display settings, multi-SSID/HTTPS/access fields and defaults.
-- `test_config_nvs.c` — preserved NVS namespace load/save, schema-1/2/3 to
-  schema-4 migration and corrupt/magic/schema/length rejection without erase.
+  schema-5 setup AP fields, display settings, multi-SSID/HTTPS/access fields
+  and defaults.
+- `test_config_nvs.c` — preserved NVS namespace load/save, schema-1/2/3/4 to
+  schema-5 migration and corrupt/magic/schema/length rejection without erase.
 - `test_cert_store.c` — preserved certificate NVS namespace/key preservation.
 - `test_portal_logic.c` — bounded JSON writer, canonical `X-Signet-Request: 1`
   request guard and Origin matching.
 - `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
-  3 s BOOT hold, setup SSID formatting and tailnet source-address checks.
+  3 s setup hold, 8 s setup-active factory-reset hold, setup SSID formatting
+  and tailnet source-address checks.
 - `test_console_ring.c` — serial console ring wrap/overwrite, incremental
   reads, dropped-byte counts, cap limits, large appends, cursor resync and
   uint32 cursor wrap.
@@ -135,18 +137,21 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `check_v6_source.py` — source audit that the vendored fork keeps the
   dual-stack/IPv6-only patches and both address families.
 - `check_net_source.py` — source audit that station Wi-Fi disables modem
-  power save (`WIFI_PS_NONE`).
-- `check_settings_source.py` — schema-v4 runtime LED brightness and
+  power save (`WIFI_PS_NONE`), SoftAP applies schema-5 AP settings with PMF,
+  and BOOT/factory-reset/normal-only portal wiring matches the design.
+- `check_settings_source.py` — schema-v5 runtime LED brightness and
   config-driven quiet-duration wiring audit.
-- `check_portal_ui.py` — portal markup/light-theme tokens and Device & display
-  control wiring audit (compact settings payload, quiet-field busy handling,
-  canonical request header, safe DOM APIs).
+- `check_portal_ui.py` — portal markup/light-theme tokens, Device & display
+  controls, fallback setup AP fields, write-only password handling,
+  normal-only confirmed factory-reset action and setup-only 8 s BOOT
+  instruction audit (compact settings payload, busy handling, canonical request
+  header, safe DOM APIs).
 - `check_identity_source.py` — active shipped/API-facing source audit for
   retired identity wording while asserting preserved `mira_cfg`/`mira_cert`/
   `mira_net` storage identifiers and the config magic stay intact.
-- `check_api_docs.py` — OpenAPI 3.1 schema-4/`x-signet-guide` validation, UI
+- `check_api_docs.py` — OpenAPI 3.1 schema-5/`x-signet-guide` validation, UI
   asset safety checks (self-hosted/no inline/no external), and embedded docs
-  route/guard/JSON-404 assertions.
+  route/guard/JSON-404 assertions including normal-only factory reset.
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
 `idf.py -C . merge-bin`, copies the merged image to
@@ -224,7 +229,7 @@ never blank or reset the field. The built-in demo can be disabled with
 
 ## Battery quiet mode
 
-Quiet mode is controlled by the persisted schema-4 fields `quiet_enabled`
+Quiet mode is controlled by the persisted schema-5 fields `quiet_enabled`
 (default `true`) and `quiet_grace_seconds` (default `60`, range `5..86400`
 seconds), editable in the portal's **Device & display** section. When quiet
 mode is enabled and no YubiKey is attached, no portal activity has been
@@ -234,7 +239,8 @@ Wi-Fi/VPN/HTTPS stack stays online so HTTP/Tailscale debugging and OTA remain
 reachable. USB HID polling stays active. Attaching a YubiKey, accepted portal
 activity, or an OTA/agent operation wakes the display without restarting the
 network stack. Setup mode is excluded and is never put to sleep. BOOT 3 s
-recovery remains available while quiet (it restarts into setup mode).
+recovery remains available while quiet (it restarts into setup mode); while
+setup is active, an 8 s BOOT hold triggers factory reset instead.
 Disabling `quiet_enabled` keeps the display on and disables quiet transitions;
 a zero grace sentinel has the same effect.
 
@@ -317,11 +323,21 @@ the LED is dark or colours look swapped, adjust GPIO, colour order, brightness
 or disable it — failures are non-fatal. The GPIO/order/presence assumptions
 have not yet been verified on the physical board.
 
-## Configuration schema 4 and portal controls
+## Configuration schema 5 and portal controls
 
-Configuration schema 4 adds three persisted device/display settings to the
-existing configuration blob:
+Configuration schema 5 adds configurable fallback setup AP fields to the
+existing configuration blob while retaining the schema-4 device/display
+settings:
 
+- `setup_ap_ssid` — optional printable-ASCII SSID up to 32 characters
+  (default empty, which auto-generates `SIGNET-ONE-XXXX` from the last two AP
+  MAC bytes).
+- `setup_ap_security` — one of `wpa2-psk` (default), `wpa2-wpa3-psk`, or
+  `wpa3-psk`; open setup AP mode is not supported.
+- `setup_ap_password` — write-only printable-ASCII password of 8–63
+  characters (default `signetone-setup`). Public `GET /api/config` never
+  returns it, only `has_setup_ap_password`; omitting it or posting a blank
+  string preserves the stored password.
 - `led_brightness` — integer `0..100` percent, default `15` (`0` turns LED
   output off). Applied at boot after NVS load and replaces
   `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` as the runtime brightness cap.
@@ -330,25 +346,50 @@ existing configuration blob:
 - `quiet_grace_seconds` — integer `5..86400` seconds, default `60`. Inactivity
   grace before display-only quiet mode starts while networking stays online.
 
-The embedded portal exposes these controls in a **Device & display** section:
-a brightness range slider with synchronized numeric value, a quiet-mode
-checkbox with explanation, and a quiet grace-seconds field that is
+The embedded portal exposes the setup AP controls in a **Setup access point**
+section (custom SSID with automatic-name hint, security selector, write-only
+password blank-keeps-existing hint) and the display controls in a **Device &
+display** section: a brightness range slider with synchronized numeric value,
+a quiet-mode checkbox with explanation, and a quiet grace-seconds field that is
 disabled/dimmed while quiet mode is off (its submitted value is preserved).
-`GET /api/config` returns the values and `POST /api/config` accepts partial
-updates; invalid types, unsupported `schema_version`, or out-of-range
-values reject the update atomically without changing live configuration.
-Existing schema-1/2/3 NVS blobs migrate to schema 4 without erasing storage and
-keep Wi-Fi, VPN, HTTPS, and hostname fields while receiving the new defaults.
-All state-changing portal and API requests require the canonical
+`GET /api/config` returns public values plus `has_setup_ap_password`;
+`POST /api/config` accepts partial updates; invalid types or security modes,
+unsupported `schema_version`, or out-of-range values reject the update
+atomically without changing live configuration. Existing schema-1/2/3/4 NVS
+blobs migrate to schema 5 without erasing storage and keep Wi-Fi, VPN, HTTPS,
+hostname, and display fields while receiving the setup AP defaults. All
+state-changing portal and API requests require the canonical
 `X-Signet-Request: 1` header; no other request-guard header is accepted.
+
+### Factory reset
+
+- **Setup mode:** the setup portal has no software factory-reset endpoint or
+  button. Instead it instructs you to hold the physical BOOT button for 8
+  seconds while setup mode is active. The same BOOT hold while setup is
+  inactive remains a 3-second setup-entry gesture.
+- **Normal mode:** the tailnet HTTPS portal shows a strongly confirmed
+  **Factory reset device** action that posts `{"confirm":"factory-reset"}` to
+  `/api/factory-reset`. The route exists only on the normal portal and is
+  restricted to tailnet peers even when `web_tailnet_only=false`; it still
+  requires `X-Signet-Request: 1` and JSON content type.
+- Reset erases the full NVS partition (configuration, Wi-Fi/VPN credentials,
+  certificates, ACME/VPN state, setup AP settings and setup flags), leaves eFuse
+  untouched, and reboots into the default setup access point. The API response
+  is sent before the deferred erase and reboot.
 
 ## Provisioning and recovery
 
 - Missing/invalid stored Wi-Fi config, 60 s of continuous Wi-Fi/VPN failure, or
   BOOT held 3 s while firmware is already running enters setup mode.
-- Setup starts a WPA2 SoftAP named `SIGNET-ONE-XXXX` (last two MAC bytes) and a
-  captive DNS + HTTP portal at `http://192.168.4.1`. The AP passphrase is
-  `CONFIG_SIGNET_SETUP_AP_PASSPHRASE`, default `signetone-setup`.
+- Setup starts a SoftAP using the schema-5 setup AP settings: custom
+  `setup_ap_ssid` or automatic `SIGNET-ONE-XXXX` (last two MAC bytes),
+  `setup_ap_security` (`wpa2-psk` default, `wpa2-wpa3-psk`, or `wpa3-psk`), and
+  the write-only `setup_ap_password` (default `signetone-setup`), with a
+  captive DNS + HTTP portal at `http://192.168.4.1`. The retained
+  `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` Kconfig symbol documents the default only;
+  it is not applied at runtime.
+- Holding BOOT for 8 seconds while setup mode is active triggers the full-NVS
+  factory reset described above; releasing earlier cancels the gesture.
 - Saving configuration with a pre-authentication key (or VPN disabled) reboots
   into normal operation. In normal mode every save reboots; saving browser-login
   mode sets the setup boot flag so the device reopens the local portal to show
@@ -446,7 +487,7 @@ Configuration fields: `vpn_enabled`, `vpn_auth_key`, `vpn_control_url`,
 
 ## HTTPS certificate, MagicDNS FQDN and access controls
 
-Configuration schema 4 includes these HTTPS/access fields (introduced in
+Configuration schema 5 includes these HTTPS/access fields (introduced in
 schema 2; defaults in parentheses):
 
 - `web_https` (true) — request an ACME certificate for the node's Headscale /
@@ -623,13 +664,14 @@ from assets embedded in `components/signet_web/`:
   (`text/html; charset=utf-8`). It loads only `/api/docs.css` and
   `/api/docs.js`; there are no CDN, external font, telemetry, inline script or
   inline style dependencies.
-- `GET /api/openapi.json` — the single source of truth for the eight existing
-  `/api/*` endpoints (status, console, config GET/POST, scan, reboot, OTA, and
-  agent request) with schemas, examples, access notes, and redacted/placeholder
-  values. It also carries the `x-signet-guide` integration guide (base URLs,
-  canonical `X-Signet-Request: 1` guards/Origin rules, configuration schema 4
-  with display settings and secret handling, console cursor polling, OTA
-  uploads, agent requests, `tools/device_web.py`, and playground usage).
+- `GET /api/openapi.json` — the single source of truth for the nine existing
+  `/api/*` endpoints (status, console, config GET/POST, scan, reboot, OTA,
+  agent request, and normal-only factory reset) with schemas, examples, access
+  notes, and redacted/placeholder values. It also carries the `x-signet-guide`
+  integration guide (base URLs, canonical `X-Signet-Request: 1` guards/Origin
+  rules, configuration schema 5 with setup AP/display settings and secret
+  handling, console cursor polling, OTA uploads, agent requests, tailnet-only
+  factory reset, `tools/device_web.py`, and playground usage).
 - `GET /api/docs.css` — self-hosted stylesheet (`text/css; charset=utf-8`).
 - `GET /api/docs.js` — self-hosted vanilla JavaScript viewer/playground
   (`application/javascript; charset=utf-8`). Spec and guide text is rendered
@@ -651,7 +693,9 @@ rather than exercised in a live browser in this environment.
 
 ## Kconfig highlights (`components/signet_net/Kconfig`)
 
-- `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` — WPA2 setup AP passphrase (`signetone-setup`).
+- `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` — retained compatibility symbol
+  documenting the default setup AP passphrase (`signetone-setup`); runtime use
+  comes from schema-5 `setup_ap_password`.
 - `CONFIG_SIGNET_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
 - `CONFIG_SIGNET_VPN_ENABLED` — compile/advertise VPN support (default y).
 - `CONFIG_SIGNET_DEMO_ENABLED` — built-in UI demo sequence (default y).
@@ -661,7 +705,7 @@ rather than exercised in a live browser in this environment.
 - `CONFIG_SIGNET_LED_ENABLED` — enable onboard RGB status LED (default y).
 - `CONFIG_SIGNET_LED_GPIO` — status LED GPIO (default 48; reserved pins refused).
 - `CONFIG_SIGNET_LED_MAX_BRIGHTNESS` — pre-config boot fallback brightness
-  percent (default 15); schema-v4 `led_brightness` overrides it at runtime.
+  percent (default 15); schema-v5 `led_brightness` overrides it at runtime.
 - `CONFIG_SIGNET_LED_COLOR_ORDER` — WS2812 byte order (default GRB).
 
 ## Kconfig highlights (`components/signet_cert/Kconfig`)
@@ -675,8 +719,8 @@ devices retain configuration, certificates, ACME metadata, and DNS identity
 across OTA. They are preserved storage/deployment identifiers, not API aliases:
 
 - Config NVS namespace `mira_cfg` (key `config`, magic `0x4d495241u`), with
-  schema-1/schema-2/schema-3 migration; stored blobs are never erased on load or
-  OTA.
+  schema-1/schema-2/schema-3/schema-4 migration; stored blobs are never erased
+  on load or OTA.
 - Cert NVS namespace `mira_cert` with keys `cert`, `key`, `domain`, `acct_url`,
   `acct_dir`, and DRBG personalization literals `mira_cert_pair` /
   `mira_cert_acme`.
@@ -702,9 +746,12 @@ path, APSTA setup+station coexistence, stable interactive login probe and
 Tailscale `AuthURL` surfaced through `/api/status`, including logout/re-login
 pending follow-up without crashes. Config schema-2 fields and migration,
 tailnet source checks, same-user policy and ACME/HTTPS compilation are covered
-by host tests/builds only. Schema-4 display settings, schema-3 to schema-4 NVS
-migration, canonical request-header enforcement, the refreshed portal controls,
-and identity/API-doc audits are covered by host tests and static checks.
+by host tests/builds only. Schema-4 display settings, schema-5 setup AP
+settings and schema-4 to schema-5 NVS migration, setup/normal portal fallback
+AP and factory-reset UX, canonical request-header enforcement, the refreshed
+portal controls, and identity/API-doc audits are covered by host tests and
+static checks. Physical 8-second BOOT factory reset and real WPA3/transitional
+setup AP association remain pending hardware verification.
 
 Done in the browser-login follow-up: config/Kconfig validation and JSON
 `null` clearing are host-tested, the portal JS/HTML status flow is implemented,

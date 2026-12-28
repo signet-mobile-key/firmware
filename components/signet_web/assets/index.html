@@ -24,7 +24,7 @@
 
   <main class="wrap">
     <div id="banner" class="banner" role="status">Loading…</div>
-    <p id="setup-notice" class="notice">This access point uses the public default passphrase until you have configured the device. Only connect from a trusted place. The AP and page close after saving a pre-authentication configuration, after a browser login completes, or after 10 minutes without saving.</p>
+    <p id="setup-notice" class="notice">This setup access point uses your configured setup AP SSID, security, and password, or the public defaults until you configure them below. Only connect from a trusted place. The AP and page close after saving a pre-authentication configuration, after a browser login completes, or after 10 minutes without saving.</p>
 
     <section id="node-panel" class="card">
       <div class="panel-head">
@@ -55,6 +55,25 @@
         <p class="hint">WPA2/WPA3-Enterprise uses 802.1X PEAP/MSCHAPv2 with identity and password. OWE and open networks need no credentials.</p>
         <label for="hostname">Device hostname</label>
         <input id="hostname" name="hostname" maxlength="32" pattern="[A-Za-z0-9-]+" required>
+      </section>
+
+      <section class="card" id="setup-ap-panel">
+        <div class="panel-head">
+          <h2>Setup access point</h2>
+          <span class="eyebrow">Fallback</span>
+        </div>
+        <p class="hint">Applied the next time the local setup access point starts. Supported security modes are WPA2-Personal, WPA2/WPA3 transition, and WPA3-Personal; open setup APs are not allowed.</p>
+        <label for="setup_ap_ssid">Setup AP SSID <small>optional — blank uses automatic SIGNET-ONE-XXXX</small></label>
+        <input id="setup_ap_ssid" name="setup_ap_ssid" maxlength="32" autocomplete="off" placeholder="Automatic (SIGNET-ONE-XXXX)">
+        <label for="setup_ap_security">Setup AP security</label>
+        <select id="setup_ap_security" name="setup_ap_security">
+          <option value="wpa2-psk">WPA2-Personal</option>
+          <option value="wpa2-wpa3-psk">WPA2/WPA3 transitional</option>
+          <option value="wpa3-psk">WPA3-Personal</option>
+        </select>
+        <label for="setup_ap_password">Setup AP password <small>blank keeps existing</small></label>
+        <input id="setup_ap_password" name="setup_ap_password" type="password" maxlength="63" autocomplete="new-password" placeholder="8–63 printable characters">
+        <p id="setup_ap_password_hint" class="hint">The saved setup AP password is never shown. Leave this blank to keep it; enter 8–63 printable ASCII characters to replace it.</p>
       </section>
 
       <section class="card">
@@ -129,6 +148,22 @@
         <button type="button" id="reboot" class="secondary">Reboot without saving</button>
       </div>
     </form>
+
+    <section id="reset-panel" class="card">
+      <div class="panel-head">
+        <h2>Factory reset</h2>
+        <span class="eyebrow">Recovery</span>
+      </div>
+      <div id="reset-normal" hidden>
+        <p class="hint">Permanently erases all configuration, Wi-Fi and VPN credentials, certificates, and setup AP settings from NVS, then reboots into the default setup access point. eFuse is not modified. This action cannot be undone.</p>
+        <div class="actions">
+          <button type="button" id="factory-reset" class="secondary">Factory reset device</button>
+        </div>
+      </div>
+      <div id="reset-setup">
+        <p class="hint">A software factory reset is not available from the setup portal. To erase all settings, <strong>hold the physical BOOT button for 8 seconds</strong> while setup mode is active. The device erases all NVS data (configuration, credentials, certificates, and setup AP settings), leaves eFuse untouched, and reboots into the default setup access point. A 3-second BOOT hold while setup mode is inactive still enters setup.</p>
+      </div>
+    </section>
 
     <section id="console-panel" class="card">
       <div class="panel-head">

@@ -156,14 +156,14 @@ def main() -> int:
     for phrase in (
         "pre-config boot fallback",
         "overridden",
-        "schema-v4",
+        "schema-v5",
         "led_brightness",
     ):
         if phrase not in led_kconfig_norm:
             errors.append(
                 "components/signet_led/Kconfig help must state "
                 "CONFIG_SIGNET_LED_MAX_BRIGHTNESS is the pre-config boot "
-                "fallback overridden by schema-v4 led_brightness "
+                "fallback overridden by schema-v5 led_brightness "
                 f"(missing {phrase!r})"
             )
 

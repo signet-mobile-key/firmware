@@ -29,6 +29,25 @@
     { value: 'wpa2-enterprise', label: 'WPA2-Enterprise (802.1X)', needsPassword: true, needsIdentity: true },
     { value: 'wpa3-enterprise', label: 'WPA3-Enterprise (802.1X)', needsPassword: true, needsIdentity: true }
   ];
+  const SETUP_AP_SECURITY = ['wpa2-psk', 'wpa2-wpa3-psk', 'wpa3-psk'];
+
+  function isPrintableAscii(value) {
+    return /^[\x20-\x7e]*$/.test(value);
+  }
+  function validateSetupApFields() {
+    const ssid = $('setup_ap_ssid').value;
+    if (ssid.length > 32 || !isPrintableAscii(ssid)) {
+      return 'Setup AP SSID must be 0–32 printable ASCII characters (blank uses the automatic name).';
+    }
+    if (!SETUP_AP_SECURITY.includes($('setup_ap_security').value)) {
+      return 'Choose a supported setup AP security mode (WPA2, WPA2/WPA3 transitional, or WPA3).';
+    }
+    const password = $('setup_ap_password').value;
+    if (password !== '' && (password.length < 8 || password.length > 63 || !isPrintableAscii(password))) {
+      return 'Setup AP password must be 8–63 printable ASCII characters, or leave it blank to keep the saved password.';
+    }
+    return '';
+  }
 
   function securityDef(value) {
     return WIFI_SECURITY.find((s) => s.value === value) || WIFI_SECURITY[2];
@@ -264,7 +283,7 @@
   }
   function busy(on) {
     busyState = on;
-    document.querySelectorAll('#form button, #form input, #form select').forEach((el) => {
+    document.querySelectorAll('#form button, #form input, #form select, #factory-reset').forEach((el) => {
       el.disabled = on;
     });
     if (!on) {
@@ -295,6 +314,16 @@
     renderWifiNetworks();
     /* Preserved default hostname fallback; unchanged for DNS/ACME compatibility. */
     $('hostname').value = cfg.hostname || 'mira-one';
+    $('setup_ap_ssid').value = cfg.setup_ap_ssid || '';
+    $('setup_ap_security').value = SETUP_AP_SECURITY.includes(cfg.setup_ap_security)
+      ? cfg.setup_ap_security : 'wpa2-psk';
+    $('setup_ap_password').value = '';
+    const hasSetupApPassword = !!cfg.has_setup_ap_password;
+    $('setup_ap_password').placeholder = hasSetupApPassword
+      ? 'Saved — leave blank to keep' : '8–63 printable characters';
+    $('setup_ap_password_hint').textContent = hasSetupApPassword
+      ? 'The saved setup AP password is never shown. Leave this blank to keep it; enter 8–63 printable ASCII characters to replace it.'
+      : 'Enter 8–63 printable ASCII characters; leaving this blank keeps the default setup AP password.';
     $('vpn_enabled').checked = !!cfg.vpn_enabled;
     $('vpn_type').value = cfg.vpn_control_url ? 'headscale' : 'tailscale';
     $('vpn_control_url').value = cfg.vpn_control_url || '';
@@ -344,6 +373,8 @@
     $('mode-label').textContent = normalMode ? 'Tailnet settings' : 'Local setup';
     document.title = normalMode ? 'Signet One settings' : 'Signet One setup';
     $('setup-notice').hidden = normalMode;
+    $('reset-normal').hidden = !normalMode;
+    $('reset-setup').hidden = normalMode;
   }
   function renderNodeStatus(s) {
     const fqdn = s.fqdn || '';
@@ -645,6 +676,11 @@
         return;
       }
     }
+    const apError = validateSetupApFields();
+    if (apError) {
+      say(apError, 'error');
+      return;
+    }
     const brightness = parseIntegerInput('led_brightness', 0, 100);
     if (brightness === null) {
       say('LED brightness must be a whole number from 0 to 100.', 'error');
@@ -656,6 +692,7 @@
       say('Quiet grace period must be a whole number from 5 to 86400 seconds.', 'error');
       return;
     }
+    const apPassword = $('setup_ap_password').value;
     busy(true);
     const wifiPayload = wifiNetworks.map((net) => {
       const def = securityDef(net.security);
@@ -667,6 +704,8 @@
     const payload = {
       wifi_networks: wifiPayload,
       hostname: $('hostname').value,
+      setup_ap_ssid: $('setup_ap_ssid').value,
+      setup_ap_security: $('setup_ap_security').value,
       vpn_enabled: vpnEnabled,
       vpn_control_url: $('vpn_type').value === 'headscale' ? $('vpn_control_url').value : '',
       vpn_control_public_key: $('vpn_control_public_key').value,
@@ -684,6 +723,9 @@
       } else if (enteredKey !== '') {
         payload.vpn_auth_key = enteredKey;
       }
+    }
+    if (apPassword !== '') {
+      payload.setup_ap_password = apPassword;
     }
     try {
       const data = await jsonRequest('/api/config', {
@@ -736,6 +778,30 @@
       $('login-status').textContent = 'Select and copy the link above manually.';
     }
   });
+  async function requestFactoryReset() {
+    if (!normalMode) return;
+    const ok = window.confirm('Factory reset Signet One? This permanently erases all configuration, Wi-Fi and VPN credentials, certificates, and setup AP settings, then reboots into the default setup access point. This cannot be undone.');
+    if (!ok) return;
+    const typed = window.prompt('Type FACTORY-RESET to confirm permanent factory reset.');
+    if (typed !== 'FACTORY-RESET') return;
+    busy(true);
+    say('Factory resetting: erasing all settings and rebooting into the default setup access point…', 'ok');
+    try {
+      await jsonRequest('/api/factory-reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ confirm: 'factory-reset' })
+      });
+      say('Factory reset confirmed. Signet One is erasing all NVS data and rebooting into the default setup access point. This page will disconnect.', 'ok');
+      stopPolling();
+      stopConsolePolling();
+      abortConsoleFetch();
+    } catch (err) {
+      say(err.message || 'Factory reset failed.', 'error');
+      busy(false);
+    }
+  }
+  $('factory-reset').addEventListener('click', requestFactoryReset);
   $('reboot').addEventListener('click', async () => {
     if (!window.confirm(normalMode ? 'Reboot Signet One without saving?' : 'Reboot without saving?')) return;
     busy(true);
