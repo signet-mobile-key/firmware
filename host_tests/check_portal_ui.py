@@ -440,6 +440,28 @@ def check_live_setup_html(html: str, errors: list[str]) -> None:
             errors.append(
                 "setup-notice must explain when the setup access point closes"
             )
+        if re.search(r"does\s+not\s+by\s+itself\s+close", plain_notice):
+            errors.append(
+                "setup-notice must not claim browser login does not by itself "
+                "close the setup access point"
+            )
+        if not re.search(
+            r"login[\s\S]{0,80}(?:does\s+not|doesn't|doesn\u2019t)\s+reboot",
+            plain_notice,
+        ):
+            errors.append(
+                "setup-notice must say completing browser login does not "
+                "reboot the device"
+            )
+        if not re.search(
+            r"(?:closure|closing)[\s\S]{0,140}"
+            r"(?:wi-fi[\s\S]{0,80}tailscale|tailscale[\s\S]{0,80}wi-fi)",
+            plain_notice,
+        ):
+            errors.append(
+                "setup-notice must say setup access point closure is governed "
+                "only by Wi-Fi and Tailscale readiness"
+            )
 
     login_panel = extract_element_block(html, "section", "login-panel")
     if login_panel is None:

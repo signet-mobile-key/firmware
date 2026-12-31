@@ -72,7 +72,7 @@
                       "setup": false,
                       "wifi": "connected",
                       "vpn": "connected",
-                      "login_probe": true,
+                      "login_probe": false,
                       "login_url": "",
                       "fqdn": "mira-one.tailnet.ts.net",
                       "cert_status": "ready",
@@ -971,7 +971,7 @@
           "setup": false,
           "wifi": "connected",
           "vpn": "connected",
-          "login_probe": true,
+          "login_probe": false,
           "login_url": "",
           "fqdn": "mira-one.tailnet.ts.net",
           "cert_status": "ready",
@@ -1639,7 +1639,7 @@
           {
             "title": "Status JSON response example",
             "language": "json",
-            "text": "{\n  \"version\": \"0.2.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"vpn\": \"connected\",\n  \"login_probe\": true,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_ready\": true,\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
+            "text": "{\n  \"version\": \"0.2.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"vpn\": \"connected\",\n  \"login_probe\": false,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_ready\": true,\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
           },
           {
             "title": "Scan and reboot curl examples",

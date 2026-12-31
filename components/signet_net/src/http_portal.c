@@ -376,6 +376,11 @@ static bool load_cfg(signet_config_t *cfg)
     return true;
 }
 
+void signet_http_portal_set_base_config(const signet_config_t *cfg)
+{
+    if (cfg) s_base = *cfg;
+}
+
 static esp_err_t config_get(httpd_req_t *req)
 {
     if (!guard_request(req)) return ESP_OK;
@@ -458,16 +463,23 @@ static esp_err_t config_post(httpd_req_t *req)
         free(cfg);
         return send_error(req, err[0] ? err : "invalid configuration");
     }
+    if (!normal && !signet_net_begin_config_update()) {
+        signet_portal_secure_zero(cfg, sizeof *cfg);
+        free(cfg);
+        return send_json_error(req, "503 Service Unavailable",
+                               "setup access point is closing");
+    }
     if (signet_config_nvs_save(cfg) != ESP_OK) {
+        if (!normal) signet_net_end_config_update();
         signet_portal_secure_zero(cfg, sizeof *cfg);
         free(cfg);
         return send_error(req, "could not save");
     }
-    s_base = *cfg;
     bool login_mode = cfg->vpn_enabled && cfg->vpn_auth_key[0] == '\0';
     if (normal) {
         /* Normal-mode changes restart the node. Browser-login changes need
          * the local setup portal for the AuthURL, so request setup next boot. */
+        s_base = *cfg;
         if (login_mode) signet_net_mark_setup_boot_flag();
         esp_err_t e = send_json(req, NULL, login_mode
                                 ? "{\"ok\":true,\"reboot\":true,\"setup_login\":true}"
@@ -477,12 +489,14 @@ static esp_err_t config_post(httpd_req_t *req)
         free(cfg);
         return e;
     }
-    /* Setup mode applies live: return the response first, then queue the
-     * deferred station/AP apply on the main loop. */
+    /* Setup mode applies live: queue the deferred station/AP apply before
+     * sending the response (the 250 ms not-before delay lets the response
+     * flush), and keep the update guard held until the apply is queued. */
+    signet_net_request_config_apply();
     esp_err_t e = send_json(req, NULL, login_mode
                             ? "{\"ok\":true,\"reboot\":false,\"login\":true}"
                             : "{\"ok\":true,\"reboot\":false}");
-    signet_net_request_config_apply();
+    signet_net_end_config_update();
     signet_portal_secure_zero(cfg, sizeof *cfg);
     free(cfg);
     return e;
@@ -980,6 +994,7 @@ esp_err_t signet_http_portal_start(const signet_config_t *existing)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 24;
     cfg.max_open_sockets = 3;
+    cfg.lru_purge_enable = true;
     cfg.stack_size = 12288;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     esp_err_t err = httpd_start(&s_server, &cfg);

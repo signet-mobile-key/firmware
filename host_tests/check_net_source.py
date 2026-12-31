@@ -434,6 +434,22 @@ def check_factory_reset(
                 errors.append(
                     f"signet_net_perform_factory_reset must call {call}"
                 )
+        stop_station_call = re.search(
+            r"\bsignet_net_stop_station\s*\(\s*\)", perform_body
+        )
+        stop_setup_call = re.search(
+            r"\bsignet_net_stop_setup\s*\(\s*\)", perform_body
+        )
+        if (
+            stop_station_call is not None
+            and stop_setup_call is not None
+            and stop_station_call.start() > stop_setup_call.start()
+        ):
+            errors.append(
+                "signet_net_perform_factory_reset must stop the station task "
+                "before signet_net_stop_setup tears down the overlapping AP/"
+                "Wi-Fi driver"
+            )
         if not re.search(r"\bcancel_reboot_timer\s*\(\s*\)\s*;", perform_body):
             errors.append(
                 "signet_net_perform_factory_reset must cancel the pending "
@@ -873,10 +889,25 @@ def check_portal_live_setup(portal_text: str) -> list[str]:
     portal_start = function_body(portal_text, "signet_http_portal_start")
     if portal_start is None:
         errors.append("http_portal.c must define signet_http_portal_start")
-    elif not re.search(r"\bcfg\.max_open_sockets\s*=\s*3\s*;", portal_start):
+    else:
+        if not re.search(r"\bcfg\.max_open_sockets\s*=\s*3\s*;", portal_start):
+            errors.append(
+                "signet_http_portal_start must cap setup HTTPD sockets with "
+                "cfg.max_open_sockets = 3"
+            )
+        if not re.search(
+            r"\bcfg\.lru_purge_enable\s*=\s*true\s*;", portal_start
+        ):
+            errors.append(
+                "signet_http_portal_start must enable LRU socket purging with "
+                "cfg.lru_purge_enable = true"
+            )
+
+    base_setter = function_body(portal_text, "signet_http_portal_set_base_config")
+    if base_setter is None:
         errors.append(
-            "signet_http_portal_start must cap setup HTTPD sockets with "
-            "cfg.max_open_sockets = 3"
+            "http_portal.c must define signet_http_portal_set_base_config to "
+            "publish the applied config snapshot"
         )
 
     https_start = function_body(portal_text, "signet_https_portal_start")
@@ -963,11 +994,42 @@ def check_portal_live_setup(portal_text: str) -> list[str]:
             errors.append(
                 "config_post setup branch must send the live JSON response"
             )
-        elif response.start() > request_apply.start():
+        elif response.start() < request_apply.start():
             errors.append(
-                "config_post setup branch must send the response before "
-                "requesting the deferred config apply"
+                "config_post setup branch must queue the deferred config apply "
+                "before sending the live response so auto-close cannot discard "
+                "an accepted save"
             )
+    save_call = re.search(r"\bsignet_config_nvs_save\s*\(", config_post)
+    begin_call = re.search(
+        r"\bsignet_net_begin_config_update\s*\(", config_post
+    )
+    end_call = re.search(r"\bsignet_net_end_config_update\s*\(", setup_body)
+    if begin_call is None:
+        errors.append(
+            "config_post must guard setup config updates with "
+            "signet_net_begin_config_update()"
+        )
+    elif save_call is not None and begin_call.start() > save_call.start():
+        errors.append(
+            "config_post must begin the setup config update guard before "
+            "saving NVS"
+        )
+    if end_call is None:
+        errors.append(
+            "config_post setup branch must release the config update guard "
+            "with signet_net_end_config_update()"
+        )
+    elif request_apply is not None and end_call.start() < request_apply.start():
+        errors.append(
+            "config_post setup branch must keep the config update guard held "
+            "until after requesting the deferred apply"
+        )
+    if re.search(r"\bs_base\s*=\s*\*\s*cfg\s*;", setup_body):
+        errors.append(
+            "config_post setup branch must not replace the portal s_base "
+            "snapshot before the deferred apply completes"
+        )
 
     status_get = function_body(portal_text, "status_get")
     if status_get is None:
@@ -1094,6 +1156,15 @@ def check_live_setup_lifecycle(
         if not re.search(r"\bs_active\s*=\s*true\s*;", start_setup):
             errors.append("signet_net_start_setup must set s_active = true")
 
+    if not re.search(
+        r"\bvoid\s+signet_http_portal_set_base_config\s*\("
+        r"\s*const\s+signet_config_t\s*\*\s*cfg\s*\)\s*;",
+        net_header,
+    ):
+        errors.append(
+            "net_internal.h must declare "
+            "signet_http_portal_set_base_config(const signet_config_t *cfg)"
+        )
     for name in ("signet_net_request_config_apply", "signet_net_service_step"):
         if function_body(net_service, name) is None:
             errors.append(f"net_service.c must define {name}")
@@ -1113,13 +1184,14 @@ def check_live_setup_lifecycle(
     request_apply = function_body(net_service, "signet_net_request_config_apply")
     if request_apply is not None:
         if not re.search(
-            r"\bs_apply_not_before_ms\s*=\s*[^;]*(?:now_ms|esp_timer_get_time)"
-            r"[^;]*\b250\b",
+            r"__atomic_store_n\s*\(\s*&\s*s_apply_not_before_ms\s*,"
+            r"[^;]*(?:now_ms|esp_timer_get_time)[^;]*\b250\b",
             request_apply,
             flags=re.S,
         ):
             errors.append(
-                "signet_net_request_config_apply must delay apply by 250 ms"
+                "signet_net_request_config_apply must atomically store "
+                "s_apply_not_before_ms with a 250 ms delay"
             )
         if not re.search(
             r"__atomic_(store_n|exchange_n)\s*\(\s*&\s*s_apply_requested\b",
@@ -1152,6 +1224,49 @@ def check_live_setup_lifecycle(
                 errors.append(
                     f"signet_net_service_step must use {token}"
                 )
+        not_due = re.search(
+            r"if\s*\(\s*pending\s*&&[^{]*s_apply_not_before_ms[^{]*\)"
+            r"\s*\{([^{}]*)\}",
+            service,
+            flags=re.S,
+        )
+        if not_due is None:
+            errors.append(
+                "signet_net_service_step must gate the pending apply on "
+                "s_apply_not_before_ms"
+            )
+        else:
+            if not re.search(
+                r"__atomic_(store_n|exchange_n)\s*\(\s*&\s*s_apply_requested\b",
+                not_due.group(1),
+            ):
+                errors.append(
+                    "signet_net_service_step must re-latch s_apply_requested "
+                    "when a pending apply is not yet due"
+                )
+            if not re.search(r"\breturn\s*;", not_due.group(1)):
+                errors.append(
+                    "signet_net_service_step must return immediately when a "
+                    "pending apply is not yet due so auto-close cannot run in "
+                    "that step"
+                )
+        if not re.search(
+            r"__atomic_load_n\s*\(\s*&\s*s_apply_not_before_ms\b", service
+        ):
+            errors.append(
+                "signet_net_service_step must atomically load "
+                "s_apply_not_before_ms"
+            )
+        if not re.search(
+            r"if\s*\(\s*s_setup_autoclose\s*&&[^{]*"
+            r"s_apply_requested[^{]*\)\s*\{",
+            service,
+            flags=re.S,
+        ):
+            errors.append(
+                "signet_net_service_step must suppress AP auto-close while "
+                "s_apply_requested is set"
+            )
         ready = re.search(r"\bsignet_net_logic_setup_ready\s*\(", service)
         disable = re.search(r"\bsignet_softap_disable_ap\s*\(", service)
         if ready is not None and disable is not None and disable.start() < ready.start():
@@ -1191,6 +1306,45 @@ def check_live_setup_lifecycle(
             errors.append(
                 "signet_net_service_step must stop captive DNS after clearing "
                 "s_active"
+            )
+        if re.search(r"\bmemset\s*\(\s*&\s*cfg\b", service):
+            errors.append(
+                "signet_net_service_step must clear sensitive config copies "
+                "with signet_portal_secure_zero, not memset"
+            )
+        if len(
+            re.findall(
+                r"\bsignet_portal_secure_zero\s*\(\s*&\s*cfg\b", service
+            )
+        ) < 2:
+            errors.append(
+                "signet_net_service_step must clear validate-failure and "
+                "success config copies with signet_portal_secure_zero"
+            )
+        if not re.search(r'#\s*include\s+"signet_portal_logic\.h"', net_service):
+            errors.append(
+                "net_service.c must include signet_portal_logic.h for "
+                "signet_portal_secure_zero"
+            )
+        start_station_call = re.search(
+            r"\bsignet_net_start_station\s*\(", service
+        )
+        base_update = re.search(
+            r"\bsignet_http_portal_set_base_config\s*\(\s*&\s*cfg\s*\)",
+            service,
+        )
+        if base_update is None:
+            errors.append(
+                "signet_net_service_step must publish the applied config "
+                "through signet_http_portal_set_base_config(&cfg)"
+            )
+        elif (
+            start_station_call is not None
+            and base_update.start() < start_station_call.start()
+        ):
+            errors.append(
+                "signet_net_service_step must update the portal base snapshot "
+                "after restarting the station with the applied config"
             )
         if re.search(r"\b(esp_restart|esp_wifi_stop|esp_wifi_deinit)\s*\(", service):
             errors.append(

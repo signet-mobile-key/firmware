@@ -14,6 +14,7 @@
 #include "signet_cert.h"
 #include "signet_led.h"
 #include "signet_net_logic.h"
+#include "signet_portal_logic.h"
 #include "signet_ui_system.h"
 #include "sdkconfig.h"
 
@@ -31,6 +32,9 @@ static volatile bool s_apply_requested;
 static uint32_t s_apply_not_before_ms;
 static bool s_setup_autoclose;
 static bool s_setup_vpn_enabled;
+static portMUX_TYPE s_lifecycle_lock = portMUX_INITIALIZER_UNLOCKED;
+static int s_config_updates;
+static bool s_handoff_in_progress;
 
 static uint32_t now_ms(void)
 {
@@ -242,8 +246,56 @@ void signet_net_schedule_factory_reset(uint32_t delay_ms)
 
 void signet_net_request_config_apply(void)
 {
-    s_apply_not_before_ms = now_ms() + 250;
+    __atomic_store_n(&s_apply_not_before_ms, now_ms() + 250,
+                     __ATOMIC_RELEASE);
     __atomic_store_n(&s_apply_requested, true, __ATOMIC_RELEASE);
+}
+
+bool signet_net_begin_config_update(void)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    if (!s_handoff_in_progress) {
+        s_config_updates++;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_lifecycle_lock);
+    return ok;
+}
+
+void signet_net_end_config_update(void)
+{
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    if (s_config_updates > 0) s_config_updates--;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
+}
+
+static bool config_update_in_progress(void)
+{
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    bool busy = s_handoff_in_progress || s_config_updates > 0;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
+    return busy;
+}
+
+static bool setup_handoff_claim(void)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    if (!s_handoff_in_progress && s_config_updates == 0 &&
+        !__atomic_load_n(&s_apply_requested, __ATOMIC_ACQUIRE)) {
+        s_handoff_in_progress = true;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_lifecycle_lock);
+    return ok;
+}
+
+static void setup_handoff_release(bool completed)
+{
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    s_handoff_in_progress = completed;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
 }
 
 esp_err_t signet_net_start_setup(const signet_config_t *existing, uint32_t timeout_ms)
@@ -268,6 +320,9 @@ esp_err_t signet_net_start_setup(const signet_config_t *existing, uint32_t timeo
         (existing->vpn_enabled && existing->vpn_auth_key[0] == '\0');
     s_setup_vpn_enabled = false;
     __atomic_store_n(&s_apply_requested, false, __ATOMIC_RELEASE);
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    s_handoff_in_progress = false;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
     signet_ui_set_system_state(SIGNET_STATE_SETUP);
     notify(SIGNET_STATE_SETUP);
     ESP_LOGI(TAG, "setup portal active at http://192.168.4.1");
@@ -295,6 +350,9 @@ void signet_net_stop_setup(void)
     s_setup_autoclose = false;
     s_setup_vpn_enabled = false;
     __atomic_store_n(&s_apply_requested, false, __ATOMIC_RELEASE);
+    portENTER_CRITICAL(&s_lifecycle_lock);
+    s_handoff_in_progress = false;
+    portEXIT_CRITICAL(&s_lifecycle_lock);
     signet_http_portal_stop();
     signet_captive_dns_stop();
     signet_softap_stop();
@@ -306,11 +364,13 @@ void signet_net_service_step(void)
     if (factory_reset_takes_priority() || s_setup_requested) return;
     bool pending = __atomic_exchange_n(&s_apply_requested, false,
                                        __ATOMIC_ACQ_REL);
-    if (pending && (int32_t)(now_ms() - s_apply_not_before_ms) < 0) {
+    if (pending &&
+        (int32_t)(now_ms() -
+                  __atomic_load_n(&s_apply_not_before_ms, __ATOMIC_ACQUIRE)) < 0) {
         /* A newer request arrived with a later not-before time; keep the
-         * pending flag latched so the next service step applies it. */
+         * pending flag latched and skip auto-close in this step. */
         __atomic_store_n(&s_apply_requested, true, __ATOMIC_RELEASE);
-        pending = false;
+        return;
     }
     if (pending) {
         signet_config_t cfg;
@@ -323,7 +383,7 @@ void signet_net_service_step(void)
         }
         if (signet_config_validate(&cfg, cfg_err, sizeof cfg_err) != SIGNET_CFG_OK) {
             ESP_LOGE(TAG, "live apply: invalid saved config: %s", cfg_err);
-            memset(&cfg, 0, sizeof cfg);
+            signet_portal_secure_zero(&cfg, sizeof cfg);
             return;
         }
         signet_net_stop_station();
@@ -337,17 +397,21 @@ void signet_net_service_step(void)
             ESP_LOGW(TAG, "live apply: station start failed: %s",
                      esp_err_to_name(err));
         }
+        signet_http_portal_set_base_config(&cfg);
         s_setup_vpn_enabled = cfg.vpn_enabled;
         s_setup_autoclose = true;
         signet_led_set_brightness_percent(cfg.led_brightness);
-        memset(&cfg, 0, sizeof cfg);
+        signet_portal_secure_zero(&cfg, sizeof cfg);
     }
 
-    if (s_setup_autoclose) {
+    if (s_setup_autoclose &&
+        !__atomic_load_n(&s_apply_requested, __ATOMIC_ACQUIRE) &&
+        !config_update_in_progress()) {
         signet_net_status_t status;
         signet_net_get_station_status(&status);
         if (signet_net_logic_setup_ready(status.wifi, s_setup_vpn_enabled,
                                          status.vpn)) {
+            if (!setup_handoff_claim()) return;
             esp_err_t derr = signet_softap_disable_ap();
             if (derr == ESP_OK) {
                 s_active = false;
@@ -357,7 +421,9 @@ void signet_net_service_step(void)
                 signet_http_portal_stop();
                 signet_captive_dns_stop();
                 signet_net_publish_status();
+                setup_handoff_release(true);
             } else {
+                setup_handoff_release(false);
                 ESP_LOGW(TAG, "setup AP disable failed: %s; retrying",
                          esp_err_to_name(derr));
             }
@@ -393,8 +459,8 @@ void signet_net_perform_factory_reset(void)
     s_factory_reset_priority = true;
     cancel_reboot_timer();
     cancel_factory_reset_timer();
-    signet_net_stop_setup();
     signet_net_stop_station();
+    signet_net_stop_setup();
     signet_http_portal_stop();
     signet_https_portal_stop();
     signet_captive_dns_stop();

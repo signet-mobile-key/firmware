@@ -158,6 +158,53 @@ def resolve_json_pointer(root: Any, ref: str) -> tuple[bool, Any]:
     return True, node
 
 
+def check_status_examples(spec: dict[str, Any], errors: list[str]) -> None:
+    checked = 0
+
+    def check_example(node: Any, location: str) -> None:
+        nonlocal checked
+        if isinstance(node, dict):
+            if isinstance(node.get("setup"), bool) and "login_probe" in node:
+                checked += 1
+                if node["setup"] is False and node.get("login_probe") is True:
+                    errors.append(
+                        f"{location}: normal portal status example must not "
+                        "show login_probe true (only setup portal probes login)"
+                    )
+            for key, value in node.items():
+                check_example(value, f"{location}.{key}")
+        elif isinstance(node, list):
+            for index, item in enumerate(node):
+                check_example(item, f"{location}[{index}]")
+
+    check_example(spec, "spec")
+    guide = spec.get("x-signet-guide")
+    sections = guide.get("sections") if isinstance(guide, dict) else None
+    if isinstance(sections, list):
+        for section_index, section in enumerate(sections):
+            if not isinstance(section, dict):
+                continue
+            code = section.get("code")
+            if not isinstance(code, list):
+                continue
+            for code_index, entry in enumerate(code):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("language") != "json":
+                    continue
+                try:
+                    parsed = json.loads(str(entry.get("text", "")))
+                except (TypeError, ValueError):
+                    continue
+                check_example(
+                    parsed,
+                    f"x-signet-guide.sections[{section_index}].code"
+                    f"[{code_index}]",
+                )
+    if checked == 0:
+        errors.append("status examples must include setup/login_probe fields")
+
+
 def check_refs(spec: dict[str, Any], errors: list[str]) -> None:
     def walk(node: Any, stack: tuple[str, ...]) -> None:
         if isinstance(node, dict):
@@ -1616,6 +1663,7 @@ def main() -> int:
     tag_names = check_structure(spec, errors)
     check_operations(spec, tag_names, errors)
     check_live_setup_config_docs(spec, errors)
+    check_status_examples(spec, errors)
     check_config_schemas(spec, errors)
     check_refs(spec, errors)
     check_guide(spec, errors)
