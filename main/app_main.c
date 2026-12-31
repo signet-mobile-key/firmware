@@ -33,7 +33,7 @@ static void quiet_display(bool quiet)
 void app_main(void)
 {
     signet_console_init();
-    ESP_LOGI(TAG, "Signet One 0.2.0");
+    ESP_LOGI(TAG, "Signet One 0.3.2");
     ESP_LOGW(TAG, "display pins and GC9A01 orientation are unverified on hardware");
 
     /* Start the status LED as early as possible so boot progress is visible

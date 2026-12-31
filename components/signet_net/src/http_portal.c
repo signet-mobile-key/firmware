@@ -349,7 +349,7 @@ static esp_err_t status_get(httpd_req_t *req)
     signet_jbuf_t jb;
     signet_jbuf_init(&jb, out, sizeof out);
     signet_jbuf_append_fmt(&jb,
-                         "{\"version\":\"0.2.0\",\"setup\":%s,\"wifi\":\"%s\","
+                         "{\"version\":\"0.3.2\",\"setup\":%s,\"wifi\":\"%s\","
                          "\"wifi_mac\":\"%s\",\"vpn\":\"%s\","
                          "\"login_probe\":%s,\"login_url\":",
                          setup ? "true" : "false", wifi_phase_name(st.wifi),

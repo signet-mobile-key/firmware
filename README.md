@@ -93,7 +93,7 @@ updated manually rather than by Dependabot.
 
 `.github/workflows/release.yml` runs on pushes of tags matching `v*` and on
 manual `workflow_dispatch`. It validates that the tag matches `version.txt`
-(`v<version>`, currently `v0.2.0`), initializes the MicroLink submodule with a
+(`v<version>`, currently `v0.3.2`), initializes the MicroLink submodule with a
 non-shallow `git submodule update --init --recursive`, runs the
 host tests and MicroLink source audit, installs ESP-IDF v5.5.7 through
 `scripts/setup_esp_idf.sh`, and builds with `scripts/fw_build.sh`. It then
@@ -104,13 +104,13 @@ GitHub Release with these three assets:
 
 - `manifest.json`
 - `signet_one-<version>.bin` (merged browser/Web Serial image at offset `0`;
-  for `version.txt` `0.2.0`, `signet_one-0.2.0.bin`)
+  for `version.txt` `0.3.2`, `signet_one-0.3.2.bin`)
 - `signet_one-<version>-ota.bin` (app-only image for `POST /api/ota` and the
-  companion OTA updater, within the `0x1F0000` app slot; for `0.2.0`,
-  `signet_one-0.2.0-ota.bin`)
+  companion OTA updater, within the `0x1F0000` app slot; for `0.3.2`,
+  `signet_one-0.3.2-ota.bin`)
 
 The website pins `manifest.json`, the merged image, and the OTA app image in
-`config/releases.json` (`v0.2.0`); the companion discovers the OTA image by its
+`config/releases.json` (`v0.3.2`); the companion discovers the OTA image by its
 `-ota.bin` suffix or the manifest `ota` field. Merged images are never valid
 OTA uploads. For a manual dispatch, the workflow derives the release tag from
 `version.txt` and targets the dispatched commit (creating the tag if needed).
@@ -124,7 +124,7 @@ token secret. Release steps after merging to `main`:
 
 1. Confirm `version.txt` contains the release version and update the website's
    `config/releases.json` pin when the version changes.
-2. Push the matching tag, for example `git tag v0.2.0 && git push origin v0.2.0`,
+2. Push the matching tag, for example `git tag v0.3.2 && git push origin v0.3.2`,
    or run the `Release firmware` workflow manually from the Actions UI.
 3. Confirm all three release assets are attached and publicly downloadable by
    the website and companion clients.
@@ -197,7 +197,7 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 `chipFamily: ESP32-S3`, a single part at offset `0`, and top-level `ota` naming
 the app-only image, then verifies the generated release artifacts. The site and
 companion repositories consume these generated files at build/deploy time;
-`dist/` is ignored and never committed. `version.txt` is currently `0.2.0`.
+`dist/` is ignored and never committed. `version.txt` is currently `0.3.2`.
 
 Build outputs: `build/signet_one.bin` (app), `build/signet_one_merged.bin`
 (bootloader + partition table + app), `build/signet_one.elf`; release flasher

@@ -68,7 +68,7 @@ make fw-build                    # bash scripts/fw_build.sh
 `dist/signet_one-<version>.bin` (browser/Web Serial image), copies the app-only
 `dist/signet_one-<version>-ota.bin` for companion/`/api/ota` updates, and writes
 `dist/manifest.json` for the website flasher and companion OTA selection.
-`version.txt` is currently `0.2.0`. Clean with `make clean` if needed. Never
+`version.txt` is currently `0.3.2`. Clean with `make clean` if needed. Never
 commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
 `dist/`, `sdkconfig`, or `managed_components/`.
 
@@ -120,7 +120,7 @@ commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
 ## Release contract
 
 - `.github/workflows/release.yml` triggers on `v*` tags or manual dispatch;
-  tag must match `version.txt` (`0.2.0` → `v0.2.0`) and existing tag must point
+  tag must match `version.txt` (`0.3.2` → `v0.3.2`) and existing tag must point
   to the checked-out commit. It runs host tests + MicroLink audit, installs
   ESP-IDF v5.5.7, builds with `scripts/fw_build.sh`, verifies the merged image,
   app-only OTA image, and `dist/manifest.json`, and publishes a public GitHub
@@ -128,9 +128,9 @@ commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
   - `manifest.json` (browser flasher contract plus top-level `ota` naming the
     app-only image)
   - `signet_one-<version>.bin` (merged browser/Web Serial image at offset 0;
-    currently `signet_one-0.2.0.bin`)
+    currently `signet_one-0.3.2.bin`)
   - `signet_one-<version>-ota.bin` (app-only image for `/api/ota` and the
-    companion updater; currently `signet_one-0.2.0-ota.bin`)
+    companion updater; currently `signet_one-0.3.2-ota.bin`)
 - Publishing uses built-in `GITHUB_TOKEN` (`contents: write`); no external
   secret/token. Website and companion download public release assets directly.
   Bump website `config/releases.json` + contract tests when the tag changes.
