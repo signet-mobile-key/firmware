@@ -11,6 +11,9 @@ WIFI_SOURCE = ROOT / "components/signet_net/src/wifi_sta.c"
 SOFTAP_SOURCE = ROOT / "components/signet_net/src/softap.c"
 NET_KCONFIG = ROOT / "components/signet_net/Kconfig"
 NET_SERVICE_SOURCE = ROOT / "components/signet_net/src/net_service.c"
+NET_INTERNAL_HEADER = ROOT / "components/signet_net/src/net_internal.h"
+NET_PUBLIC_HEADER = ROOT / "components/signet_net/include/signet_net.h"
+NET_CMAKE = ROOT / "components/signet_net/CMakeLists.txt"
 NET_LOGIC_HEADER = ROOT / "components/signet_net/core/signet_net_logic.h"
 NET_LOGIC_SOURCE = ROOT / "components/signet_net/core/signet_net_logic.c"
 APP_MAIN_SOURCE = ROOT / "main/app_main.c"
@@ -841,6 +844,266 @@ def check_ota_success_timing(portal_text: str) -> list[str]:
     return errors
 
 
+def check_live_setup_lifecycle(
+    net_service: str,
+    net_header: str,
+    net_public_header: str,
+    net_cmake: str,
+    app_main: str,
+) -> list[str]:
+    errors: list[str] = []
+
+    if "setup_timeout_cb" in net_service:
+        errors.append("net_service.c must not define setup_timeout_cb")
+    if "s_timeout_timer" in net_service:
+        errors.append("net_service.c must not keep s_timeout_timer")
+    if "signet_setup_timeout" in net_service:
+        errors.append("net_service.c must not create a setup timeout timer")
+
+    start_setup = function_body(net_service, "signet_net_start_setup")
+    if start_setup is None:
+        errors.append("net_service.c must define signet_net_start_setup")
+    else:
+        if not re.search(
+            r"\bsignet_net_start_setup\s*\([^;{]*\btimeout_ms\b", net_service
+        ):
+            errors.append(
+                "signet_net_start_setup must keep the timeout_ms parameter"
+            )
+        if "(void)timeout_ms" not in start_setup:
+            errors.append(
+                "signet_net_start_setup must mark timeout_ms unused instead of "
+                "arming a teardown timer"
+            )
+        if re.search(r"\besp_timer_(create|start_once|start_periodic)\s*\(", start_setup):
+            errors.append(
+                "signet_net_start_setup must not arm a setup teardown timer"
+            )
+        if "esp_restart" in start_setup:
+            errors.append("signet_net_start_setup must not restart the device")
+        if not re.search(r"\bsignet_net_start_station\s*\(", start_setup):
+            errors.append(
+                "signet_net_start_setup must start the station for a valid "
+                "existing config"
+            )
+        if not re.search(r"\bsignet_config_validate\s*\(", start_setup):
+            errors.append(
+                "signet_net_start_setup must validate the existing config"
+            )
+        autoclose = re.search(
+            r"\bs_setup_autoclose\s*=\s*[^;]+;", start_setup
+        )
+        if autoclose is None:
+            errors.append(
+                "signet_net_start_setup must set s_setup_autoclose"
+            )
+        else:
+            expr = autoclose.group(0)
+            if not re.search(
+                r"!\s*existing_valid\b", expr
+            ) or not re.search(
+                r"\bvpn_enabled\b", expr
+            ) or not re.search(
+                r"\bvpn_auth_key\b", expr
+            ):
+                errors.append(
+                    "signet_net_start_setup must latch autoclose for "
+                    "fresh/invalid or browser-login configs and leave it "
+                    "false for forced valid non-login setup"
+                )
+        if not re.search(
+            r"if\s*\(\s*existing_valid\s*\)\s*\{[^{}]*"
+            r"\bsignet_net_start_station\s*\(",
+            start_setup,
+            flags=re.S,
+        ):
+            errors.append(
+                "signet_net_start_setup must start station when the existing "
+                "config is valid, regardless of login mode"
+            )
+        if not re.search(r"\bs_setup_vpn_enabled\s*=", start_setup):
+            errors.append(
+                "signet_net_start_setup must record s_setup_vpn_enabled"
+            )
+        if not re.search(r"\bs_active\s*=\s*true\s*;", start_setup):
+            errors.append("signet_net_start_setup must set s_active = true")
+
+    for name in ("signet_net_request_config_apply", "signet_net_service_step"):
+        if function_body(net_service, name) is None:
+            errors.append(f"net_service.c must define {name}")
+        if not re.search(rf"\bvoid\s+{name}\s*\(\s*void\s*\)\s*;", net_header):
+            errors.append(
+                f"net_internal.h must declare void {name}(void)"
+            )
+    if not re.search(
+        r"\bvoid\s+signet_net_service_step\s*\(\s*void\s*\)\s*;",
+        net_public_header,
+    ):
+        errors.append(
+            "signet_net.h must declare signet_net_service_step(void) for "
+            "app_main"
+        )
+
+    request_apply = function_body(net_service, "signet_net_request_config_apply")
+    if request_apply is not None:
+        if not re.search(
+            r"\bs_apply_not_before_ms\s*=\s*[^;]*(?:now_ms|esp_timer_get_time)"
+            r"[^;]*\b250\b",
+            request_apply,
+            flags=re.S,
+        ):
+            errors.append(
+                "signet_net_request_config_apply must delay apply by 250 ms"
+            )
+        if not re.search(
+            r"__atomic_(store_n|exchange_n)\s*\(\s*&\s*s_apply_requested\b",
+            request_apply,
+        ):
+            errors.append(
+                "signet_net_request_config_apply must atomically store "
+                "s_apply_requested"
+            )
+
+    service = function_body(net_service, "signet_net_service_step")
+    if service is not None:
+        for token in (
+            "s_apply_requested",
+            "signet_config_nvs_load",
+            "signet_config_validate",
+            "signet_net_stop_station",
+            "signet_softap_apply_ap_config",
+            "signet_net_start_station",
+            "s_setup_vpn_enabled",
+            "s_setup_autoclose",
+            "signet_led_set_brightness_percent",
+            "signet_net_logic_setup_ready",
+            "signet_softap_disable_ap",
+            "signet_http_portal_stop",
+            "signet_captive_dns_stop",
+            "signet_net_publish_status",
+        ):
+            if token not in service:
+                errors.append(
+                    f"signet_net_service_step must use {token}"
+                )
+        ready = re.search(r"\bsignet_net_logic_setup_ready\s*\(", service)
+        disable = re.search(r"\bsignet_softap_disable_ap\s*\(", service)
+        if ready is not None and disable is not None and disable.start() < ready.start():
+            errors.append(
+                "signet_net_service_step must gate signet_softap_disable_ap on "
+                "signet_net_logic_setup_ready"
+            )
+        if not re.search(
+            r"if\s*\(\s*signet_net_logic_setup_ready\s*\([^)]*\)\s*\)\s*\{[^{}]*"
+            r"\bsignet_softap_disable_ap\s*\(",
+            service,
+            flags=re.S,
+        ):
+            errors.append(
+                "signet_net_service_step must call signet_softap_disable_ap "
+                "only when signet_net_logic_setup_ready is true"
+            )
+        active_clear = re.search(r"\bs_active\s*=\s*false\s*;", service)
+        publish = re.search(r"\bsignet_net_publish_status\s*\(", service)
+        if active_clear is None or publish is None or publish.start() < active_clear.start():
+            errors.append(
+                "signet_net_service_step must call signet_net_publish_status "
+                "after clearing s_active"
+            )
+        portal_stop = re.search(r"\bsignet_http_portal_stop\s*\(", service)
+        dns_stop = re.search(r"\bsignet_captive_dns_stop\s*\(", service)
+        if (
+            active_clear is not None
+            and portal_stop is not None
+            and portal_stop.start() < active_clear.start()
+        ):
+            errors.append(
+                "signet_net_service_step must stop the setup HTTP portal after "
+                "clearing s_active"
+            )
+        if active_clear is not None and dns_stop is not None and dns_stop.start() < active_clear.start():
+            errors.append(
+                "signet_net_service_step must stop captive DNS after clearing "
+                "s_active"
+            )
+        if re.search(r"\b(esp_restart|esp_wifi_stop|esp_wifi_deinit)\s*\(", service):
+            errors.append(
+                "signet_net_service_step must not restart or stop/deinit Wi-Fi "
+                "on the successful setup handoff"
+            )
+        if re.search(r"\bsignet_softap_stop\s*\(", service):
+            errors.append(
+                "signet_net_service_step must use signet_softap_disable_ap, "
+                "not signet_softap_stop, for the handoff"
+            )
+
+    stop_setup = function_body(net_service, "signet_net_stop_setup")
+    if stop_setup is None:
+        errors.append("net_service.c must define signet_net_stop_setup")
+    else:
+        for token in ("s_active", "s_setup_autoclose", "s_setup_vpn_enabled",
+                      "s_apply_requested"):
+            if token not in stop_setup:
+                errors.append(
+                    f"signet_net_stop_setup must clear {token}"
+                )
+        for call in ("signet_http_portal_stop", "signet_captive_dns_stop",
+                     "signet_softap_stop"):
+            if not re.search(rf"\b{call}\s*\(", stop_setup):
+                errors.append(
+                    f"signet_net_stop_setup must keep {call}"
+                )
+
+    perform = function_body(net_service, "signet_net_perform_factory_reset")
+    if perform is None or not re.search(
+        r"\bsignet_softap_stop\s*\(", perform
+    ):
+        errors.append(
+            "signet_net_perform_factory_reset must keep full "
+            "signet_softap_stop cleanup"
+        )
+
+    if not re.search(r"\bsignet_led\b", net_cmake):
+        errors.append(
+            "signet_net CMakeLists.txt must depend on signet_led for live "
+            "brightness apply"
+        )
+
+    app_body = function_body(app_main, "app_main")
+    if app_body is None:
+        errors.append("app_main.c must define app_main")
+    else:
+        call = re.search(r"\bsignet_net_service_step\s*\(\s*\)\s*;", app_body)
+        if call is None:
+            errors.append(
+                "app_main must call signet_net_service_step() once per loop"
+            )
+        else:
+            if len(re.findall(r"\bsignet_net_service_step\s*\(\s*\)", app_body)) != 1:
+                errors.append(
+                    "app_main must call signet_net_service_step() exactly once"
+                )
+            loop = app_body.rfind("for (;;)", 0, call.start())
+            delay = app_body.find("vTaskDelay", call.end())
+            if loop < 0:
+                errors.append(
+                    "app_main must call signet_net_service_step() inside the "
+                    "main loop"
+                )
+            if delay < 0:
+                errors.append(
+                    "app_main must call signet_net_service_step() in its 100 ms "
+                    "loop before vTaskDelay"
+                )
+            restart = app_body.find("esp_restart")
+            if restart >= 0 and call.start() > restart:
+                errors.append(
+                    "app_main must not call signet_net_service_step after a "
+                    "factory-reset/boot-request restart path"
+                )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     text = strip_c_comments(WIFI_SOURCE.read_text(encoding="utf-8"))
@@ -876,6 +1139,15 @@ def main() -> int:
             strip_c_comments(CERT_HEADER.read_text(encoding="utf-8")),
             strip_c_comments(CERT_SOURCE.read_text(encoding="utf-8")),
             strip_c_comments(CERT_STORE_SOURCE.read_text(encoding="utf-8")),
+        )
+    )
+    errors.extend(
+        check_live_setup_lifecycle(
+            strip_c_comments(NET_SERVICE_SOURCE.read_text(encoding="utf-8")),
+            strip_c_comments(NET_INTERNAL_HEADER.read_text(encoding="utf-8")),
+            strip_c_comments(NET_PUBLIC_HEADER.read_text(encoding="utf-8")),
+            strip_c_comments(NET_CMAKE.read_text(encoding="utf-8")),
+            strip_c_comments(APP_MAIN_SOURCE.read_text(encoding="utf-8")),
         )
     )
     portal_text = strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))

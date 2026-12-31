@@ -102,6 +102,9 @@ void app_main(void)
                 ESP_LOGI(TAG, "Wi-Fi healthy; OTA image confirmed");
             }
         }
+        /* Service live setup apply and AP auto-close; skipped internally once
+         * factory reset or boot-request restart paths are pending. */
+        signet_net_service_step();
         if (signet_net_factory_reset_requested()) {
             signet_net_clear_factory_reset_request();
             ESP_LOGW(TAG, "factory reset requested; erasing NVS and restarting");

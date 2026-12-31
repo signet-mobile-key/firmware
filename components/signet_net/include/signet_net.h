@@ -16,6 +16,9 @@ void signet_net_set_callbacks(const signet_net_callbacks_t *cb, void *ctx);
 esp_err_t signet_net_start_setup(const signet_config_t *existing, uint32_t timeout_ms);
 void signet_net_stop_setup(void);
 bool signet_net_setup_active(void);
+/* Deferred live apply of saved setup config and setup AP auto-close step. */
+void signet_net_request_config_apply(void);
+void signet_net_service_step(void);
 
 /* Station Wi-Fi with indefinite backoff, VPN orchestration and recovery. */
 esp_err_t signet_net_start_station(const signet_config_t *cfg, uint32_t now_ms);

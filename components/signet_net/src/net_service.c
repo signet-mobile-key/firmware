@@ -12,6 +12,7 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 #include "signet_cert.h"
+#include "signet_led.h"
 #include "signet_net_logic.h"
 #include "signet_ui_system.h"
 #include "sdkconfig.h"
@@ -20,13 +21,21 @@ static const char *TAG = "signet_net";
 static signet_net_callbacks_t s_cb;
 static void *s_ctx;
 static bool s_active;
-static esp_timer_handle_t s_timeout_timer;
 static esp_timer_handle_t s_reboot_timer;
 static esp_timer_handle_t s_factory_reset_timer;
 static volatile bool s_setup_requested;
 static volatile bool s_factory_reset_requested;
 static volatile bool s_factory_reset_priority;
 static bool s_boot_watch_started;
+static volatile bool s_apply_requested;
+static uint32_t s_apply_not_before_ms;
+static bool s_setup_autoclose;
+static bool s_setup_vpn_enabled;
+
+static uint32_t now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
 
 static bool factory_reset_takes_priority(void)
 {
@@ -231,20 +240,15 @@ void signet_net_schedule_factory_reset(uint32_t delay_ms)
     }
 }
 
-static void setup_timeout_cb(void *arg)
+void signet_net_request_config_apply(void)
 {
-    (void)arg;
-    if (factory_reset_takes_priority()) return;
-    s_active = false;
-    signet_captive_dns_stop();
-    signet_http_portal_stop();
-    signet_softap_stop();
-    if (factory_reset_takes_priority()) return;
-    esp_restart();
+    s_apply_not_before_ms = now_ms() + 250;
+    __atomic_store_n(&s_apply_requested, true, __ATOMIC_RELEASE);
 }
 
 esp_err_t signet_net_start_setup(const signet_config_t *existing, uint32_t timeout_ms)
 {
+    (void)timeout_ms;
     if (s_active) return ESP_OK;
     esp_err_t err = signet_softap_start(existing, NULL);
     if (err != ESP_OK) goto fail;
@@ -253,30 +257,26 @@ esp_err_t signet_net_start_setup(const signet_config_t *existing, uint32_t timeo
     err = signet_http_portal_start(existing);
     if (err != ESP_OK) goto fail;
 
-    const esp_timer_create_args_t args = {
-        .callback = setup_timeout_cb,
-        .name = "signet_setup_timeout",
-    };
-    err = esp_timer_create(&args, &s_timeout_timer);
-    if (err != ESP_OK) goto fail;
-    if (timeout_ms == 0) timeout_ms = CONFIG_SIGNET_SETUP_TIMEOUT_MS;
-    err = esp_timer_start_once(s_timeout_timer, (uint64_t)timeout_ms * 1000ULL);
-    if (err != ESP_OK) goto fail;
-
     s_active = true;
+    char cfg_err[48];
+    bool existing_valid = existing &&
+        signet_config_validate(existing, cfg_err, sizeof cfg_err) == SIGNET_CFG_OK;
+    /* Fresh/invalid configs and browser-login configs auto-close the AP once
+     * online; forced/recovery setup with a valid non-login config keeps the AP
+     * open until the user saves a new configuration. */
+    s_setup_autoclose = !existing_valid ||
+        (existing->vpn_enabled && existing->vpn_auth_key[0] == '\0');
+    s_setup_vpn_enabled = false;
+    __atomic_store_n(&s_apply_requested, false, __ATOMIC_RELEASE);
     signet_ui_set_system_state(SIGNET_STATE_SETUP);
     notify(SIGNET_STATE_SETUP);
     ESP_LOGI(TAG, "setup portal active at http://192.168.4.1");
 
-    /* Existing saved configuration with VPN enabled and no auth key wants
-     * browser login: fetch and display an AuthURL immediately while the AP
-     * and portal stay available. */
-    char cfg_err[32];
-    if (existing && signet_config_validate(existing, cfg_err, sizeof cfg_err) == SIGNET_CFG_OK &&
-        existing->vpn_enabled && existing->vpn_auth_key[0] == '\0') {
+    if (existing_valid) {
+        s_setup_vpn_enabled = existing->vpn_enabled;
         esp_err_t serr = signet_net_start_station(existing, 0);
         if (serr != ESP_OK) {
-            ESP_LOGW(TAG, "login probe start failed: %s", esp_err_to_name(serr));
+            ESP_LOGW(TAG, "setup station start failed: %s", esp_err_to_name(serr));
         }
     }
     return ESP_OK;
@@ -285,10 +285,6 @@ fail:
     signet_http_portal_stop();
     signet_captive_dns_stop();
     signet_softap_stop();
-    if (s_timeout_timer) {
-        esp_timer_delete(s_timeout_timer);
-        s_timeout_timer = NULL;
-    }
     return err;
 }
 
@@ -296,14 +292,77 @@ void signet_net_stop_setup(void)
 {
     if (!s_active) return;
     s_active = false;
-    if (s_timeout_timer) {
-        esp_timer_stop(s_timeout_timer);
-        esp_timer_delete(s_timeout_timer);
-        s_timeout_timer = NULL;
-    }
+    s_setup_autoclose = false;
+    s_setup_vpn_enabled = false;
+    __atomic_store_n(&s_apply_requested, false, __ATOMIC_RELEASE);
     signet_http_portal_stop();
     signet_captive_dns_stop();
     signet_softap_stop();
+}
+
+void signet_net_service_step(void)
+{
+    if (!s_active) return;
+    if (factory_reset_takes_priority() || s_setup_requested) return;
+    bool pending = __atomic_exchange_n(&s_apply_requested, false,
+                                       __ATOMIC_ACQ_REL);
+    if (pending && (int32_t)(now_ms() - s_apply_not_before_ms) < 0) {
+        /* A newer request arrived with a later not-before time; keep the
+         * pending flag latched so the next service step applies it. */
+        __atomic_store_n(&s_apply_requested, true, __ATOMIC_RELEASE);
+        pending = false;
+    }
+    if (pending) {
+        signet_config_t cfg;
+        char cfg_err[48];
+        esp_err_t err = signet_config_nvs_load(&cfg);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "live apply: config load failed: %s",
+                     esp_err_to_name(err));
+            return;
+        }
+        if (signet_config_validate(&cfg, cfg_err, sizeof cfg_err) != SIGNET_CFG_OK) {
+            ESP_LOGE(TAG, "live apply: invalid saved config: %s", cfg_err);
+            memset(&cfg, 0, sizeof cfg);
+            return;
+        }
+        signet_net_stop_station();
+        err = signet_softap_apply_ap_config(&cfg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "live apply: setup AP config failed: %s",
+                     esp_err_to_name(err));
+        }
+        err = signet_net_start_station(&cfg, 0);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "live apply: station start failed: %s",
+                     esp_err_to_name(err));
+        }
+        s_setup_vpn_enabled = cfg.vpn_enabled;
+        s_setup_autoclose = true;
+        signet_led_set_brightness_percent(cfg.led_brightness);
+        memset(&cfg, 0, sizeof cfg);
+    }
+
+    if (s_setup_autoclose) {
+        signet_net_status_t status;
+        signet_net_get_station_status(&status);
+        if (signet_net_logic_setup_ready(status.wifi, s_setup_vpn_enabled,
+                                         status.vpn)) {
+            esp_err_t derr = signet_softap_disable_ap();
+            if (derr == ESP_OK) {
+                s_active = false;
+                s_setup_autoclose = false;
+                s_setup_vpn_enabled = false;
+                __atomic_store_n(&s_apply_requested, false, __ATOMIC_RELEASE);
+                signet_http_portal_stop();
+                signet_captive_dns_stop();
+                signet_net_publish_status();
+            } else {
+                ESP_LOGW(TAG, "setup AP disable failed: %s; retrying",
+                         esp_err_to_name(derr));
+            }
+        }
+    }
 }
 
 bool signet_net_setup_active(void)

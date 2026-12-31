@@ -23,3 +23,6 @@ void signet_net_get_station_status(signet_net_status_t *out);
 bool signet_net_station_active(void);
 void signet_net_schedule_reboot(uint32_t delay_ms);
 void signet_net_notify_state(signet_state_id_t state);
+void signet_net_request_config_apply(void);
+void signet_net_service_step(void);
+void signet_net_publish_status(void);
