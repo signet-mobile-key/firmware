@@ -11,7 +11,10 @@ ACME HTTPS config UI for the node's MagicDNS name.
 > (PSRAM disabled in firmware). Display visuals/orientation, RF/range/thermal
 > and battery behaviour, full VPN tunnel/Headscale operation, ACME certificate
 > issuance, HTTPS serving, same-user filtering, a physical no-PSRAM board and
-> browser Web Serial flashing remain pending.
+> browser Web Serial flashing remain pending. The live setup WLAN/Tailscale
+> apply and AP-only handoff path is covered by host logic tests and source
+> audits only; it has not been validated on physical ESP32-S3 hardware (none is
+> attached in this environment).
 
 ## Repositories
 
@@ -29,7 +32,9 @@ do not require Rust/cargo or Swift.
 ## Requirements and toolchain
 
 - ESP32-S3 SuperMini assumed configuration: 4 MB flash, ~400 KB SRAM, no PSRAM,
-  dual OTA app slots (`partitions.csv`).
+  dual OTA app slots (`partitions.csv`). Live setup's concurrent station +
+  Tailscale onboarding relies on PSRAM-backed MicroLink buffers; see
+  [Provisioning and recovery](#provisioning-and-recovery).
 - ESP-IDF **v5.5.7** (pinned by `scripts/setup_esp_idf.sh` /
   `scripts/idf_env.sh`), CMake + Ninja.
 - First-time toolchain install:
@@ -137,9 +142,9 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
 - `test_cert_store.c` — preserved certificate NVS namespace/key preservation.
 - `test_portal_logic.c` — bounded JSON writer, canonical `X-Signet-Request: 1`
   request guard and Origin matching.
-- `test_net_logic.c` — state mapping, backoff, 60 s recovery, 10 min timeout,
-  3 s setup hold, 8 s setup-active factory-reset hold, setup SSID formatting
-  and tailnet source-address checks.
+- `test_net_logic.c` — state mapping, backoff, 60 s recovery, retained setup
+  timeout helper, setup readiness matrix, 3 s setup hold, 8 s setup-active
+  factory-reset hold, setup SSID formatting and tailnet source-address checks.
 - `test_console_ring.c` — serial console ring wrap/overwrite, incremental
   reads, dropped-byte counts, cap limits, large appends, cursor resync and
   uint32 cursor wrap.
@@ -157,20 +162,23 @@ Host test coverage (`host_tests/`, compiled with `-Wall -Wextra -Werror
   dual-stack/IPv6-only patches and both address families.
 - `check_net_source.py` — source audit that station Wi-Fi disables modem
   power save (`WIFI_PS_NONE`), SoftAP applies schema-5 AP settings with PMF,
+  setup config applies live without reboot scheduling, readiness gates AP-only
+  handoff, setup HTTPD caps sockets, cert/HTTPS start after setup closes,
   OTA success animation timing precedes reboot, and
   BOOT/factory-reset/normal-only portal wiring matches the design.
 - `check_settings_source.py` — schema-v5 runtime LED brightness and
   config-driven quiet-duration wiring audit.
 - `check_portal_ui.py` — portal markup/light-theme tokens, Device & display
   controls, fallback setup AP fields, write-only password handling,
-  normal-only confirmed factory-reset action and setup-only 8 s BOOT
-  instruction audit (compact settings payload, busy handling, canonical request
-  header, safe DOM APIs).
+  live setup apply/AP-close messaging, normal-only confirmed factory-reset
+  action and setup-only 8 s BOOT instruction audit (compact settings payload,
+  busy handling, canonical request header, safe DOM APIs).
 - `check_identity_source.py` — active shipped/API-facing source audit for
   retired identity wording while asserting preserved `mira_cfg`/`mira_cert`/
   `mira_net` storage identifiers and the config magic stay intact.
-- `check_api_docs.py` — OpenAPI 3.1 schema-5/`x-signet-guide` validation, UI
-  asset safety checks (self-hosted/no inline/no external), and embedded docs
+- `check_api_docs.py` — OpenAPI 3.1 schema-5/`x-signet-guide` validation
+  including live setup response examples and AP-close gating, UI asset safety
+  checks (self-hosted/no inline/no external), and embedded docs
   route/guard/JSON-404 assertions including normal-only factory reset.
 
 `scripts/fw_build.sh` runs `idf.py -C . build`, then
@@ -339,9 +347,10 @@ CONFIG_SIGNET_LED_ORDER_RGB=y
 Hardware check with a ThinkPad webcam: put the board's LED close to the
 webcam in moderate light and open the camera app (or `ffplay /dev/video0`).
 Power up with no saved config to see a white-blue boot pulse followed by slow
-blue setup breathing; hold BOOT for 3 s or save a Wi-Fi config and reboot to
-observe amber connecting then green READY/ONLINE; after the quiet grace period
-the LED should drop to the very dim slow blue-green breath and wake when a
+blue setup breathing; hold BOOT for 3 s or save a Wi-Fi config and let the
+setup AP close to observe amber connecting then green READY/ONLINE; after the
+quiet grace period the LED should drop to the very dim slow blue-green breath
+and wake when a
 YubiKey is attached; trigger an OTA or agent operation for cyan/magenta. If
 the LED is dark or colours look swapped, adjust GPIO, colour order, brightness
 or disable it — failures are non-fatal. The GPIO/order/presence assumptions
@@ -379,11 +388,16 @@ disabled/dimmed while quiet mode is off (its submitted value is preserved).
 `GET /api/config` returns public values plus `has_setup_ap_password`;
 `POST /api/config` accepts partial updates; invalid types or security modes,
 unsupported `schema_version`, or out-of-range values reject the update
-atomically without changing live configuration. Existing schema-1/2/3/4 NVS
-blobs migrate to schema 5 without erasing storage and keep Wi-Fi, VPN, HTTPS,
-hostname, and display fields while receiving the setup AP defaults. All
-state-changing portal and API requests require the canonical
-`X-Signet-Request: 1` header; no other request-guard header is accepted.
+atomically without changing live configuration. On the setup portal, saving
+applies live without rebooting: changed setup AP SSID/security/password fields
+take effect live (possibly briefly disconnecting setup clients), LED brightness
+applies immediately, and hostname/quiet timing are boot-read settings applied
+on the next reboot. Normal-portal saves still schedule the delayed reboot.
+Existing schema-1/2/3/4 NVS blobs migrate to schema 5 without erasing storage
+and keep Wi-Fi, VPN, HTTPS, hostname, and display fields while receiving the
+setup AP defaults. All state-changing portal and API requests require the
+canonical `X-Signet-Request: 1` header; no other request-guard header is
+accepted.
 
 ### Factory reset
 
@@ -412,25 +426,56 @@ state-changing portal and API requests require the canonical
   captive DNS + HTTP portal at `http://192.168.4.1`. The retained
   `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` Kconfig symbol documents the default only;
   it is not applied at runtime.
+- When a valid saved configuration already exists (for example forced or
+  recovery setup), the station also starts alongside the AP using that config
+  so Wi-Fi/Tailscale internet access is available while setup is active. That
+  forced/recovery session keeps the setup AP open for recovery or settings
+  changes until the user saves; fresh/invalid setups and browser-login setups
+  auto-close the AP once connectivity is ready. The setup HTTPD uses
+  `max_open_sockets = 3` to leave lwIP sockets for Tailscale, and certificate
+  ACME and normal HTTPS startup stay deferred until the setup AP closes.
 - Holding BOOT for 8 seconds while setup mode is active triggers the full-NVS
   factory reset described above; releasing earlier cancels the gesture.
-- Saving configuration with a pre-authentication key (or VPN disabled) reboots
-  into normal operation. In normal mode every save reboots; saving browser-login
-  mode sets the setup boot flag so the device reopens the local portal to show
-  the next login link. With VPN enabled and **no auth key** in setup mode, saving
-  starts an interactive browser-login probe: the setup AP and portal stay open, the
-  station connects alongside the AP (`WIFI_MODE_APSTA`), and the portal shows
-  the server's login link while polling `/api/status` every 2 s. After login
-  completes the device reboots into normal mode and closes the AP.
-- If nothing is saved (or browser login does not complete), setup times out
-  after `CONFIG_SIGNET_SETUP_TIMEOUT_MS` (default 600,000 ms), closes the AP and
-  reboots to resume retries. If a saved browser-login configuration is still
-  waiting after a reboot, hold BOOT for 3 s while running to reopen setup and
-  fetch a fresh login link.
-- Normal station retries indefinitely with backoff 1, 2, 4, 8, 15, 30 s. A
-  60 s continuous failure requests setup via an NVS boot flag and reboot. The
-  setup-time login probe does not trigger that recovery loop; setup's own
-  10-minute timeout applies.
+- Saving configuration on the setup portal applies live via a deferred
+  main-loop step without rebooting the device. It saves to NVS, restarts the
+  station alongside the AP, and returns `{"ok":true,"reboot":false}` (or
+  `{"ok":true,"reboot":false,"login":true}` for browser-login mode). The setup
+  AP and portal stay open until Wi-Fi is connected and either VPN is disabled
+  or Tailscale is connected; then only the AP closes in place
+  (`WIFI_MODE_STA`) and the station, VPN and Wi-Fi driver stay alive.
+  Certificate/ACME and HTTPS start after the AP closes. Changed setup AP
+  SSID/security/password fields are applied live only when they changed, which
+  may briefly disconnect setup clients so they reconnect with the new
+  SSID/password; station changes may briefly interrupt WLAN on the shared
+  radio. LED brightness applies live, while hostname and quiet timing are
+  boot-read settings that take effect on the next reboot.
+- With VPN enabled and **no auth key** in setup mode, saving starts an
+  interactive browser-login probe: the station connects alongside the AP
+  (`WIFI_MODE_APSTA`), the portal shows the server's login link while polling
+  `/api/status` every 2 s, and the setup AP stays open. After login completes,
+  the setup AP closes and Signet One switches to normal mode without rebooting.
+  If a saved browser-login configuration is still waiting after a reboot, hold
+  BOOT for 3 s while running to reopen setup and fetch a fresh login link.
+- Normal-portal saves are unchanged: every save acknowledges before an
+  approximately 800 ms delayed reboot, and browser-login mode sets the setup
+  boot flag so the device reopens the local portal to show the next login link.
+- Setup has no timeout restart: `CONFIG_SIGNET_SETUP_TIMEOUT_MS` is retained
+  only for compatibility and no longer closes the AP or reboots. While
+  credentials are retried or corrected, the setup AP remains available; BOOT
+  8 s factory reset, explicit reboot, and normal-mode OTA remain the recovery
+  and exit paths.
+- Normal station retries indefinitely with backoff 1, 2, 4, 8, 15, 30 s. In
+  normal operation a 60 s continuous Wi-Fi/VPN failure requests setup via an
+  NVS boot flag and reboots. That 60 s recovery request is suppressed while the
+  setup portal is active (including live station retries and the browser-login
+  probe), so setup stays reachable without a recovery reboot.
+- Resource note: live setup uses the staged concurrency of setup AP + setup
+  HTTP (3 sockets) + captive DNS + station + Tailscale; ACME/certificate and
+  HTTPS are not started until the AP closes, avoiding an
+  AP + HTTP + ACME + HTTPS peak. The current image relies on PSRAM for
+  MicroLink's PSRAM-backed buffers; do not treat no-PSRAM runtime as supported
+  for this concurrent onboarding mode. Physical ESP32-S3 validation of the live
+  handoff remains pending (no board is attached here).
 - **Never hold BOOT at power-up/reset:** on ESP32-S3 it is the ROM download
   strap. The BOOT watch task configures GPIO0 only after boot and only reacts
   to a 3 s hold while running.
@@ -713,7 +758,9 @@ setup requests must arrive on the setup AP at `192.168.4.1` from
 GET-only) return a JSON `404` (`{"error":"not found"}`) and never fall back to
 the main portal HTML. The docs
 routes are registered before `/api/*` and `/*`, and handler capacity is 24 on
-both portals. The API docs assets add no new device control endpoints; the
+both portals; the setup HTTPD caps `max_open_sockets` at 3 (HTTPS also uses 3)
+to leave lwIP sockets for Tailscale, and ACME/HTTPS start only after the setup
+AP closes. The API docs assets add no new device control endpoints; the
 underlying handlers and their behavior are unchanged. Browser interaction with
 the playground was static-checked (assets, wiring, headers, served content)
 rather than exercised in a live browser in this environment.
@@ -723,7 +770,8 @@ rather than exercised in a live browser in this environment.
 - `CONFIG_SIGNET_SETUP_AP_PASSPHRASE` — retained compatibility symbol
   documenting the default setup AP passphrase (`signetone-setup`); runtime use
   comes from schema-5 `setup_ap_password`.
-- `CONFIG_SIGNET_SETUP_TIMEOUT_MS` — automatic setup timeout (600000 ms).
+- `CONFIG_SIGNET_SETUP_TIMEOUT_MS` — retained compatibility symbol
+  (600000 ms); setup no longer times out, closes the AP, or reboots.
 - `CONFIG_SIGNET_VPN_ENABLED` — compile/advertise VPN support (default y).
 - `CONFIG_SIGNET_DEMO_ENABLED` — built-in UI demo sequence (default y).
 
@@ -784,13 +832,22 @@ Done in the browser-login follow-up: config/Kconfig validation and JSON
 `null` clearing are host-tested, the portal JS/HTML status flow is implemented,
 and the default ESP-IDF build succeeds with the login adapter.
 
+Done in the live setup WLAN/Tailscale follow-up: the setup readiness matrix,
+deferred live apply, AP-only handoff, staged certificate/HTTPS startup and setup
+HTTPD socket cap are covered by host logic tests and source audits; portal
+messaging and OpenAPI/README documentation are audited by
+`check_portal_ui.py` and `check_api_docs.py`. Firmware network validation on
+physical ESP32-S3 hardware is still required.
+
 Pending on physical hardware: display visuals/orientation/SPI pinout, captive
-portal UX in browsers/phones, BOOT GPIO0 hold, completing
-Headscale/Tailscale browser-login approval/auto-reboot flow, setup timeout,
-retry timing, IPv4-only/dual-stack/IPv6-only Tailscale/Headscale
-control+DERP+STUN+tunnel, direct IPv4 UDP paths, ACME DNS-01 issuance through
-Headscale/Tailscale `/machine/set-dns`, HTTPS config UI serving/restart after
-renewal, MagicDNS FQDN display, tailnet-only source blocking, same-user packet
-filtering (including tagged/unknown peers), measurement and limits documented
-above, physical no-PSRAM board heap/thermal behavior (PSRAM was present but disabled
-during tests), battery runtime, and browser Web Serial flashing. The firmware makes no claim that these have been tested.
+portal UX in browsers/phones, BOOT GPIO0 hold, live setup WLAN/Tailscale apply
+and AP-only handoff, completing Headscale/Tailscale browser-login
+approval/handoff flow, retry timing, IPv4-only/dual-stack/IPv6-only
+Tailscale/Headscale control+DERP+STUN+tunnel, direct IPv4 UDP paths, ACME
+DNS-01 issuance through Headscale/Tailscale `/machine/set-dns`, HTTPS config UI
+serving/restart after renewal, MagicDNS FQDN display, tailnet-only source
+blocking, same-user packet filtering (including tagged/unknown peers),
+measurement and limits documented above, physical no-PSRAM board heap/thermal
+behavior (PSRAM was present but disabled during tests; live concurrent
+onboarding relies on PSRAM), battery runtime, and browser Web Serial flashing.
+The firmware makes no claim that these have been tested.

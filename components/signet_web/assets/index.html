@@ -24,7 +24,7 @@
 
   <main class="wrap">
     <div id="banner" class="banner" role="status">Loading…</div>
-    <p id="setup-notice" class="notice">This setup access point uses your configured setup AP SSID, security, and password, or the public defaults until you configure them below. Only connect from a trusted place. The AP and page close after saving a pre-authentication configuration, after a browser login completes, or after 10 minutes without saving.</p>
+    <p id="setup-notice" class="notice">This setup access point uses your configured setup AP SSID, security, and password, or the public defaults until you configure them below. Only connect from a trusted place. Configuration applies live without rebooting the device. The setup access point and page close once Wi-Fi is connected and Tailscale is connected (or VPN is disabled), or after a browser login completes.</p>
 
     <section id="node-panel" class="card">
       <div class="panel-head">
@@ -62,7 +62,7 @@
           <h2>Setup access point</h2>
           <span class="eyebrow">Fallback</span>
         </div>
-        <p class="hint">Applied the next time the local setup access point starts. Supported security modes are WPA2-Personal, WPA2/WPA3 transition, and WPA3-Personal; open setup APs are not allowed.</p>
+        <p class="hint">Applied live without rebooting the device; saving changed AP settings may briefly disconnect setup clients so they reconnect with the new SSID/password. Supported security modes are WPA2-Personal, WPA2/WPA3 transition, and WPA3-Personal; open setup APs are not allowed.</p>
         <label for="setup_ap_ssid">Setup AP SSID <small>optional — blank uses automatic SIGNET-ONE-XXXX</small></label>
         <input id="setup_ap_ssid" name="setup_ap_ssid" maxlength="32" autocomplete="off" placeholder="Automatic (SIGNET-ONE-XXXX)">
         <label for="setup_ap_security">Setup AP security</label>
@@ -189,7 +189,7 @@
       <div class="actions">
         <button type="button" id="copy-login" class="secondary" disabled>Copy login link</button>
       </div>
-      <p class="hint">Open the link on a device with internet access. A device connected to the SIGNET-ONE setup access point may have no internet route. For Headscale, approve the Auth ID with <code>headscale auth register AUTH_ID USER</code>, or complete OIDC if configured. Signet One reboots into normal mode when login succeeds.</p>
+      <p class="hint">Open the AuthURL on an internet-connected device; clients of the setup access point may have no internet route. For Headscale, approve the Auth ID with <code>headscale auth register AUTH_ID USER</code>, or complete OIDC if configured. Signet One closes the setup access point and switches to normal mode when Wi-Fi and Tailscale are connected.</p>
     </section>
     <footer>Configuration is stored unencrypted in flash. The HTTPS certificate private key is also stored unencrypted in flash. Use a dedicated revocable auth key, or browser login to avoid storing a key.</footer>
   </main>

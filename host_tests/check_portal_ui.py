@@ -304,6 +304,7 @@ def check_html(html: str, errors: list[str]) -> None:
 
     check_setup_ap_html(html, errors)
     check_reset_html(html, errors)
+    check_live_setup_html(html, errors)
 
 
 def check_setup_ap_html(html: str, errors: list[str]) -> None:
@@ -380,6 +381,19 @@ def check_setup_ap_html(html: str, errors: list[str]) -> None:
                 )
 
     panel_lower = panel.lower()
+    if not re.search(r"\blive\b", panel_lower) or not re.search(
+        r"without\s+(?:a\s+)?reboot", panel_lower
+    ):
+        errors.append(
+            "setup AP panel hint must explain that changes apply live without rebooting"
+        )
+    if not re.search(r"briefly\s+disconnect", panel_lower) or not re.search(
+        r"reconnect", panel_lower
+    ):
+        errors.append(
+            "setup AP panel hint must warn that setup clients may briefly "
+            "disconnect and must reconnect"
+        )
     if "signet-one-xxxx" not in panel_lower:
         errors.append(
             "setup AP section must explain the automatic SIGNET-ONE-XXXX SSID"
@@ -401,6 +415,60 @@ def check_setup_ap_html(html: str, errors: list[str]) -> None:
     )
     if len(password_inputs) != 1:
         errors.append("setup AP section must contain exactly one password input")
+
+
+def check_live_setup_html(html: str, errors: list[str]) -> None:
+    notice = extract_element_block(html, "p", "setup-notice")
+    if notice is not None:
+        plain_notice = re.sub(r"<[^>]+>", " ", notice).lower()
+        if re.search(r"10[\s-]*minutes?|10-minute|timeout", plain_notice):
+            errors.append(
+                "setup-notice must not claim a 10-minute setup timeout closes the AP"
+            )
+        if not re.search(r"\blive\b", plain_notice) or not re.search(
+            r"without\s+(?:a\s+)?reboot", plain_notice
+        ):
+            errors.append(
+                "setup-notice must state that setup configuration applies live "
+                "without rebooting"
+            )
+        if not re.search(
+            r"(?:setup\s+(?:access\s+point|ap))[\s\S]{0,160}clos|"
+            r"clos[\s\S]{0,160}(?:setup\s+(?:access\s+point|ap))",
+            plain_notice,
+        ):
+            errors.append(
+                "setup-notice must explain when the setup access point closes"
+            )
+
+    login_panel = extract_element_block(html, "section", "login-panel")
+    if login_panel is None:
+        errors.append("index.html is missing the login-panel section")
+        return
+    login_text = re.sub(r"<[^>]+>", " ", login_panel).lower()
+    if "reboot" in login_text:
+        errors.append("login hint must not say browser login reboots Signet One")
+    if not re.search(
+        r"(?:closes?|closing)\s+the\s+setup\s+access\s+point", login_text
+    ):
+        errors.append(
+            "login hint must say Signet One closes the setup access point"
+        )
+    if not re.search(r"normal\s+mode", login_text):
+        errors.append("login hint must say Signet One switches to normal mode")
+    if not re.search(
+        r"wi-fi[\s\S]{0,120}tailscale[\s\S]{0,120}connect|"
+        r"tailscale[\s\S]{0,120}wi-fi[\s\S]{0,120}connect",
+        login_text,
+    ):
+        errors.append(
+            "login hint must say the setup AP closes after Wi-Fi and Tailscale connect"
+        )
+    if "internet" not in login_text or "no internet route" not in login_text:
+        errors.append(
+            "login hint must tell users to open the AuthURL on an "
+            "internet-connected device and note AP clients may have no internet route"
+        )
 
 
 def check_reset_html(html: str, errors: list[str]) -> None:
@@ -671,6 +739,7 @@ def check_js(js: str, errors: list[str]) -> None:
 
     check_setup_ap_js(js, errors)
     check_reset_js(js, errors)
+    check_live_setup_messaging_js(js, errors)
 
 
 def check_setup_ap_js(js: str, errors: list[str]) -> None:
@@ -865,6 +934,157 @@ def check_reset_js(js: str, errors: list[str]) -> None:
         errors.append(
             "portal.js must wire the factory-reset button to requestFactoryReset"
         )
+
+
+def check_live_setup_messaging_js(js: str, errors: list[str]) -> None:
+    submit_body = extract_callback_body(
+        js,
+        r"\$\(\s*[\"']form[\"']\s*\)\.addEventListener\s*\(\s*"
+        r"[\"']submit[\"']\s*,\s*async\s*\([^)]*\)\s*=>\s*\{",
+    )
+    if submit_body is None:
+        errors.append("portal.js must define the form submit handler")
+    else:
+        if not re.search(
+            r"normalMode\s*\?\s*[\"']Saved\. Signet One is rebooting\.[\"']",
+            submit_body,
+        ):
+            errors.append(
+                "portal.js must preserve the normal-mode reboot save message"
+            )
+        setup_save = re.search(
+            r"normalMode\s*\?\s*[\"']Saved\. Signet One is rebooting\.[\"']\s*"
+            r":\s*[\"']([^\"']+)[\"']",
+            submit_body,
+            re.S,
+        )
+        if setup_save is None:
+            errors.append(
+                "portal.js setup save path must pair the normal-mode reboot "
+                "message with a live-apply setup message"
+            )
+        else:
+            message = setup_save.group(1).lower()
+            if "rebooting" in message or "closing" in message:
+                errors.append(
+                    "portal.js setup non-login save must not say it is "
+                    "rebooting or closing the setup AP immediately"
+                )
+            if not re.search(r"stays\s+open\s+until", message):
+                errors.append(
+                    "portal.js setup save must say the setup AP stays open "
+                    "until connectivity is ready"
+                )
+            for term in ("connecting", "wi-fi", "tailscale"):
+                if term not in message:
+                    errors.append(
+                        f"portal.js setup save message must mention {term!r}"
+                    )
+
+        login_at = submit_body.find("if (data.login)")
+        setup_login_at = submit_body.find("} else if (data.setup_login)")
+        normal_else_at = submit_body.find("} else {", max(setup_login_at, 0))
+        if login_at < 0 or setup_login_at <= login_at:
+            errors.append(
+                "portal.js form submit handler must keep data.login and "
+                "data.setup_login branches"
+            )
+        else:
+            login_block = submit_body[login_at:setup_login_at]
+            login_lower = login_block.lower()
+            if "reboot" in login_lower:
+                errors.append(
+                    "portal.js setup browser-login save must not mention rebooting"
+                )
+            for term in ("wi-fi", "tailscale", "login link", "stays open"):
+                if term not in login_lower:
+                    errors.append(
+                        "portal.js setup browser-login save must mention "
+                        f"{term!r} and that the setup AP stays open"
+                    )
+            if setup_login_at >= 0 and normal_else_at > setup_login_at:
+                setup_login_block = submit_body[setup_login_at:normal_else_at]
+                if "rebooting into the local setup access point" not in (
+                    setup_login_block
+                ):
+                    errors.append(
+                        "portal.js must keep the normal-mode setup_login "
+                        "reboot messaging"
+                    )
+
+    if "rebooting and closing the setup access point" in js.lower():
+        errors.append(
+            "portal.js must not say a setup save is rebooting and closing the "
+            "setup access point"
+        )
+    if re.search(r"10[\s-]*minutes?|10-minute", js, re.IGNORECASE):
+        errors.append("portal.js must not mention a 10-minute setup timeout")
+
+    render_fn = extract_function(js, "renderStatus")
+    if render_fn is None:
+        errors.append("portal.js must define renderStatus()")
+    else:
+        expected_completion = (
+            "Login complete. Wi-Fi and Tailscale are connected; Signet One is "
+            "closing the setup access point and switching to normal mode."
+        )
+        if expected_completion not in js:
+            errors.append(
+                "portal.js login completion message must be: "
+                f"{expected_completion!r}"
+            )
+        completion = re.search(
+            r"Login complete[\s\S]{0,200}", js
+        )
+        if completion and "reboot" in completion.group(0).lower():
+            errors.append(
+                "portal.js login completion must not say the device is rebooting"
+            )
+
+    poll_fn = extract_function(js, "pollStatus")
+    if poll_fn is None:
+        errors.append("portal.js must define pollStatus()")
+    else:
+        catch_match = re.search(
+            r"catch\s*\([^)]*\)\s*\{([\s\S]*?)\}", poll_fn
+        )
+        if catch_match is None:
+            errors.append("portal.js pollStatus() must handle status poll errors")
+        else:
+            catch_block = catch_match.group(1)
+            if re.search(r"reboot", catch_block, re.IGNORECASE):
+                errors.append(
+                    "portal.js poll failure message must not claim setup AP "
+                    "closure means reboot"
+                )
+            message_match = re.search(
+                r"login-status[\"']\)\.textContent\s*=\s*[\"']([^\"']+)[\"']",
+                catch_block,
+            )
+            if message_match is None:
+                errors.append(
+                    "portal.js poll failure must update the login status text"
+                )
+            else:
+                message = message_match.group(1).lower()
+                if not re.search(r"waiting\s+for", message):
+                    errors.append(
+                        "portal.js poll failure must say it is waiting for the device"
+                    )
+                if not re.search(
+                    r"setup\s+access\s+point\s+(?:closes|will\s+close)\s+after"
+                    r"[\s\S]{0,60}wi-fi[\s\S]{0,60}tailscale[\s\S]{0,40}connect",
+                    message,
+                ):
+                    errors.append(
+                        "portal.js poll failure must say the setup AP closes "
+                        "after Wi-Fi and Tailscale connect"
+                    )
+                if not re.search(r"reconnect\s+to\s+wi-fi\s+if\s+it\s+closed", message):
+                    errors.append(
+                        "portal.js poll failure must tell users to reconnect to "
+                        "Wi-Fi if the setup AP closed"
+                    )
 
 
 def main() -> int:

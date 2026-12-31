@@ -303,8 +303,8 @@
         ],
         "operationId": "updateConfig",
         "summary": "Update configuration",
-        "description": "Apply a partial configuration update (schema version 5). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. setup_ap_ssid configures the setup SoftAP SSID (empty keeps the automatic SIGNET-ONE-XXXX name), setup_ap_security accepts only wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and setup_ap_password is write-only: blank or omitted preserves the stored password, a non-empty value must be 8-63 printable characters, and the password is never returned. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read. On the setup portal a login-mode update can return login true without rebooting; other updates return reboot true and schedule a restart after about 800 ms.",
-        "x-signet-confirm": "Applying configuration can restart or disconnect the device. On the normal portal the JSON response is sent before an approximately 800 ms delayed reboot; saving can also change Wi-Fi, VPN, HTTPS, hostname or tailnet-only availability and lock out the current connection.",
+        "description": "Apply a partial configuration update (schema version 5). Available on the setup portal (192.168.4.1, only from the 192.168.4.0/24 setup AP subnet) and on the normal portal over tailnet HTTPS, where web_tailnet_only can reject non-tailnet peers with 403. Mutating POSTs require X-Signet-Request: 1, an exact same-host Origin when the browser sends one, and Content-Type: application/json. Omitted fields keep their stored values. wifi_networks is priority ordered with 1..8 entries; a blank password or omitted identity preserves the stored secret for a matching SSID; open/OWE networks store no credentials (any supplied password or identity is discarded); PSK requires 8-63 characters; enterprise requires a printable identity and password. setup_ap_ssid configures the setup SoftAP SSID (empty keeps the automatic SIGNET-ONE-XXXX name), setup_ap_security accepts only wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and setup_ap_password is write-only: blank or omitted preserves the stored password, a non-empty value must be 8-63 printable characters, and the password is never returned. vpn_auth_key is write-only: null clears it, blank or omitted preserves it, and an empty stored key enables browser-login mode. On the setup portal a completed save uses live apply via a deferred main-loop step without rebooting the device: a login-mode update returns {\"ok\":true,\"reboot\":false,\"login\":true} and other updates return {\"ok\":true,\"reboot\":false}. The setup access point stays open until Wi-Fi is connected and (VPN disabled or Tailscale connected); it then closes only the access point in place while the station, VPN and Wi-Fi driver stay alive. Setup timeout no longer tears down or reboots setup; certificate/ACME and HTTPS startup are deferred until the setup access point closes, and the setup HTTPD uses max_open_sockets = 3 to leave lwIP sockets for Tailscale. The station starts with the existing valid config during forced/recovery setup, and setup AP settings are applied live only when changed (which may briefly disconnect setup clients). LED brightness applies live; hostname and quiet boot-read settings apply on the next reboot. On the normal portal a completed save is answered before an approximately 800 ms delayed restart (browser-login mode also sets setup_login), and the connection may drop before the response is read.",
+        "x-signet-confirm": "Applying configuration can disconnect the device. On the setup portal the update applies live without rebooting; changing setup AP or station settings can briefly disconnect the setup client, and the setup access point closes automatically only after Wi-Fi is connected and Tailscale is connected (or VPN is disabled). On the normal portal the JSON response is sent before an approximately 800 ms delayed reboot; saving can also change Wi-Fi, VPN, HTTPS, hostname or tailnet-only availability and lock out the current connection.",
         "requestBody": {
           "required": true,
           "description": "Partial configuration object in schema version 5. Secrets are write-only.",
@@ -347,15 +347,22 @@
         },
         "responses": {
           "200": {
-            "description": "Configuration saved. The reboot/login flags describe what the device will do next.",
+            "description": "Configuration saved. On the setup portal the update applies live with reboot false; the normal portal still schedules a delayed restart.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ConfigUpdateResult"
                 },
                 "examples": {
+                  "setup_live_apply": {
+                    "summary": "Setup portal applied configuration live without rebooting",
+                    "value": {
+                      "ok": true,
+                      "reboot": false
+                    }
+                  },
                   "setup_login": {
-                    "summary": "Setup portal started a browser-login station probe without rebooting",
+                    "summary": "Setup portal live-applied a browser-login configuration and started the login probe",
                     "value": {
                       "ok": true,
                       "reboot": false,
@@ -363,14 +370,7 @@
                     }
                   },
                   "normal_reboot": {
-                    "summary": "Normal portal saved configuration and scheduled a restart",
-                    "value": {
-                      "ok": true,
-                      "reboot": true
-                    }
-                  },
-                  "setup_immediate_reboot": {
-                    "summary": "Setup portal saved non-login configuration and scheduled a restart",
+                    "summary": "Normal portal saved configuration and scheduled a delayed restart",
                     "value": {
                       "ok": true,
                       "reboot": true
@@ -901,7 +901,7 @@
           },
           "login_probe": {
             "type": "boolean",
-            "description": "True while the setup portal station login probe is active."
+            "description": "True while a browser-login station probe is running on the setup portal: the station is active and the saved VPN configuration uses browser-login mode."
           },
           "login_url": {
             "type": "string",
@@ -1385,11 +1385,11 @@
           },
           "reboot": {
             "type": "boolean",
-            "description": "True when the device schedules a restart (normal portal always restarts after saving; setup portal restarts for non-login changes)."
+            "description": "True when the device schedules a restart. The normal portal always restarts after saving; the setup portal applies changes live without rebooting and returns false."
           },
           "login": {
             "type": "boolean",
-            "description": "Present and true when the setup portal started the browser-login station probe without rebooting."
+            "description": "Present and true when the setup portal live-applied a browser-login configuration and started the station login probe without rebooting."
           },
           "setup_login": {
             "type": "boolean",
@@ -1656,7 +1656,7 @@
           "POST /api/config accepts a partial ConfigUpdate object. Omitted fields keep their stored values, while schema_version (when present) must be 5. wifi_networks has 1..8 priority-ordered entries; each requires ssid (max 32) and security (open, owe, wpa2-psk, wpa3-psk, wpa2-enterprise or wpa3-enterprise), with optional password (max 64) and identity (max 64). A blank password or omitted identity preserves the previously saved secret for a matching SSID. Open/OWE entries store no credentials (any supplied credentials are discarded); PSK requires an 8-63 character password and no identity; enterprise requires a printable identity and printable non-empty password. setup_ap_ssid sets the setup SoftAP SSID (printable ASCII, max 32; empty keeps the automatic name), setup_ap_security accepts only wpa2-psk, wpa2-wpa3-psk or wpa3-psk (no open mode), and setup_ap_password is write-only and blank preserves the stored password; a non-empty password must be 8-63 printable characters and is never returned.",
           "The schema-5 display settings are led_brightness (integer percent 0..100, default 15; 0 turns LED output off), quiet_enabled (boolean, default true; false keeps the display on), and quiet_grace_seconds (integer seconds 5..86400, default 60; inactivity before display-only quiet mode while Wi-Fi/VPN/HTTPS stay online). The embedded portal exposes them in its Device & display section, disables/dims the grace input while quiet mode is off, and submits all three in POST /api/config. Invalid types or out-of-range values reject the update without mutating live configuration.",
           "vpn_auth_key is string-or-null: null clears the stored key, blank or omitted preserves it, and a non-empty value replaces it. An empty stored VPN auth key is valid and requests an interactive browser login URL. Hostname and vpn_hostname allow letters, digits and inner hyphens (max 32 and 64); vpn_control_url is empty or http(s) with max 128 characters.",
-          "On the normal portal a successful save returns ConfigUpdateResult {ok, reboot} and schedules a restart after about 800 ms; browser-login VPN configurations also return setup_login: true so the next boot keeps the setup portal available for the AuthURL. On the setup portal a login configuration can return {ok: true, reboot: false, login: true}; other setup updates return {ok: true, reboot: true}. The HTTP response is sent before rebooting, so clients should tolerate a disconnect. Use X-Signet-Request: 1, a same-host Origin header and Content-Type: application/json."
+          "On the setup portal a successful save returns ConfigUpdateResult {ok: true, reboot: false}; browser-login VPN configurations return {ok: true, reboot: false, login: true} and start the station login probe while the setup portal stays available. The update uses live apply via a deferred main-loop step without rebooting: the setup access point stays open until Wi-Fi is connected and (VPN disabled or Tailscale connected), then only the access point closes in place while the station, VPN and Wi-Fi driver stay alive. Configuration timeout no longer tears down or reboots setup (the retained timeout Kconfig symbol has no effect). Certificate/ACME and HTTPS startup are deferred until the setup access point closes; the setup HTTPD uses max_open_sockets = 3 to leave lwIP sockets for Tailscale. The station starts with the existing valid config during forced/recovery setup, setup AP settings are applied live only when changed (a change may briefly disconnect setup clients), LED brightness applies live, and hostname/quiet boot-read settings apply on the next reboot. On the normal portal a successful save still schedules an 800 ms delayed restart and returns {ok: true, reboot: true}; browser-login VPN configurations also return setup_login: true so the next boot keeps the setup portal available for the AuthURL. The HTTP response is sent before the normal-portal reboot, so clients should tolerate a disconnect. Use X-Signet-Request: 1, a same-host Origin header and Content-Type: application/json."
         ],
         "code": [
           {
@@ -1682,7 +1682,7 @@
           {
             "title": "Config update response examples",
             "language": "json",
-            "text": "[\n  {\n    \"scenario\": \"setup login\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": false,\n      \"login\": true\n    }\n  },\n  {\n    \"scenario\": \"normal reboot\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": true\n    }\n  },\n  {\n    \"scenario\": \"setup immediate reboot\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": true\n    }\n  }\n]"
+            "text": "[\n  {\n    \"scenario\": \"setup live apply\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": false\n    }\n  },\n  {\n    \"scenario\": \"setup login\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": false,\n      \"login\": true\n    }\n  },\n  {\n    \"scenario\": \"normal reboot\",\n    \"response\": {\n      \"ok\": true,\n      \"reboot\": true\n    }\n  }\n]"
           }
         ]
       },

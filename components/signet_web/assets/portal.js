@@ -418,7 +418,7 @@
     panel.hidden = false;
     if (vpn === 'connected' && (probe || loginVisible)) {
       setLoginLink('');
-      $('login-status').textContent = 'Login complete. Signet One is rebooting into normal mode and closing the setup access point.';
+      $('login-status').textContent = 'Login complete. Wi-Fi and Tailscale are connected; Signet One is closing the setup access point and switching to normal mode.';
       stopPolling();
       return;
     }
@@ -445,7 +445,7 @@
       applyStatus(status);
     } catch (err) {
       if (!$('login-panel').hidden) {
-        $('login-status').textContent = 'Waiting for Signet One… If the setup access point closed, the device is rebooting.';
+        $('login-status').textContent = 'Waiting for Signet One… The setup access point closes after Wi-Fi and Tailscale connect; reconnect to Wi-Fi if it closed.';
       }
     } finally {
       pollInFlight = false;
@@ -738,8 +738,8 @@
         loginVisible = true;
         $('login-panel').hidden = false;
         setLoginLink('');
-        $('login-status').textContent = 'Saved. Connecting to Wi-Fi and requesting a login link…';
-        say('Saved. Browser login in progress; keep the setup access point available.', 'ok');
+        $('login-status').textContent = 'Saved. Connecting to Wi-Fi and requesting a login link; the setup access point stays open until Wi-Fi and Tailscale are connected…';
+        say('Saved. Connecting to Wi-Fi and requesting a login link; the setup access point stays open until Wi-Fi and Tailscale are connected.', 'ok');
         startPolling();
       } else if (data.setup_login) {
         loginVisible = false;
@@ -748,7 +748,7 @@
       } else {
         loginVisible = false;
         stopPolling();
-        say(normalMode ? 'Saved. Signet One is rebooting.' : 'Saved. Signet One is rebooting and closing the setup access point.', 'ok');
+        say(normalMode ? 'Saved. Signet One is rebooting.' : 'Saved. Connecting to Wi-Fi and Tailscale when enabled; the setup access point stays open until Wi-Fi is connected and Tailscale is connected or disabled.', 'ok');
       }
     } catch (err) {
       say(err.message || 'Save failed.', 'error');

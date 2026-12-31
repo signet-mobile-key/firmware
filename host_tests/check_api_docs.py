@@ -82,6 +82,18 @@ REQUIRED_GUIDE_TERMS = [
     "409",
     "device_web.py",
     "192.168.4.1",
+    "deferred main-loop",
+    "without rebooting",
+    "setup access point stays open until",
+    "vpn disabled",
+    "tailscale connected",
+    "no longer tears down",
+    "certificate/acme and https",
+    "max_open_sockets = 3",
+    "forced/recovery",
+    "live only when changed",
+    "next reboot",
+    "800 ms delayed restart",
 ]
 
 SETUP_AP_SECURITY_MODES = [
@@ -580,6 +592,31 @@ def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
                         f"{label}.example must not include has_setup_ap_password"
                     )
 
+    update_result = schemas.get("ConfigUpdateResult")
+    update_label = "components.schemas.ConfigUpdateResult"
+    if not isinstance(update_result, dict):
+        errors.append(f"{update_label} is missing")
+    else:
+        properties = update_result.get("properties")
+        reboot_prop = (
+            properties.get("reboot") if isinstance(properties, dict) else None
+        )
+        reboot_desc = (
+            str(reboot_prop.get("description", "")).lower()
+            if isinstance(reboot_prop, dict)
+            else ""
+        )
+        if "normal portal" not in reboot_desc or "setup portal" not in reboot_desc:
+            errors.append(
+                f"{update_label}.reboot must document normal portal restart "
+                "and setup portal live-apply behavior"
+            )
+        if "without rebooting" not in reboot_desc:
+            errors.append(
+                f"{update_label}.reboot must state that the setup portal "
+                "applies live without rebooting"
+            )
+
     result = schemas.get("FactoryResetResult")
     result_label = "components.schemas.FactoryResetResult"
     if not isinstance(result, dict):
@@ -630,6 +667,182 @@ def check_config_schemas(spec: dict[str, Any], errors: list[str]) -> None:
             errors.append(f"{confirm_label}.required must include 'confirm'")
 
     check_config_example(spec, "spec", errors)
+
+
+def check_live_setup_config_docs(spec: dict[str, Any], errors: list[str]) -> None:
+    paths = spec.get("paths")
+    item = paths.get("/api/config") if isinstance(paths, dict) else None
+    post = item.get("post") if isinstance(item, dict) else None
+    if not isinstance(post, dict):
+        return
+    label = "POST /api/config"
+    description = str(post.get("description", ""))
+    lower_desc = description.lower()
+    for phrase in (
+        "deferred main-loop",
+        "live apply",
+        "without rebooting",
+        "setup access point stays open until",
+        "vpn disabled",
+        "tailscale connected",
+        "no longer tears down",
+        "certificate/acme and https",
+        "deferred until the setup access point closes",
+        "max_open_sockets = 3",
+        "forced/recovery",
+        "live only when changed",
+        "next reboot",
+        "800 ms delayed restart",
+    ):
+        if phrase not in lower_desc:
+            errors.append(
+                f"{label}: description must document live setup detail {phrase!r}"
+            )
+    if not re.search(
+        r"wi-fi\s+is\s+connected\s+and\s+(?:\(?\s*)?vpn\s+disabled\s+or\s+"
+        r"tailscale\s+connected",
+        lower_desc,
+    ):
+        errors.append(
+            f"{label}: description must state the setup AP closes only after "
+            "Wi-Fi is connected and VPN is disabled or Tailscale is connected"
+        )
+
+    responses = post.get("responses")
+    ok_response = responses.get("200") if isinstance(responses, dict) else None
+    content = ok_response.get("content") if isinstance(ok_response, dict) else None
+    json_content = (
+        content.get("application/json") if isinstance(content, dict) else None
+    )
+    examples = (
+        json_content.get("examples") if isinstance(json_content, dict) else None
+    )
+    if not isinstance(examples, dict) or not examples:
+        errors.append(
+            f"{label}: 200 response must define application/json examples"
+        )
+        return
+    setup_live = {"ok": True, "reboot": False}
+    setup_login = {"ok": True, "reboot": False, "login": True}
+    normal_reboot = {"ok": True, "reboot": True}
+    found_setup_live = False
+    found_setup_login = False
+    found_normal_reboot = False
+    for key, example in examples.items():
+        if not isinstance(example, dict):
+            continue
+        value = example.get("value")
+        summary = str(example.get("summary", "")).lower()
+        if value == setup_live and "setup" in summary and (
+            "live" in summary or "without reboot" in summary
+        ):
+            found_setup_live = True
+        if value == setup_login and "setup" in summary:
+            found_setup_login = True
+        if value == normal_reboot and "normal" in summary:
+            found_normal_reboot = True
+        if value == normal_reboot and "setup" in summary:
+            errors.append(
+                f"{label}: example {key!r} documents stale setup reboot behavior"
+            )
+    if not found_setup_live:
+        errors.append(
+            f"{label}: examples must include setup live-apply response "
+            '{"ok": true, "reboot": false}'
+        )
+    if not found_setup_login:
+        errors.append(
+            f"{label}: examples must include setup login response "
+            '{"ok": true, "reboot": false, "login": true}'
+        )
+    if not found_normal_reboot:
+        errors.append(
+            f"{label}: examples must keep the normal-portal reboot response "
+            '{"ok": true, "reboot": true}'
+        )
+
+
+def check_config_response_guide_examples(
+    spec: dict[str, Any], errors: list[str]
+) -> None:
+    guide = spec.get("x-signet-guide")
+    sections = guide.get("sections") if isinstance(guide, dict) else None
+    if not isinstance(sections, list):
+        return
+    found = False
+    for section in sections:
+        if not isinstance(section, dict):
+            continue
+        code = section.get("code")
+        if not isinstance(code, list):
+            continue
+        for entry in code:
+            if not isinstance(entry, dict):
+                continue
+            if "config update response examples" not in str(
+                entry.get("title", "")
+            ).lower():
+                continue
+            found = True
+            try:
+                parsed = json.loads(str(entry.get("text", "")))
+            except (TypeError, ValueError) as exc:
+                errors.append(
+                    "x-signet-guide config update response examples: invalid JSON: "
+                    f"{exc}"
+                )
+                continue
+            if not isinstance(parsed, list):
+                errors.append(
+                    "x-signet-guide config update response examples must be a list"
+                )
+                continue
+            responses = []
+            for item in parsed:
+                if isinstance(item, dict) and isinstance(item.get("response"), dict):
+                    scenario = str(item.get("scenario", "")).lower()
+                    responses.append((scenario, item["response"]))
+            if not any(
+                response == {"ok": True, "reboot": False}
+                and "setup" in scenario
+                and ("live" in scenario or "without reboot" in scenario)
+                for scenario, response in responses
+            ):
+                errors.append(
+                    "x-signet-guide config update response examples must include "
+                    "setup live apply {\"ok\": true, \"reboot\": false}"
+                )
+            if not any(
+                response == {"ok": True, "reboot": False, "login": True}
+                and "setup" in scenario
+                for scenario, response in responses
+            ):
+                errors.append(
+                    "x-signet-guide config update response examples must include "
+                    "setup login response"
+                )
+            if not any(
+                response == {"ok": True, "reboot": True}
+                and "normal" in scenario
+                for scenario, response in responses
+            ):
+                errors.append(
+                    "x-signet-guide config update response examples must keep "
+                    "normal reboot response"
+                )
+            if any(
+                response == {"ok": True, "reboot": True} and "setup" in scenario
+                for scenario, response in responses
+            ):
+                errors.append(
+                    "x-signet-guide config update response examples must not "
+                    "document setup reboot behavior"
+                )
+    if not found:
+        errors.append(
+            "x-signet-guide must include a 'Config update response examples' "
+            "JSON code block"
+        )
 
 
 def collect_strings(node: Any, out: list[str]) -> None:
@@ -1402,9 +1615,11 @@ def main() -> int:
     errors: list[str] = []
     tag_names = check_structure(spec, errors)
     check_operations(spec, tag_names, errors)
+    check_live_setup_config_docs(spec, errors)
     check_config_schemas(spec, errors)
     check_refs(spec, errors)
     check_guide(spec, errors)
+    check_config_response_guide_examples(spec, errors)
     check_rejected_identity_wording(errors)
     check_ui(errors)
     check_wiring(errors)
