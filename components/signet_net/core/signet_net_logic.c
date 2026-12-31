@@ -49,6 +49,18 @@ uint32_t signet_net_logic_backoff_ms(unsigned attempt)
     return schedule[attempt];
 }
 
+bool signet_net_logic_setup_ready(signet_wifi_phase_t wifi, bool vpn_enabled,
+                                  signet_vpn_phase_t vpn)
+{
+    if (wifi != SIGNET_WIFI_CONNECTED) {
+        return false;
+    }
+    if (vpn_enabled) {
+        return vpn == SIGNET_VPN_CONNECTED;
+    }
+    return vpn == SIGNET_VPN_DISABLED;
+}
+
 void signet_recovery_init(signet_recovery_t *r, uint32_t now_ms)
 {
     r->fail_since_ms = now_ms;

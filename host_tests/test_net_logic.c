@@ -221,6 +221,24 @@ static void test_tailnet_addresses(void)
     CHECK(!signet_net_is_tailnet_v6(NULL));
 }
 
+static void test_setup_ready_matrix(void)
+{
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_IDLE, false, SIGNET_VPN_DISABLED));
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTING, false, SIGNET_VPN_DISABLED));
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_ERROR, false, SIGNET_VPN_DISABLED));
+    CHECK(signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTED, false, SIGNET_VPN_DISABLED));
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTED, false, SIGNET_VPN_CONNECTED));
+
+    const signet_vpn_phase_t not_ready[] = {
+        SIGNET_VPN_DISABLED, SIGNET_VPN_CONNECTING, SIGNET_VPN_NEEDS_LOGIN, SIGNET_VPN_ERROR
+    };
+    for (size_t i = 0; i < sizeof not_ready / sizeof not_ready[0]; i++)
+        CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTED, true, not_ready[i]));
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTING, true, SIGNET_VPN_CONNECTED));
+    CHECK(!signet_net_logic_setup_ready(SIGNET_WIFI_ERROR, true, SIGNET_VPN_CONNECTED));
+    CHECK(signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTED, true, SIGNET_VPN_CONNECTED));
+}
+
 static void test_factory_reset_retry_gate(void)
 {
     signet_factory_reset_retry_t r;
@@ -253,6 +271,7 @@ int main(void)
     test_setup_decision_and_ssid();
     test_resolve_setup_ssid();
     test_tailnet_addresses();
+    test_setup_ready_matrix();
     test_factory_reset_retry_gate();
     printf("test_net_logic: all tests passed\n");
     return 0;

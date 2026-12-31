@@ -20,6 +20,8 @@ typedef struct {
 
 signet_state_id_t signet_net_logic_map_state(const signet_net_status_t *s);
 uint32_t signet_net_logic_backoff_ms(unsigned attempt);
+bool signet_net_logic_setup_ready(signet_wifi_phase_t wifi, bool vpn_enabled,
+                                  signet_vpn_phase_t vpn);
 
 typedef struct {
     uint32_t fail_since_ms;
