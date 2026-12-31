@@ -106,10 +106,6 @@ static void vpn_state_changed(signet_vpn_state_t state, const char *error, void 
     switch (state) {
     case SIGNET_VPN_CONNECTED:
         set_vpn_phase(SIGNET_VPN_CONNECTED);
-        if (signet_net_setup_active()) {
-            ESP_LOGI(TAG, "browser login completed; rebooting into normal mode");
-            signet_net_schedule_reboot(3000);
-        }
         break;
     case SIGNET_VPN_NEEDS_LOGIN:
         set_vpn_phase(SIGNET_VPN_NEEDS_LOGIN);
@@ -306,6 +302,9 @@ static void station_task(void *arg)
     bool owns_sta_netif = true;
     uint32_t https_gen = 0;
     bool https_fail_reported = false;
+#if CONFIG_SIGNET_VPN_ENABLED
+    bool cert_started = false;
+#endif
 
     set_wifi_phase(SIGNET_WIFI_IDLE);
     set_vpn_phase(s_cfg.vpn_enabled ? SIGNET_VPN_CONNECTING : SIGNET_VPN_DISABLED);
@@ -377,14 +376,19 @@ static void station_task(void *arg)
 #if CONFIG_SIGNET_VPN_ENABLED
     if (!setup_coexist && s_cfg.vpn_enabled && s_cfg.web_https) {
         signet_cert_start(true);
+        cert_started = true;
     }
 #endif
 
     /* Wait for STA_START before the first connect, then start reconnecting.
-     * In APSTA coexistence STA_START may have already fired. */
-    EventBits_t bits = xEventGroupWaitBits(
-        s_events, WIFI_BIT_START | WIFI_BIT_STOP, pdTRUE, pdFALSE,
-        pdMS_TO_TICKS(1000));
+     * Setup coexistence shares an already-started driver/AP, so the one-shot
+     * STA_START notification may belong to the setup owner. */
+    EventBits_t bits = xEventGroupGetBits(s_events);
+    if (!setup_coexist) {
+        bits = xEventGroupWaitBits(
+            s_events, WIFI_BIT_START | WIFI_BIT_STOP, pdTRUE, pdFALSE,
+            pdMS_TO_TICKS(1000));
+    }
     if (bits & WIFI_BIT_STOP) goto done;
 
     set_wifi_phase(SIGNET_WIFI_CONNECTING);
@@ -404,6 +408,14 @@ static void station_task(void *arg)
                                    pdTRUE, pdFALSE, pdMS_TO_TICKS(1000));
         uint32_t now = now_ms();
         if (bits & WIFI_BIT_STOP) break;
+
+#if CONFIG_SIGNET_VPN_ENABLED
+        if (!cert_started && !signet_net_setup_active() &&
+            s_cfg.vpn_enabled && s_cfg.web_https) {
+            signet_cert_start(true);
+            cert_started = true;
+        }
+#endif
 
         if (bits & WIFI_BIT_GOT_IP) {
             connected = true;
@@ -630,6 +642,11 @@ esp_err_t signet_net_start_station(const signet_config_t *cfg, uint32_t start_ms
         return ESP_ERR_NO_MEM;
     }
     return ESP_OK;
+}
+
+void signet_net_publish_status(void)
+{
+    publish_status();
 }
 
 void signet_net_get_station_status(signet_net_status_t *out)

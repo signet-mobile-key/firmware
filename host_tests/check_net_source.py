@@ -1104,6 +1104,104 @@ def check_live_setup_lifecycle(
     return errors
 
 
+def check_wifi_sta_live_transitions(
+    wifi_sta: str,
+    net_service: str,
+    net_header: str,
+) -> list[str]:
+    errors: list[str] = []
+
+    vpn_cb = function_body(wifi_sta, "vpn_state_changed")
+    if vpn_cb is None:
+        errors.append("wifi_sta.c must define vpn_state_changed")
+    else:
+        connected_case = case_body(vpn_cb, "SIGNET_VPN_CONNECTED")
+        if connected_case is None:
+            errors.append("vpn_state_changed must handle SIGNET_VPN_CONNECTED")
+        else:
+            if not re.search(
+                r"\bset_vpn_phase\s*\(\s*SIGNET_VPN_CONNECTED\s*\)",
+                connected_case,
+            ):
+                errors.append(
+                    "vpn_state_changed must set the CONNECTED VPN phase"
+                )
+            if re.search(
+                r"\bsignet_net_schedule_reboot\s*\(", connected_case
+            ):
+                errors.append(
+                    "vpn_state_changed must not schedule a setup reboot when "
+                    "VPN connects while setup is active"
+                )
+
+    station = function_body(wifi_sta, "station_task")
+    if station is None:
+        errors.append("wifi_sta.c must define station_task")
+    else:
+        guarded_start_wait = re.search(
+            r"if\s*\(\s*!\s*setup_coexist\s*\)\s*\{[^{}]*?"
+            r"\bxEventGroupWaitBits\s*\([^;]*\bWIFI_BIT_START\b",
+            station,
+            flags=re.S,
+        )
+        start_waits = re.findall(
+            r"xEventGroupWaitBits\s*\([^;]*\bWIFI_BIT_START\b",
+            station,
+            flags=re.S,
+        )
+        if guarded_start_wait is None or len(start_waits) != 1:
+            errors.append(
+                "station_task must skip the one-shot STA_START wait when "
+                "setup coexistence owns the shared Wi-Fi driver"
+            )
+
+        cert_live = re.search(
+            r"if\s*\(\s*!\s*cert_started\s*&&\s*"
+            r"!\s*signet_net_setup_active\s*\(\s*\)\s*&&\s*"
+            r"s_cfg\.vpn_enabled\s*&&\s*s_cfg\.web_https\s*\)\s*\{"
+            r"[^{}]*?\bsignet_cert_start\s*\(\s*true\s*\)"
+            r"[^{}]*?\bcert_started\s*=\s*true\s*;",
+            station,
+            flags=re.S,
+        )
+        if cert_live is None:
+            errors.append(
+                "station_task must start signet_cert_start(true) once after "
+                "setup becomes inactive when VPN and web_https are enabled"
+            )
+
+    wrapper = function_body(wifi_sta, "signet_net_publish_status")
+    if wrapper is None:
+        errors.append("wifi_sta.c must define signet_net_publish_status")
+    elif not re.search(r"\bpublish_status\s*\(\s*\)\s*;", wrapper):
+        errors.append(
+            "signet_net_publish_status must call publish_status()"
+        )
+    if not re.search(
+        r"\bvoid\s+signet_net_publish_status\s*\(\s*void\s*\)\s*;",
+        net_header,
+    ):
+        errors.append(
+            "net_internal.h must declare void signet_net_publish_status(void)"
+        )
+    service = function_body(net_service, "signet_net_service_step")
+    if service is None:
+        errors.append("net_service.c must define signet_net_service_step")
+    else:
+        active_clear = re.search(r"\bs_active\s*=\s*false\s*;", service)
+        publish = re.search(r"\bsignet_net_publish_status\s*\(\s*\)", service)
+        if (
+            active_clear is None
+            or publish is None
+            or publish.start() < active_clear.start()
+        ):
+            errors.append(
+                "signet_net_service_step must call signet_net_publish_status "
+                "after clearing s_active for setup handoff UI/state refresh"
+            )
+    return errors
+
+
 def main() -> int:
     errors: list[str] = []
     text = strip_c_comments(WIFI_SOURCE.read_text(encoding="utf-8"))
@@ -1148,6 +1246,13 @@ def main() -> int:
             strip_c_comments(NET_PUBLIC_HEADER.read_text(encoding="utf-8")),
             strip_c_comments(NET_CMAKE.read_text(encoding="utf-8")),
             strip_c_comments(APP_MAIN_SOURCE.read_text(encoding="utf-8")),
+        )
+    )
+    errors.extend(
+        check_wifi_sta_live_transitions(
+            text,
+            strip_c_comments(NET_SERVICE_SOURCE.read_text(encoding="utf-8")),
+            strip_c_comments(NET_INTERNAL_HEADER.read_text(encoding="utf-8")),
         )
     )
     portal_text = strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
