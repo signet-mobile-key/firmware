@@ -14,8 +14,9 @@ menu "Signet One network"
         int "Setup mode idle timeout (milliseconds)"
         default 600000
         help
-            Setup mode closes the access point and reboots after this period
-            without saving a configuration.
+            Retained for compatibility. Setup no longer tears down the access
+            point or reboots on a timeout; the setup portal stays available
+            until Wi-Fi (and Tailscale, when enabled) connectivity is ready.
 
     config SIGNET_VPN_ENABLED
         bool "Enable Tailscale/Headscale VPN support"
