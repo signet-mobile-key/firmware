@@ -115,6 +115,99 @@ def function_body(text: str, name: str) -> str | None:
     return None
 
 
+def check_softap_live_handoff(softap_text: str) -> list[str]:
+    errors: list[str] = []
+
+    disable = function_body(softap_text, "signet_softap_disable_ap")
+    if disable is None:
+        errors.append("softap.c must define signet_softap_disable_ap")
+    else:
+        if not re.search(
+            r"\besp_wifi_set_mode\s*\(\s*WIFI_MODE_STA\s*\)", disable
+        ):
+            errors.append(
+                "signet_softap_disable_ap must call "
+                "esp_wifi_set_mode(WIFI_MODE_STA)"
+            )
+        if re.search(r"\b(esp_wifi_stop|esp_wifi_deinit)\s*\(", disable):
+            errors.append(
+                "signet_softap_disable_ap must not stop or deinit the Wi-Fi "
+                "driver"
+            )
+
+    apply_ap = function_body(softap_text, "signet_softap_apply_ap_config")
+    if apply_ap is None:
+        errors.append("softap.c must define signet_softap_apply_ap_config")
+    else:
+        set_config = re.search(
+            r"\besp_wifi_set_config\s*\(\s*WIFI_IF_AP\s*,", apply_ap
+        )
+        if set_config is None:
+            errors.append(
+                "signet_softap_apply_ap_config must call "
+                "esp_wifi_set_config(WIFI_IF_AP, ...)"
+            )
+        else:
+            before = apply_ap[: set_config.start()]
+            for field_name in (
+                "setup_ap_ssid",
+                "setup_ap_password",
+                "setup_ap_security",
+            ):
+                compared = re.search(
+                    rf"\b(?:strcmp|strncmp|memcmp)\s*\([^)]*\b"
+                    rf"{field_name}\b|\b{field_name}\b[^;{{}}]*!=",
+                    before,
+                )
+                if compared is None:
+                    errors.append(
+                        "signet_softap_apply_ap_config must compare applied "
+                        f"{field_name} before esp_wifi_set_config"
+                    )
+        if re.search(
+            r"\b(esp_wifi_set_mode|esp_wifi_stop|esp_wifi_deinit)\s*\(",
+            apply_ap,
+        ):
+            errors.append(
+                "signet_softap_apply_ap_config must not disable the AP or "
+                "stop the driver"
+            )
+
+    stop = function_body(softap_text, "signet_softap_stop")
+    if stop is None:
+        errors.append("softap.c must define signet_softap_stop")
+    else:
+        if re.search(
+            r"if\s*\(\s*!\s*s_ap_started\s*\)\s*return\s+ESP_OK\s*;", stop
+        ):
+            errors.append(
+                "signet_softap_stop must not skip cleanup when the AP was "
+                "already disabled"
+            )
+        ready_block = re.search(
+            r"if\s*\(\s*s_wifi_ready\s*\)\s*\{([^{}]*)\}",
+            stop,
+            flags=re.S,
+        )
+        if ready_block is None:
+            errors.append(
+                "signet_softap_stop must clean up the driver when "
+                "s_wifi_ready is true"
+            )
+        else:
+            for call in ("esp_wifi_stop", "esp_wifi_deinit"):
+                if not re.search(rf"\b{call}\s*\(", ready_block.group(1)):
+                    errors.append(
+                        f"signet_softap_stop must call {call} when "
+                        "s_wifi_ready is true"
+                    )
+        if not re.search(r"\bs_wifi_ready\s*=\s*false\s*;", stop):
+            errors.append(
+                "signet_softap_stop must clear s_wifi_ready"
+            )
+    return errors
+
+
 def check_factory_reset(
     logic_header: str,
     logic_source: str,
@@ -769,6 +862,7 @@ def main() -> int:
     softap_text = strip_c_comments(SOFTAP_SOURCE.read_text(encoding="utf-8"))
     kconfig = NET_KCONFIG.read_text(encoding="utf-8")
     errors.extend(check_softap(softap_text, kconfig))
+    errors.extend(check_softap_live_handoff(softap_text))
     errors.extend(
         check_factory_reset(
             strip_c_comments(NET_LOGIC_HEADER.read_text(encoding="utf-8")),

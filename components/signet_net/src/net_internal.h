@@ -8,6 +8,8 @@
 #include "signet_net_logic.h"
 
 esp_err_t signet_softap_start(const signet_config_t *existing, const char **ssid_out);
+esp_err_t signet_softap_apply_ap_config(const signet_config_t *cfg);
+esp_err_t signet_softap_disable_ap(void);
 esp_err_t signet_softap_stop(void);
 esp_err_t signet_captive_dns_start(void);
 void signet_captive_dns_stop(void);
