@@ -52,7 +52,13 @@ audits; keep logic testable off-device.
   test the standalone repository first, then commit the updated submodule
   pointer in a separate coordinated firmware change.
 - Update `dependencies.lock` only intentionally when the component manifest or
-  dependencies change; ensure CI/release checkouts keep `submodules: recursive`.
+  dependencies change; ensure CI/release checkouts initialize the submodule
+  with non-shallow `git submodule update --init --recursive` (`submodules:
+  false` in actions/checkout). The firmware repo is SHA-256 while the public
+  fork is SHA-1; shallow submodule fetches fail with "couldn't find remote
+  ref". Pin commits from the fork's `signet-component` branch, not `main`.
+- Initialize locally with `git submodule update --init --recursive` (never
+  `--depth`).
 
 ## Git conventions
 

@@ -23,7 +23,14 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          submodules: recursive
+          # Initialize the submodule explicitly below. The firmware repo is
+          # SHA-256 while microlink_v6 is a SHA-1 fork; a shallow submodule
+          # fetch sends the zero-padded gitlink OID to the SHA-1 remote and
+          # fails with "couldn't find remote ref".
+          submodules: false
+
+      - name: Initialize MicroLink submodule
+        run: git submodule update --init --recursive
 
       - name: Set up Python
         uses: actions/setup-python@v7

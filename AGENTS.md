@@ -103,7 +103,10 @@ commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
   (`host_tests/check_v6_source.py`) and submodule include paths. Initialize the
   submodule with `git submodule update --init --recursive` after cloning or
   pulling a pointer update; do not edit files inside `components/microlink_v6`
-  from a firmware commit.
+  from a firmware commit. The firmware repo is SHA-256 and the public
+  `microlink_v6` fork is SHA-1, so never use shallow/`--depth` submodule
+  fetching (it passes the zero-padded gitlink OID to the SHA-1 remote and
+  fails); point the gitlink at `signet-component`, not `main`.
 - Security posture is intentionally documented: NVS encryption enabled;
   flash encryption/Secure Boot/signed images remain open product decisions. Do
   not overclaim physical hardware tests or hardening.
@@ -131,8 +134,9 @@ commit `scripts/idf_env.sh` if it contains machine-local paths, `build/`,
 - Publishing uses built-in `GITHUB_TOKEN` (`contents: write`); no external
   secret/token. Website and companion download public release assets directly.
   Bump website `config/releases.json` + contract tests when the tag changes.
-- CI uses `actions/checkout@v6` with `submodules: recursive`,
-  `actions/setup-python@v5`, read-only default permissions; Dependabot covers
+- CI uses `actions/checkout@v7` with `submodules: false` followed by an
+  explicit non-shallow `git submodule update --init --recursive`,
+  `actions/setup-python@v7`, read-only default permissions; Dependabot covers
   Actions and Python requirements.
 
 ## Git conventions

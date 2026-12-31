@@ -52,6 +52,13 @@ After cloning or pulling a submodule pointer change, initialize it with:
 git submodule update --init --recursive
 ```
 
+Do not add `--depth`/shallow submodule fetching for this submodule. The firmware
+superproject is SHA-256 while the public `microlink_v6` fork is SHA-1 (kept
+SHA-1 for upstream fetch/PR workflow); shallow cross-hash submodule fetch
+passes the zero-padded gitlink OID to the SHA-1 remote and fails. CI and the
+release workflow therefore disable actions/checkout's submodule fetch and run
+the non-shallow command above explicitly.
+
 ## Host tests and build
 
 Run from this repository root:
@@ -68,9 +75,10 @@ make fw-build              # convenience target for the firmware build
 
 `.github/workflows/ci.yml` runs on pushes to `main` and `repo-structure/**`,
 pull requests, and manual dispatch.
-It checks out submodules recursively, runs the host test suite, the MicroLink
-source audit, and a check that no generated artifacts or ESP-IDF build outputs
-are tracked. It does not
+It checks out the repository and initializes the MicroLink submodule with a
+non-shallow `git submodule update --init --recursive`, then runs the host test
+suite, the MicroLink source audit, and a check that no generated artifacts or
+ESP-IDF build outputs are tracked. It does not
 install ESP-IDF or build a firmware image, so the full ESP-IDF v5.5.7 build is
 still verified locally with `bash scripts/fw_build.sh`.
 
@@ -85,7 +93,8 @@ updated manually rather than by Dependabot.
 
 `.github/workflows/release.yml` runs on pushes of tags matching `v*` and on
 manual `workflow_dispatch`. It validates that the tag matches `version.txt`
-(`v<version>`, currently `v0.2.0`), checks out submodules recursively, runs the
+(`v<version>`, currently `v0.2.0`), initializes the MicroLink submodule with a
+non-shallow `git submodule update --init --recursive`, runs the
 host tests and MicroLink source audit, installs ESP-IDF v5.5.7 through
 `scripts/setup_esp_idf.sh`, and builds with `scripts/fw_build.sh`. It then
 verifies the merged browser image, the app-only OTA image, and
@@ -601,7 +610,11 @@ once available.
 `CamM2325/microlink` v2.3.0. Upstreamable changes live on the fork's `main`
 branch in upstream layout (`components/microlink/`) for pull requests; see
 `VERSION`, `PATCHES.md`, `include/ml_v6_policy.h`, `src/ml_v6_policy.c`.
-Patch set highlights:
+The public fork repository stays SHA-1 for upstream fetch/PR compatibility;
+the firmware superproject is SHA-256. Git supports this cross-hash pin for
+normal clones, but shallow submodule fetches fail, as noted above. The pinned
+gitlink must point at a commit on the fork's `signet-component` branch, not
+`main` (which uses the upstream layout). Patch set highlights:
 
 - Removed the IPv4 `100.64.0.1` fallback; reject sessions with no usable
   tunnel address; install IPv4 only when assigned.

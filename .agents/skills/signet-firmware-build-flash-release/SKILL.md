@@ -14,7 +14,7 @@ image, and manifest under ignored `dist/`. Releases are tag-driven and public.
 ## Build workflow
 
 ```bash
-git submodule update --init --recursive   # required before testing/building
+git submodule update --init --recursive   # required; never use --depth (SHA-256 superproject + SHA-1 submodule)
 bash scripts/setup_esp_idf.sh   # installs v5.5.7 + esp32s3 tools; idempotent
 make fw-test                    # host tests/audits must pass first
 make fw-build                   # build + merge-bin + dist/manifest.json
@@ -63,7 +63,8 @@ machine-specific `scripts/idf_env.sh`/paths.
    ```
 
 3. Workflow `.github/workflows/release.yml` runs tags `v*` or manual dispatch:
-   checks tag/commit with recursive submodules, runs host tests + MicroLink
+   checks tag/commit, initializes the submodule with non-shallow
+   `git submodule update --init --recursive`, runs host tests + MicroLink
    audit, installs ESP-IDF v5.5.7, runs `scripts/fw_build.sh`, verifies
    manifest/merged/OTA images, and publishes
    public release assets `manifest.json`, `signet_one-0.2.0.bin`, and
@@ -78,5 +79,8 @@ machine-specific `scripts/idf_env.sh`/paths.
 - Never commit release binaries/manifests or secrets.
 - Never claim physical hardware, radio, display, security, or browser flashing
   verification without actual results.
-- Repository uses SHA-256 Git objects and `actions/checkout@v6`; never push old
-  backup refs/rewrite history.
+- Repository uses SHA-256 Git objects while `microlink_v6` is a SHA-1 fork;
+  never use shallow submodule fetching (`--depth`) or pin commits from the
+  fork's `main` branch. CI uses `actions/checkout@v7` with `submodules: false`
+  plus explicit non-shallow submodule init; never push old backup
+  refs/rewrite history.
