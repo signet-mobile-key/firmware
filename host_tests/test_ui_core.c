@@ -487,6 +487,32 @@ static void test_glyph_sampling_bounded_deterministic(void)
     TEST_ASSERT(signet_glyph_find("no_such_glyph") == NULL);
 }
 
+static void test_beacon_center_does_not_saturate_into_block(void)
+{
+    static uint16_t fb[SIGNET_UI_WIDTH * SIGNET_UI_HEIGHT];
+    signet_ui_core_t core;
+    signet_ui_core_init(&core, 0x4d495241u);
+    TEST_ASSERT(signet_ui_core_apply_state(&core,
+                                            signet_ui_builtin_state(SIGNET_STATE_SETUP), 0));
+    const int cx = SIGNET_UI_WIDTH / 2, cy = SIGNET_UI_HEIGHT / 2;
+    uint32_t max_saturated = 0;
+    for (uint32_t now = 33; now <= 5000; now += 33) {
+        signet_ui_core_step(&core, now);
+        render_frame(&core, fb);
+        uint32_t saturated = 0;
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if (fb[(cy + dy) * SIGNET_UI_WIDTH + (cx + dx)] == 0xFFFF)
+                    saturated++;
+            }
+        }
+        if (saturated > max_saturated) max_saturated = saturated;
+    }
+    /* Additive overdraw from many particles collapsing onto the centre
+     * used to turn the old centre gap into a solid white 3x3 box. */
+    TEST_ASSERT(max_saturated <= 2);
+}
+
 int main(void)
 {
     puts("test_ui_core");
@@ -499,6 +525,7 @@ int main(void)
     RUN_TEST(test_particle_count_update_preserves_prefix_and_transition);
     RUN_TEST(test_progress_particle_update_is_continuous_and_settles);
     RUN_TEST(test_beacon_fills_center_without_shrinking_extent);
+    RUN_TEST(test_beacon_center_does_not_saturate_into_block);
     RUN_TEST(test_glyph_sampling_bounded_deterministic);
     puts("OK");
     return 0;

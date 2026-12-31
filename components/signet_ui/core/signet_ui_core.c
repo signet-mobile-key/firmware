@@ -34,6 +34,25 @@ static int32_t cos_q15(uint32_t phase)
     return sin_q15(phase + 16384u);
 }
 
+/* Floor(sqrt(v)) using only integer arithmetic; keeps the BEACON radial
+ * mapping deterministic and avoids pulling in floating-point helpers. */
+static uint32_t isqrt_u32(uint32_t v)
+{
+    uint32_t res = 0;
+    uint32_t bit = 1u << 30;
+    while (bit > v) bit >>= 2;
+    while (bit != 0) {
+        if (v >= res + bit) {
+            v -= res + bit;
+            res = (res >> 1) + bit;
+        } else {
+            res >>= 1;
+        }
+        bit >>= 2;
+    }
+    return res;
+}
+
 static uint32_t hash32(uint32_t x)
 {
     x ^= x >> 16;
@@ -351,11 +370,27 @@ static void motion_target(const signet_ui_core_t *core, uint32_t i, uint32_t now
     case SIGNET_MOTION_BEACON: {
         uint32_t period = 1500u;
         uint32_t t = (now + (uint32_t)i * 131u) % period;
-        int32_t rad = (int32_t)((t * 113u) / period);
+        /* Blend linear and square-root radial progress. Pure linear puts
+         * many particles inside the first pixel at the centre and additive
+         * overdraw saturates it into a box; pure sqrt leaves the centre
+         * under-covered. This curve keeps a particle near the centre while
+         * spreading the inner particles over subpixel Q16 positions. */
+        uint32_t u_q16 = (uint32_t)(((uint64_t)t << 16) / period);
+        uint32_t sqrt_q16 = isqrt_u32((uint32_t)(((uint64_t)t << 32) / period));
+        uint32_t mix_q16 = (2u * u_q16 + sqrt_q16) / 3u;
+        int32_t rad_q16 = (int32_t)(mix_q16 * 113u);
         uint32_t a = (uint32_t)i * 65536u / core->particle_count + t * 3u;
-        x = cx + (int32_t)(((int64_t)rad * cos_q15(a)) >> 15);
-        y = cy + (int32_t)(((int64_t)rad * sin_q15(a)) >> 15);
-        break;
+        int64_t x_q16 = ((int64_t)cx << 16) +
+                        (((int64_t)rad_q16 * cos_q15(a)) >> 15);
+        int64_t y_q16 = ((int64_t)cy << 16) +
+                        (((int64_t)rad_q16 * sin_q15(a)) >> 15);
+        int64_t cx_q16 = (int64_t)cx << 16;
+        int64_t cy_q16 = (int64_t)cy << 16;
+        x_q16 = ((x_q16 - cx_q16) * 3) / 4 + cx_q16;
+        y_q16 = ((y_q16 - cy_q16) * 3) / 4 + cy_q16;
+        *tx = clamp_pos((int32_t)x_q16);
+        *ty = clamp_pos((int32_t)y_q16);
+        return;
     }
     case SIGNET_MOTION_SWARM:
     default: {
