@@ -316,7 +316,9 @@ static esp_err_t status_get(httpd_req_t *req)
     signet_net_get_station_status(&st);
     char login_url[SIGNET_VPN_LOGIN_URL_MAX];
     bool has_login_url = signet_vpn_get_login_url(login_url, sizeof login_url);
-    bool probe = signet_net_station_active();
+    bool setup = !is_normal_request(req);
+    bool probe = setup && signet_net_station_active() && s_base.vpn_enabled &&
+                 s_base.vpn_auth_key[0] == '\0';
     char fqdn[SIGNET_VPN_FQDN_MAX] = "";
     (void)signet_vpn_get_fqdn(fqdn, sizeof fqdn);
     char cert_domain[SIGNET_VPN_FQDN_MAX] = "";
@@ -325,7 +327,6 @@ static esp_err_t status_get(httpd_req_t *req)
     (void)signet_cert_get_error(cert_error, sizeof cert_error);
     signet_cert_phase_t cert_phase = signet_cert_get_phase();
     bool cert_ready = signet_cert_is_ready(cert_domain[0] ? cert_domain : fqdn);
-    bool setup = !is_normal_request(req);
     bool https = signet_https_portal_active();
     const esp_partition_t *running = esp_ota_get_running_partition();
 
@@ -476,23 +477,12 @@ static esp_err_t config_post(httpd_req_t *req)
         free(cfg);
         return e;
     }
-    if (login_mode) {
-        /* Browser login mode: keep the setup AP/portal open, run the station
-         * probe alongside it and show the AuthURL on this page. */
-        signet_net_stop_station();
-        esp_err_t serr = signet_net_start_station(cfg, 0);
-        if (serr == ESP_OK) {
-            esp_err_t e = send_json(req, NULL,
-                                    "{\"ok\":true,\"reboot\":false,\"login\":true}");
-            signet_portal_secure_zero(cfg, sizeof *cfg);
-            free(cfg);
-            return e;
-        }
-        ESP_LOGW(TAG, "login probe start failed: %s; rebooting instead",
-                 esp_err_to_name(serr));
-    }
-    esp_err_t e = send_json(req, NULL, "{\"ok\":true,\"reboot\":true}");
-    signet_net_schedule_reboot(800);
+    /* Setup mode applies live: return the response first, then queue the
+     * deferred station/AP apply on the main loop. */
+    esp_err_t e = send_json(req, NULL, login_mode
+                            ? "{\"ok\":true,\"reboot\":false,\"login\":true}"
+                            : "{\"ok\":true,\"reboot\":false}");
+    signet_net_request_config_apply();
     signet_portal_secure_zero(cfg, sizeof *cfg);
     free(cfg);
     return e;
@@ -989,6 +979,7 @@ esp_err_t signet_http_portal_start(const signet_config_t *existing)
     if (existing) s_base = *existing;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.max_uri_handlers = 24;
+    cfg.max_open_sockets = 3;
     cfg.stack_size = 12288;
     cfg.uri_match_fn = httpd_uri_match_wildcard;
     esp_err_t err = httpd_start(&s_server, &cfg);

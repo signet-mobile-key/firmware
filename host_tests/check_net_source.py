@@ -23,8 +23,17 @@ CERT_SOURCE = ROOT / "components/signet_cert/src/signet_cert.c"
 CERT_STORE_SOURCE = ROOT / "components/signet_cert/core/signet_cert_store.c"
 
 
+_C_COMMENT_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|/\*.*?\*/|//[^\n]*',
+    flags=re.S,
+)
+
+
 def strip_c_comments(text: str) -> str:
-    return re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.S)
+    return _C_COMMENT_RE.sub(
+        lambda m: "" if m.group(0).startswith(("/*", "//")) else m.group(0),
+        text,
+    )
 
 
 def case_body(text: str, label: str) -> str | None:
@@ -98,6 +107,20 @@ def check_softap(softap_text: str, kconfig: str) -> list[str]:
             '"signetone-setup"'
         )
     return errors
+
+
+def balanced_block(text: str, open_pos: int) -> tuple[str, int] | None:
+    if open_pos < 0 or open_pos >= len(text) or text[open_pos] != "{":
+        return None
+    depth = 0
+    for i in range(open_pos, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_pos + 1 : i], i + 1
+    return None
 
 
 def function_body(text: str, name: str) -> str | None:
@@ -844,6 +867,149 @@ def check_ota_success_timing(portal_text: str) -> list[str]:
     return errors
 
 
+def check_portal_live_setup(portal_text: str) -> list[str]:
+    errors: list[str] = []
+
+    portal_start = function_body(portal_text, "signet_http_portal_start")
+    if portal_start is None:
+        errors.append("http_portal.c must define signet_http_portal_start")
+    elif not re.search(r"\bcfg\.max_open_sockets\s*=\s*3\s*;", portal_start):
+        errors.append(
+            "signet_http_portal_start must cap setup HTTPD sockets with "
+            "cfg.max_open_sockets = 3"
+        )
+
+    https_start = function_body(portal_text, "signet_https_portal_start")
+    if https_start is None:
+        errors.append("http_portal.c must define signet_https_portal_start")
+    elif not re.search(r"\bcfg\.httpd\.max_open_sockets\s*=\s*3\s*;", https_start):
+        errors.append(
+            "signet_https_portal_start must keep the HTTPS portal socket cap "
+            "at 3"
+        )
+
+    config_post = function_body(portal_text, "config_post")
+    if config_post is None:
+        errors.append("http_portal.c must define config_post")
+        return errors
+
+    normal_open = re.search(
+        r"if\s*\(\s*normal\s*\)\s*\{", config_post
+    )
+    normal = (
+        balanced_block(config_post, normal_open.end() - 1)
+        if normal_open is not None
+        else None
+    )
+    if normal is None:
+        errors.append(
+            "config_post must keep the explicit normal-portal branch"
+        )
+        setup_body = config_post
+    else:
+        normal_body, normal_end = normal
+        if not re.search(r"\bsignet_net_mark_setup_boot_flag\s*\(\s*\)\s*;",
+                         normal_body):
+            errors.append(
+                "config_post normal portal must keep setup-boot flag for "
+                "browser login mode"
+            )
+        if '\\"setup_login\\":true' not in normal_body:
+            errors.append(
+                "config_post normal portal must keep setup_login:true login "
+                "response"
+            )
+        if '\\"reboot\\":true' not in normal_body:
+            errors.append(
+                "config_post normal portal must keep reboot:true response"
+            )
+        normal_reboot = re.search(
+            r"\bsignet_net_schedule_reboot\s*\(\s*800\s*\)\s*;", normal_body
+        )
+        if normal_reboot is None:
+            errors.append(
+                "config_post normal portal must keep the delayed reboot"
+            )
+        setup_body = config_post[normal_end:]
+
+    for call in (
+        "signet_net_schedule_reboot",
+        "signet_net_stop_station",
+        "signet_net_start_station",
+    ):
+        if re.search(rf"\b{call}\s*\(", setup_body):
+            errors.append(
+                f"config_post setup branch must not call {call}"
+            )
+    request_apply = re.search(
+        r"\bsignet_net_request_config_apply\s*\(\s*\)\s*;", setup_body
+    )
+    if request_apply is None:
+        errors.append(
+            "config_post setup branch must call "
+            "signet_net_request_config_apply()"
+        )
+    if '\\"reboot\\":false' not in setup_body:
+        errors.append(
+            "config_post setup branch must return reboot:false"
+        )
+    if '\\"login\\":true' not in setup_body:
+        errors.append(
+            "config_post setup branch must return login:true in login mode"
+        )
+    response = re.search(r"\bsend_json\s*\(", setup_body)
+    if request_apply is not None:
+        if response is None:
+            errors.append(
+                "config_post setup branch must send the live JSON response"
+            )
+        elif response.start() > request_apply.start():
+            errors.append(
+                "config_post setup branch must send the response before "
+                "requesting the deferred config apply"
+            )
+
+    status_get = function_body(portal_text, "status_get")
+    if status_get is None:
+        errors.append("http_portal.c must define status_get")
+    else:
+        setup_decl = re.search(
+            r"\bbool\s+setup\s*=\s*!\s*is_normal_request\s*\(\s*req\s*\)\s*;",
+            status_get,
+        )
+        probe_decl = re.search(
+            r"\bbool\s+probe\s*=\s*setup\s*&&\s*"
+            r"signet_net_station_active\s*\(\s*\)\s*&&\s*"
+            r"s_base\.vpn_enabled\s*&&\s*"
+            r"s_base\.vpn_auth_key\s*\[\s*0\s*\]\s*==\s*'\\0'\s*;",
+            status_get,
+        )
+        if setup_decl is None:
+            errors.append(
+                "status_get must compute setup from !is_normal_request(req)"
+            )
+        if probe_decl is None:
+            errors.append(
+                "status_get must gate login_probe on setup portal, active "
+                "station, VPN enabled, and an empty saved auth key"
+            )
+        elif setup_decl is not None and probe_decl.start() < setup_decl.start():
+            errors.append(
+                "status_get must compute setup before the login probe"
+            )
+        for secret in ("password", "vpn_auth_key", "setup_ap_password"):
+            if re.search(
+                rf"\bsignet_jbuf_append\w*\s*\([^;]*\b{secret}\b",
+                status_get,
+                flags=re.S,
+            ):
+                errors.append(
+                    f"status_get must not include raw secret {secret} in "
+                    "the status response"
+                )
+    return errors
+
+
 def check_live_setup_lifecycle(
     net_service: str,
     net_header: str,
@@ -1258,6 +1424,7 @@ def main() -> int:
     portal_text = strip_c_comments(PORTAL_SOURCE.read_text(encoding="utf-8"))
     errors.extend(check_portal_factory_reset(portal_text))
     errors.extend(check_ota_success_timing(portal_text))
+    errors.extend(check_portal_live_setup(portal_text))
 
     if errors:
         for error in errors:
