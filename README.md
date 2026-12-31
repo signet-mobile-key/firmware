@@ -588,9 +588,11 @@ The normal config UI listens on HTTPS port 443 only while the VPN is connected
 and a certificate matching the advertised MagicDNS domain is valid/ready. It
 uses the obtained certificate with `esp_https_server`, stops when the VPN drops
 or setup is active, and restarts when the certificate generation changes. The
-node's full MagicDNS FQDN is shown in `/api/status`, the setup portal and the
-normal HTTPS page; it is not forced onto the round display. The setup portal
-also shows certificate phase/error and an HTTPS link once available.
+node's full MagicDNS FQDN and its station Wi-Fi MAC address (`wifi_mac`, shown
+as "Wi-Fi client MAC" for MAC allowlists / NAC) are shown in `/api/status`, the
+setup portal and the normal HTTPS page; they are not forced onto the round
+display. The setup portal also shows certificate phase/error and an HTTPS link
+once available.
 
 ### MicroLink submodule fork
 

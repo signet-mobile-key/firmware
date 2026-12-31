@@ -157,6 +157,19 @@ void signet_net_format_setup_ssid(const uint8_t mac[6], char out[20])
     snprintf(out, 20, "SIGNET-ONE-%02X%02X", mac[4], mac[5]);
 }
 
+void signet_net_format_mac(const uint8_t mac[6], char out[18])
+{
+    if (!out) {
+        return;
+    }
+    if (!mac) {
+        out[0] = '\0';
+        return;
+    }
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+}
+
 void signet_net_resolve_setup_ssid(const uint8_t mac[6], const char *custom_ssid,
                                    char out[SIGNET_WIFI_SSID_MAX + 1])
 {

@@ -380,6 +380,7 @@
   function renderNodeStatus(s) {
     const fqdn = s.fqdn || '';
     $('node-fqdn').textContent = fqdn || 'Not available yet';
+    $('wifi-mac').textContent = s.wifi_mac || 'Not available yet';
     let line = 'Certificate: ' + (s.cert_status || 'disabled');
     if (s.cert_domain && s.cert_domain !== fqdn) line += ' · ' + s.cert_domain;
     if (s.cert_error) line += ' — ' + s.cert_error;

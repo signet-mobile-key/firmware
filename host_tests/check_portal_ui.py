@@ -19,6 +19,7 @@ REQUIRED_HTML_IDS = (
     "setup-notice",
     "node-panel",
     "node-fqdn",
+    "wifi-mac",
     "cert-status",
     "https-link-row",
     "https-link",
@@ -245,6 +246,9 @@ def check_html(html: str, errors: list[str]) -> None:
             rf"\bid\s*=\s*[\"']{re.escape(element_id)}[\"']", html, re.IGNORECASE
         ):
             errors.append(f"index.html is missing required id {element_id!r}")
+
+    if not re.search(r"Wi-Fi\s+client\s+MAC", html, re.IGNORECASE):
+        errors.append("index.html must label the Wi-Fi client MAC")
 
     if not re.search(r"<h2[^>]*>\s*Device\s*&amp;\s*display\s*</h2>", html, re.IGNORECASE):
         errors.append("index.html must include a 'Device & display' section heading")
@@ -664,6 +668,8 @@ def check_js(js: str, errors: list[str]) -> None:
             errors.append(f"portal.js must not use {token}")
     if "textContent" not in js:
         errors.append("portal.js must render text with textContent")
+    if "s.wifi_mac" not in js or "$('wifi-mac')" not in js:
+        errors.append("portal.js must render status wifi_mac into #wifi-mac")
 
     if "X-MIRA-Request" in js:
         errors.append("portal.js must not send or mention X-MIRA-Request")

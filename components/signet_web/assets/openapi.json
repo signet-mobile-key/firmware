@@ -55,7 +55,7 @@
         ],
         "operationId": "getStatus",
         "summary": "Read device status",
-        "description": "Return firmware version, portal mode, Wi-Fi/VPN phases, login-probe state, FQDN, ACME certificate state, HTTPS availability and the running OTA partition. Available on the setup portal (HTTP at 192.168.4.1, only from the setup AP subnet 192.168.4.0/24) and on the normal portal over tailnet HTTPS; when web_tailnet_only is enabled, a non-tailnet peer can receive 403. The setup boolean reports which portal served this request. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
+        "description": "Return firmware version, portal mode, station Wi-Fi MAC address, Wi-Fi/VPN phases, login-probe state, FQDN, ACME certificate state, HTTPS availability and the running OTA partition. Available on the setup portal (HTTP at 192.168.4.1, only from the setup AP subnet 192.168.4.0/24) and on the normal portal over tailnet HTTPS; when web_tailnet_only is enabled, a non-tailnet peer can receive 403. The setup boolean reports which portal served this request. This read-only request does not require X-Signet-Request; mutating POSTs require X-Signet-Request: 1, a same-host Origin when present, and JSON Content-Type for JSON POSTs.",
         "responses": {
           "200": {
             "description": "Current device status as a JSON object.",
@@ -71,6 +71,7 @@
                       "version": "0.2.0",
                       "setup": false,
                       "wifi": "connected",
+                      "wifi_mac": "28:84:85:68:C6:70",
                       "vpn": "connected",
                       "login_probe": false,
                       "login_url": "",
@@ -90,6 +91,7 @@
                       "version": "0.2.0",
                       "setup": true,
                       "wifi": "idle",
+                      "wifi_mac": "28:84:85:68:C6:70",
                       "vpn": "disabled",
                       "login_probe": false,
                       "login_url": "",
@@ -888,6 +890,12 @@
             ],
             "description": "Station Wi-Fi phase."
           },
+          "wifi_mac": {
+            "type": "string",
+            "pattern": "^[0-9A-F]{2}(:[0-9A-F]{2}){5}$",
+            "description": "Station Wi-Fi interface MAC address in uppercase colon-separated form, or empty if unavailable. Useful for MAC allowlists and NAC.",
+            "example": "28:84:85:68:C6:70"
+          },
           "vpn": {
             "type": "string",
             "enum": [
@@ -954,6 +962,7 @@
           "version",
           "setup",
           "wifi",
+          "wifi_mac",
           "vpn",
           "login_probe",
           "login_url",
@@ -970,6 +979,7 @@
           "version": "0.2.0",
           "setup": false,
           "wifi": "connected",
+          "wifi_mac": "28:84:85:68:C6:70",
           "vpn": "connected",
           "login_probe": false,
           "login_url": "",
@@ -1616,7 +1626,7 @@
         "title": "Base URLs and portal availability",
         "body": [
           "Signet One serves the same API on two portals. The setup portal is available at http://192.168.4.1 while the device runs its setup access point (including the login-probe mode used for Tailscale browser login). Setup requests are accepted only from the 192.168.4.0/24 setup AP subnet reaching destination 192.168.4.1; the setup portal is unauthenticated and must never be reachable on the station/LAN address.",
-          "The normal portal is served over tailnet HTTPS at https://<device-fqdn> using the device's MagicDNS/FQDN and ACME certificate. GET /api/status reports fqdn, https_url and cert_status; use --cafile with the issuing CA (or system trust) rather than disabling TLS verification. When web_tailnet_only is enabled, peers outside the tailnet receive 403 from every route.",
+          "The normal portal is served over tailnet HTTPS at https://<device-fqdn> using the device's MagicDNS/FQDN and ACME certificate. GET /api/status reports fqdn, https_url, cert_status and wifi_mac; use --cafile with the issuing CA (or system trust) rather than disabling TLS verification. When web_tailnet_only is enabled, peers outside the tailnet receive 403 from every route.",
           "All endpoints and the /api documentation assets share the same portal request guard. Setup vs normal availability matters: POST /api/ota, POST /api/agent/request and POST /api/factory-reset exist only on the normal portal and are unavailable on the setup portal. The setup portal registers no software factory-reset endpoint or button; physical BOOT recovery is an 8-second BOOT hold while setup mode is active (a 3-second hold enters setup when setup is inactive)."
         ],
         "code": [
@@ -1639,7 +1649,7 @@
           {
             "title": "Status JSON response example",
             "language": "json",
-            "text": "{\n  \"version\": \"0.2.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"vpn\": \"connected\",\n  \"login_probe\": false,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_ready\": true,\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
+            "text": "{\n  \"version\": \"0.2.0\",\n  \"setup\": false,\n  \"wifi\": \"connected\",\n  \"wifi_mac\": \"28:84:85:68:C6:70\",\n  \"vpn\": \"connected\",\n  \"login_probe\": false,\n  \"login_url\": \"\",\n  \"fqdn\": \"mira-one.tailnet.ts.net\",\n  \"cert_status\": \"ready\",\n  \"cert_domain\": \"mira-one.tailnet.ts.net\",\n  \"cert_error\": \"\",\n  \"https\": true,\n  \"https_url\": \"https://mira-one.tailnet.ts.net/\",\n  \"active_partition\": \"ota_0\"\n}"
           },
           {
             "title": "Scan and reboot curl examples",

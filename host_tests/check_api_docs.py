@@ -55,6 +55,7 @@ REQUIRED_GUIDE_TERMS = [
     "schema_version",
     "schema version 5",
     "wifi_networks",
+    "wifi_mac",
     "vpn_auth_key",
     "setup_ap_ssid",
     "setup_ap_security",
@@ -170,6 +171,13 @@ def check_status_examples(spec: dict[str, Any], errors: list[str]) -> None:
                     errors.append(
                         f"{location}: normal portal status example must not "
                         "show login_probe true (only setup portal probes login)"
+                    )
+                if not re.fullmatch(
+                    r"[0-9A-F]{2}(:[0-9A-F]{2}){5}", str(node.get("wifi_mac", ""))
+                ):
+                    errors.append(
+                        f"{location}: status example must include an uppercase "
+                        "colon-separated wifi_mac"
                     )
             for key, value in node.items():
                 check_example(value, f"{location}.{key}")

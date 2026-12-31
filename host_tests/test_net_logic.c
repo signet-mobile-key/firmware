@@ -239,6 +239,18 @@ static void test_setup_ready_matrix(void)
     CHECK(signet_net_logic_setup_ready(SIGNET_WIFI_CONNECTED, true, SIGNET_VPN_CONNECTED));
 }
 
+static void test_format_mac(void)
+{
+    char out[18] = "garbage";
+    const uint8_t mac[6] = {0x28, 0x84, 0x85, 0x68, 0xc6, 0x70};
+    signet_net_format_mac(mac, out);
+    CHECK(strcmp(out, "28:84:85:68:C6:70") == 0);
+    CHECK(strlen(out) == 17);
+    out[0] = 'x';
+    signet_net_format_mac(NULL, out);
+    CHECK(out[0] == '\0');
+}
+
 static void test_factory_reset_retry_gate(void)
 {
     signet_factory_reset_retry_t r;
@@ -272,6 +284,7 @@ int main(void)
     test_resolve_setup_ssid();
     test_tailnet_addresses();
     test_setup_ready_matrix();
+    test_format_mac();
     test_factory_reset_retry_gate();
     printf("test_net_logic: all tests passed\n");
     return 0;

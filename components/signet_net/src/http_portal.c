@@ -7,6 +7,7 @@
 #include "esp_http_server.h"
 #include "esp_https_server.h"
 #include "esp_log.h"
+#include "esp_mac.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
 #include "esp_timer.h"
@@ -329,6 +330,15 @@ static esp_err_t status_get(httpd_req_t *req)
     bool cert_ready = signet_cert_is_ready(cert_domain[0] ? cert_domain : fqdn);
     bool https = signet_https_portal_active();
     const esp_partition_t *running = esp_ota_get_running_partition();
+    uint8_t wifi_mac_bytes[6] = {0};
+    bool has_wifi_mac = esp_wifi_get_mac(WIFI_IF_STA, wifi_mac_bytes) == ESP_OK;
+    if (!has_wifi_mac) {
+        has_wifi_mac = esp_read_mac(wifi_mac_bytes, ESP_MAC_WIFI_STA) == ESP_OK;
+    }
+    char wifi_mac[18] = "";
+    if (has_wifi_mac) {
+        signet_net_format_mac(wifi_mac_bytes, wifi_mac);
+    }
 
     char out[1536];
     char https_url[SIGNET_VPN_FQDN_MAX + 16] = "";
@@ -340,9 +350,11 @@ static esp_err_t status_get(httpd_req_t *req)
     signet_jbuf_init(&jb, out, sizeof out);
     signet_jbuf_append_fmt(&jb,
                          "{\"version\":\"0.2.0\",\"setup\":%s,\"wifi\":\"%s\","
-                         "\"vpn\":\"%s\",\"login_probe\":%s,\"login_url\":",
+                         "\"wifi_mac\":\"%s\",\"vpn\":\"%s\","
+                         "\"login_probe\":%s,\"login_url\":",
                          setup ? "true" : "false", wifi_phase_name(st.wifi),
-                         vpn_phase_name(st.vpn), probe ? "true" : "false");
+                         wifi_mac, vpn_phase_name(st.vpn),
+                         probe ? "true" : "false");
     signet_jbuf_append_json_string(&jb, has_login_url ? login_url : "");
     signet_jbuf_append(&jb, ",\"fqdn\":");
     signet_jbuf_append_json_string(&jb, fqdn);

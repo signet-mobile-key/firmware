@@ -1069,6 +1069,28 @@ def check_portal_live_setup(portal_text: str) -> list[str]:
                     f"status_get must not include raw secret {secret} in "
                     "the status response"
                 )
+        if not re.search(
+            r"\besp_wifi_get_mac\s*\(\s*WIFI_IF_STA\s*,", status_get
+        ):
+            errors.append(
+                "status_get must read the Wi-Fi station MAC with "
+                "esp_wifi_get_mac(WIFI_IF_STA, ...)"
+            )
+        if not re.search(
+            r"\besp_read_mac\s*\([^;]*\bESP_MAC_WIFI_STA\b", status_get
+        ):
+            errors.append(
+                "status_get must fall back to esp_read_mac(...ESP_MAC_WIFI_STA)"
+            )
+        if not re.search(
+            r"\bsignet_net_format_mac\s*\([^;]*\bwifi_mac", status_get
+        ):
+            errors.append(
+                "status_get must format the station MAC with "
+                "signet_net_format_mac"
+            )
+        if '\\"wifi_mac\\"' not in status_get:
+            errors.append("status_get must include wifi_mac in the status JSON")
     return errors
 
 
